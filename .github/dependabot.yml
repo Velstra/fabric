@@ -1,0 +1,36 @@
+# Dependabot version updates, weekly and grouped (minor and patch together,
+# each major on its own), with a seven-day cooldown. This repository releases
+# from main only (see Velstra/sentinel docs/branches.md). Dependabot moves
+# tag pins and full-SHA pins (with their version comment) alike.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    commit-message:
+      prefix: chore
+      include: scope
