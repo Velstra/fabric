@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build with mdBook 0.4.52
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/mdbook.tgz" https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-musl.tar.gz
@@ -22,7 +22,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/mdbook.tgz" -C "$RUNNER_TEMP" mdbook
           "$RUNNER_TEMP/mdbook" build
           python3 scripts/check-handbook.py
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           path: book
@@ -42,4 +42,4 @@ jobs:
     steps:
       - name: Publish operator handbook
         id: publish
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

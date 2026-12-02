@@ -152,7 +152,7 @@ jobs:
       # the (slow) eBPF release build. Only version tags publish artifacts.
       - name: Upload release binaries
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: velstra-binaries
           path: |
@@ -238,7 +238,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Download release binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: velstra-binaries
           path: target/release
