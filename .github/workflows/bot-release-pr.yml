@@ -20,8 +20,9 @@ on:
         required: true
   pull_request:
     paths:
+      - .github/workflows/bot-*.yml
       - scripts/bot_changelog.py
-      - tests/test_bot_changelog.py
+      - tests/test_bot_*.py
 
 permissions: {}
 
@@ -40,7 +41,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: python3 -B -m unittest discover -s tests -p 'test_bot_changelog.py' -v
+      - run: python3 -B -m unittest discover -s tests -p 'test_bot_*.py' -v
 
   prepare:
     if: github.event_name == 'workflow_dispatch' && vars.VELSTRA_BOT_CLIENT_ID != ''
@@ -105,6 +106,8 @@ jobs:
 
   propose:
     needs: prepare
+    permissions:
+      contents: read
     uses: ./.github/workflows/bot-propose.yml
     with:
       base: main

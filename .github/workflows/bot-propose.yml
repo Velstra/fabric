@@ -1,4 +1,4 @@
-# velstra[bot]: the one job that holds a credential (docs/bot.md).
+# velstra[bot]: the one job that holds a credential (Velstra/sentinel docs/bot.md).
 #
 # Called by the bot-*.yml workflows after an unprivileged job has built a
 # patch. It applies that patch to the tip of the base branch, refuses any
@@ -74,27 +74,54 @@ jobs:
         env:
           ALLOWED: ${{ inputs.allowed-paths }}
           PROPOSAL: ${{ runner.temp }}/proposal
+        # Two independent checks. Before applying: the patch text may not
+        # rename, copy, delete, change a mode or carry binary data. After
+        # applying: every staged change, read back from the index, must be an
+        # added or modified regular file (100644) at an allowed path. Any
+        # refusal resets the checkout and fails the job.
         run: |
           set -euo pipefail
+          patch="$PROPOSAL/change.patch"
           test -f "$PROPOSAL/body.md"
-          if [ ! -s "$PROPOSAL/change.patch" ]; then
+          if [ ! -s "$patch" ]; then
             echo "Nothing to propose."
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           printf '%s\n' "$ALLOWED" | sed '/^[[:space:]]*$/d' > "$RUNNER_TEMP/allowed"
           test -s "$RUNNER_TEMP/allowed"
-          git apply --numstat "$PROPOSAL/change.patch" | cut -f3- > "$RUNNER_TEMP/paths"
-          test -s "$RUNNER_TEMP/paths"
-          refused=0
-          while IFS= read -r path; do
-            if ! printf '%s\n' "$path" | grep -Exqf "$RUNNER_TEMP/allowed"; then
-              echo "::error::the proposal changes '$path', which this job may not touch"
-              refused=1
-            fi
-          done < "$RUNNER_TEMP/paths"
-          [ "$refused" = 0 ]
-          git apply --index "$PROPOSAL/change.patch"
+          if grep -nE '^(rename|copy) (from|to) |^(similarity|dissimilarity) index |^(old|new) mode |^deleted file mode |^GIT binary patch|^Binary files ' "$patch" \
+             || grep -nE '^new file mode ' "$patch" | grep -vE ':new file mode 100644$'; then
+            echo "::error::the proposal renames, copies, deletes, changes a mode or carries binary data"
+            exit 1
+          fi
+          git apply --index "$patch"
+          if ! python3 - "$RUNNER_TEMP/allowed" <<'PY'
+          import re, subprocess, sys
+          allowed = [re.compile(line) for line in open(sys.argv[1]).read().splitlines() if line.strip()]
+          raw = subprocess.run(["git", "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD"],
+                               check=True, capture_output=True).stdout.split(b"\0")
+          fields = [field for field in raw if field]
+          problems = [] if fields else ["the proposal changes nothing"]
+          for meta, name in zip(fields[0::2], fields[1::2]):
+              old_mode, new_mode, _old, _new, status = meta.decode().lstrip(":").split()
+              path = name.decode("utf-8", "surrogateescape")
+              if status not in ("A", "M"):
+                  problems.append(f"{path}: change type {status} is not allowed")
+              if new_mode != "100644" or (status == "M" and old_mode != "100644"):
+                  problems.append(f"{path}: mode {old_mode} -> {new_mode}, only regular files (100644)")
+              if not any(pattern.fullmatch(path) for pattern in allowed):
+                  problems.append(f"{path}: not a path this job may touch")
+          if len(fields) % 2:
+              problems.append("unreadable index listing")
+          for problem in problems:
+              print(f"::error::{problem}")
+          sys.exit(1 if problems else 0)
+          PY
+          then
+            git reset -q --hard HEAD
+            exit 1
+          fi
           git diff --cached --stat
           echo "changed=true" >> "$GITHUB_OUTPUT"
       - name: Require the velstra[bot] private key
