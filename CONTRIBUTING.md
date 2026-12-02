@@ -34,6 +34,8 @@ commit; the commit each Sentinel release ships carries a signed
 `sentinel-vX.Y.Z` tag. The full policy, including when a maintenance branch
 would be cut here, is in Sentinel's [branch policy](https://github.com/Velstra/sentinel/blob/main/docs/branches.md). Release
 pull requests may come from velstra[bot] ([what it does](https://github.com/Velstra/sentinel/blob/main/docs/bot.md)).
+Branches under `release/` are protected and reserved for the maintainer;
+name pull request branches `fix/...`, `feat/...`, `chore/...` or `prep/...`.
 
 ## Sign-off
 
