@@ -109,6 +109,11 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/bot-propose.yml
+    # A called workflow sees only the secret names its caller passes, even
+    # from the environment its own job enters: without this the bot key in
+    # the velstra-bot environment reads as empty. The repository holds no
+    # other Actions secrets; the key itself stays main-only by environment.
+    secrets: inherit
     with:
       base: main
       branch: bot/release-${{ inputs.version }}
