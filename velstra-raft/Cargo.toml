@@ -23,7 +23,7 @@ anyhow = { workspace = true, default-features = true }
 tonic = { workspace = true }
 prost = { workspace = true }
 # Parse the peer's client certificate to authorize the Raft transport by CN.
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [build-dependencies]
 tonic-build = { workspace = true }
