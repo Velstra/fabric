@@ -383,6 +383,14 @@ impl FirewallState {
                 match self.phase {
                     Self::NEW if self.reply == 0 && syn && !ack => {}
                     Self::NEW if self.reply == 1 && syn && ack => phase = Self::SYN_RECV,
+                    // A peer still holding this 4-tuple in TIME_WAIT answers a SYN
+                    // it does not accept with a bare ACK (Linux TCP_TW_ACK, RFC 9293
+                    // 3.10.7.4). Pass it without a state change, as netfilter does
+                    // (reply ACK in SYN_SENT is "ignore", not "invalid"): the
+                    // initiator's stack answers it with a RST that clears the stale
+                    // TIME_WAIT and its next SYN retransmission connects. Dropping
+                    // it hangs the connect until the peer's TIME_WAIT expires.
+                    Self::NEW if self.reply == 1 && ack && !syn && !fin => {}
                     Self::SYN_RECV if self.reply == 1 && syn && ack => {}
                     Self::SYN_RECV if self.reply == 0 && syn && !ack => {}
                     Self::SYN_RECV if self.reply == 0 && ack && !syn && !fin => {
@@ -659,7 +667,12 @@ mod tests {
     fn tcp_handshake_retransmission_close_and_reset() {
         let syn = FirewallState::new(6, SYN, 1).unwrap();
         assert!(syn.observe(6, ACK, 2, T).is_none());
-        assert!(syn.reverse().observe(6, ACK, 2, T).is_none());
+        // The responder's bare ACK to a SYN (its TIME_WAIT answer) passes but
+        // proves no handshake: the entry stays NEW, as netfilter's "ignore".
+        assert_eq!(
+            syn.reverse().observe(6, ACK, 2, T).map(|state| state.phase),
+            Some(FirewallState::NEW)
+        );
         let retransmit = syn.observe(6, SYN, 2, T).unwrap();
         let synack = retransmit.reverse().observe(6, SYN | ACK, 3, T).unwrap();
         assert_eq!(synack.phase, FirewallState::SYN_RECV);
@@ -853,13 +866,16 @@ mod tests {
             reply: 1,
             ..closing()
         };
-        for flags in [
-            tcp_flags::ACK,
-            tcp_flags::SYN,
-            tcp_flags::SYN | tcp_flags::FIN,
-        ] {
+        for flags in [tcp_flags::SYN, tcp_flags::SYN | tcp_flags::FIN] {
             assert!(!state.is_routed_reply(6, flags, 2, T));
         }
+        // A bare ACK answering a live SYN is the responder's TIME_WAIT ACK: it
+        // must keep the tuple the initiator addressed, or the initiator never
+        // matches it and never sends the RST that clears the TIME_WAIT. It
+        // reveals nothing the initiator did not already address directly.
+        assert!(state.is_routed_reply(6, tcp_flags::ACK, 2, T));
+        let expired = 1 + T.tcp_syn as u64 * 1_000_000_000;
+        assert!(!state.is_routed_reply(6, tcp_flags::ACK, expired, T));
         assert!(!state.is_routed_reply(1, 0, 2, T));
         assert!(!FirewallState { reply: 2, ..state }.is_routed_reply(17, 0, 2, T));
     }
@@ -1014,6 +1030,23 @@ mod tests {
             server.next_phase(6, SYN | ACK),
             Some(FirewallState::ESTABLISHED)
         );
+    }
+
+    /// Measured on checks.fleet (CI job 146016780058): after a reboot the box's
+    /// own check-in SYN reused a tuple the controller held in TIME_WAIT; the
+    /// controller's bare ACK was dropped as invalid (dropped_rule 2), the box
+    /// never sent the clearing RST and curl hit its 5 s connect timeout.
+    #[test]
+    fn a_time_wait_ack_to_our_syn_reaches_the_initiator() {
+        let now = 1_000;
+        let answer = FirewallState::untracked(now, 0, FirewallState::NEW, 1);
+        assert_eq!(answer.next_phase(6, ACK), Some(FirewallState::NEW));
+        assert_eq!(answer.classify(6, ACK, now, T), 1);
+        // Still no state from a bare ACK in the initiator's own direction.
+        let initiator = FirewallState::untracked(now, 0, FirewallState::NEW, 0);
+        assert_eq!(initiator.next_phase(6, ACK), None);
+        // A FIN|ACK answer to a SYN stays invalid.
+        assert_eq!(answer.next_phase(6, tcp_flags::FIN | ACK), None);
     }
 
     #[test]
