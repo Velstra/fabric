@@ -12,18 +12,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-/// Deterministic, ≤15-char host-side veth name derived from the container id, so
-/// DEL (which only gets the id) can find and delete the same interface.
-pub fn veth_name(container_id: &str) -> String {
-    // FNV-1a, truncated to 32 bits.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in container_id.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("vel{:08x}", hash as u32) // "vel" + 8 hex = 11 chars
-}
-
 /// Run an `ip` command, surfacing stderr on failure.
 fn ip(args: &[&str]) -> Result<()> {
     let out = Command::new("ip")
@@ -38,6 +26,15 @@ fn ip(args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Run an `ip` command and return its stdout, or `None` if it failed (for
+/// example because the device it names does not exist).
+fn ip_output(args: &[&str]) -> Option<String> {
+    let out = Command::new("ip").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Whether an XDP program is attached to `host_veth`. `ip -details link show`
@@ -63,7 +60,7 @@ fn xdp_attached(host_veth: &str) -> bool {
 /// the attached program with a `prog/xdp` (or `xdpgeneric`/`xdpoffload`) token;
 /// an interface with nothing attached prints no `xdp` anywhere. Host veth names
 /// are `vel` + hex, so the interface's own name can never spell it.
-fn shows_xdp(link_show_output: &str) -> bool {
+pub fn shows_xdp(link_show_output: &str) -> bool {
     link_show_output.contains("xdp")
 }
 
@@ -134,7 +131,9 @@ pub fn setup(
 ) -> Result<()> {
     let link = NetnsLink::create(netns)?;
     let ns = link.name();
-    let peer = format!("{host_veth}p"); // temporary; renamed to ifname inside the ns
+    // Temporary; renamed to `ifname` inside the ns. `vep` keeps it as short as
+    // the host name and apart from every host veth (`vel`).
+    let peer = format!("vep{}", host_veth.strip_prefix("vel").unwrap_or(host_veth));
 
     // Remove any leftover from a previous, half-finished ADD with the same id.
     let _ = ip(&["link", "del", host_veth]);
@@ -179,11 +178,63 @@ pub fn setup(
     Ok(())
 }
 
-/// Tear down a pod's host-side veth (its peer disappears with the netns).
-/// Idempotent: a missing interface is not an error.
+/// What the kernel currently holds for one attachment, as `ip(8)` prints it.
+/// A `None` field means the query failed — the device (or netns) is gone.
+#[derive(Debug, Default)]
+pub struct Observed {
+    /// `ip -details link show dev <host_veth>`.
+    pub host_link: Option<String>,
+    /// `ip -n <ns> -o -4 addr show dev <ifname>`.
+    pub pod_addrs: Option<String>,
+    /// `ip -n <ns> -4 route show default`.
+    pub pod_default_routes: Option<String>,
+    /// `ip -4 route show <ip>/32` on the host.
+    pub host_routes: Option<String>,
+}
+
+/// Read the live state of an attachment for CHECK. Changes nothing.
+pub fn observe(netns: &str, ifname: &str, host_veth: &str, ip_addr: Ipv4Addr) -> Result<Observed> {
+    if !Path::new(netns).exists() {
+        bail!("network namespace {netns} does not exist");
+    }
+    let link = NetnsLink::create(netns)?;
+    let ns = link.name();
+    Ok(Observed {
+        host_link: ip_output(&["-details", "link", "show", "dev", host_veth]),
+        pod_addrs: ip_output(&["-n", ns, "-o", "-4", "addr", "show", "dev", ifname]),
+        pod_default_routes: ip_output(&["-n", ns, "-4", "route", "show", "default"]),
+        host_routes: ip_output(&["-4", "route", "show", &format!("{ip_addr}/32")]),
+    })
+}
+
+/// Whether `ip -o -4 addr show` output carries exactly `address` (`a.b.c.d/len`).
+pub fn shows_inet(addr_show_output: &str, address: &str) -> bool {
+    addr_show_output
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0] == "inet" && w[1] == address)
+}
+
+/// Whether one line of `ip route show` output has `key value` among its tokens
+/// for every pair in `want` (e.g. `via 10.0.0.1`, `dev eth0`).
+pub fn shows_route(route_show_output: &str, want: &[(&str, &str)]) -> bool {
+    route_show_output.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        want.iter()
+            .all(|(k, v)| tokens.windows(2).any(|w| w[0] == *k && w[1] == *v))
+    })
+}
+
+/// Tear down a pod's host-side veth (its peer goes with it). Idempotent: a
+/// missing interface is success, but one that exists and could not be deleted
+/// is an error — its address must not be handed out again while it lives.
 pub fn teardown(host_veth: &str) -> Result<()> {
-    let _ = ip(&["link", "del", host_veth]);
-    Ok(())
+    match ip(&["link", "del", host_veth]) {
+        Ok(()) => Ok(()),
+        Err(_) if ip_output(&["link", "show", "dev", host_veth]).is_none() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -238,11 +289,37 @@ mod tests {
     }
 
     #[test]
-    fn veth_name_is_deterministic_and_short() {
-        let a = veth_name("abc123");
-        assert_eq!(a, veth_name("abc123"));
-        assert_ne!(a, veth_name("abc124"));
-        assert!(a.len() <= 15, "ifname too long: {a}");
-        assert!(a.starts_with("vel"));
+    fn address_and_route_parsers_match_exactly() {
+        let addrs = "2: eth0    inet 10.244.0.5/16 brd 10.244.255.255 scope global eth0\\       \
+                     valid_lft forever preferred_lft forever";
+        assert!(shows_inet(addrs, "10.244.0.5/16"));
+        // A different prefix or address is a different configuration.
+        assert!(!shows_inet(addrs, "10.244.0.5/24"));
+        assert!(!shows_inet(addrs, "10.244.0.50/16"));
+        assert!(!shows_inet("", "10.244.0.5/16"));
+
+        let routes = "default via 10.244.0.1 dev eth0 \n10.244.0.0/16 dev eth0 proto kernel";
+        assert!(shows_route(
+            routes,
+            &[("via", "10.244.0.1"), ("dev", "eth0")]
+        ));
+        assert!(!shows_route(
+            routes,
+            &[("via", "10.244.0.9"), ("dev", "eth0")]
+        ));
+        // Both tokens must be on the same line.
+        assert!(!shows_route(
+            "default via 10.244.0.1 dev eth1\nx dev eth0",
+            &[("via", "10.244.0.1"), ("dev", "eth0")]
+        ));
+        assert!(shows_route(
+            "10.244.0.5 dev vel1a2b3c4d scope link",
+            &[("dev", "vel1a2b3c4d")]
+        ));
+    }
+
+    #[test]
+    fn tearing_down_an_absent_interface_succeeds() {
+        teardown("vel-no-such-if").unwrap();
     }
 }
