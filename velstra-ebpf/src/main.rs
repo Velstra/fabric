@@ -6469,17 +6469,13 @@ fn try_load_balance(
                 return Ok(Some(xdp_action::XDP_DROP));
             }
         } else if !state.has_second() {
-            let (new_src, new_dst) = if reverse {
-                (nat.new_ip, dst_addr)
-            } else {
-                (src_addr, nat.new_ip)
-            };
+            // A reply has its source translated, a forward flow its destination.
+            let new_side = if reverse { frag_nat::NOTE_NEW_SRC } else { 0 };
             frag_nat::note_first_xdp(
                 ctx,
-                u32::from_ne_bytes(src_addr) as u64 | (proto as u64) << 32,
+                u32::from_ne_bytes(src_addr) as u64 | (proto as u64) << 32 | new_side,
                 u32::from_ne_bytes(dst_addr),
-                u32::from_ne_bytes(new_src),
-                u32::from_ne_bytes(new_dst),
+                u32::from_ne_bytes(nat.new_ip),
             );
         }
         bump(if reverse {

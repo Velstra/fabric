@@ -298,7 +298,12 @@ pub struct Nat {
 /// assert_eq!(nat.new_port, 80);
 /// assert!(nat.rewrite_port);
 /// ```
-#[inline]
+///
+/// Always inlined: it takes seven arguments, and a BPF function gets five
+/// registers. LLVM 22 inlined it anyway; LLVM 23 kept it as
+/// a subprogram and passed the rest on the stack through `r11`, which the
+/// kernel refuses ("R11 is invalid", Velstra/fabric#8).
+#[inline(always)]
 pub fn plan_nat(
     old_ip: [u8; 4],
     old_port: u16,

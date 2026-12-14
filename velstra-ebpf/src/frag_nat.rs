@@ -109,24 +109,33 @@ fn record(src: u32, dst: u32, meta: u64, new_src: u32, new_dst: u32) {
     }
 }
 
+/// `note_first_xdp`'s flag: the translated address is the source.
+pub(super) const NOTE_NEW_SRC: u64 = 1 << 40;
+
 /// [`note_first`] for XDP ingress, reading identification and fragment word
 /// from the packet itself so the forwarding tail keeps them off its stack.
-/// `src_proto` is the source address word with the protocol in bits 32..40.
+/// `src_proto` is the source address word with the protocol in bits 32..40
+/// and [`NOTE_NEW_SRC`] set when `new_ip` replaces the source rather than the
+/// destination; the other address is recorded unchanged.
+///
+/// Four arguments, not five: LLVM 23 promotes `ctx` into the packet's
+/// `data`/`data_end` words, which costs one more, and a sixth would be passed
+/// through `r11`, which the kernel refuses (Velstra/fabric#8).
 #[inline(never)]
-pub(super) fn note_first_xdp(
-    ctx: &XdpContext,
-    src_proto: u64,
-    dst: u32,
-    new_src: u32,
-    new_dst: u32,
-) {
+pub(super) fn note_first_xdp(ctx: &XdpContext, src_proto: u64, dst: u32, new_ip: u32) {
     let data = ctx.data();
     if data + O_IP_ID + 4 > ctx.data_end() {
         return;
     }
+    let src = src_proto as u32;
+    let (new_src, new_dst) = if src_proto & NOTE_NEW_SRC != 0 {
+        (new_ip, dst)
+    } else {
+        (src, new_ip)
+    };
     let ident = unsafe { *((data + O_IP_ID) as *const [u8; 4]) };
     record(
-        src_proto as u32,
+        src,
         dst,
         meta(
             (src_proto >> 32) as u8,

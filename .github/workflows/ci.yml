@@ -133,6 +133,10 @@ jobs:
         run: cargo clippy -p velstra --all-targets --locked -- -D warnings
       - name: Build (release, embeds the eBPF object)
         run: cargo build --release --locked
+      - name: The eBPF object uses no register the kernel refuses
+        # bpf-linker's LLVM is on PATH from the action above. A load would say
+        # the same, but needs root; this needs neither.
+        run: ./tests/check-bpf-registers.sh target
       - name: Test control plane
         run: cargo test -p velstra --locked
       - name: Smoke-test the agent CLI (no root needed)
