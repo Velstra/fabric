@@ -2,6 +2,9 @@
 //! passes on stdin, and the result/error we print back. See the CNI spec:
 //! <https://github.com/containernetworking/cni/blob/main/SPEC.md>.
 
+use std::net::Ipv4Addr;
+
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 /// The CNI versions this plugin understands.
@@ -59,6 +62,65 @@ pub struct NetConf {
     /// Server name to validate against the controller's certificate.
     #[serde(rename = "tlsDomain")]
     pub tls_domain: Option<String>,
+
+    /// The result of the earlier ADD, which the runtime passes to CHECK (and
+    /// may pass to DEL). CHECK reads the expected interface and address from it.
+    #[serde(rename = "prevResult", default)]
+    pub prev_result: Option<PrevResult>,
+}
+
+/// The parts of a previous CNI result CHECK needs. Every field is optional on
+/// the wire, so a result written by another plugin in a chain still parses.
+#[derive(Debug, Default, Deserialize)]
+pub struct PrevResult {
+    #[serde(default)]
+    pub interfaces: Vec<PrevInterface>,
+    #[serde(default)]
+    pub ips: Vec<PrevIp>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrevInterface {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub sandbox: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrevIp {
+    pub address: String,
+    #[serde(default)]
+    pub interface: Option<usize>,
+}
+
+impl PrevResult {
+    /// The IPv4 address and prefix the earlier ADD gave the container-side
+    /// interface `ifname` inside `netns`: an `ips` entry whose `interface`
+    /// index names an `interfaces` entry with that name and sandbox.
+    pub fn address_for(&self, ifname: &str, netns: &str) -> Result<(Ipv4Addr, u8)> {
+        let index = self
+            .interfaces
+            .iter()
+            .position(|i| i.name == ifname && i.sandbox == netns)
+            .ok_or_else(|| {
+                anyhow!("prevResult lists no interface {ifname:?} in sandbox {netns:?}")
+            })?;
+        self.ips
+            .iter()
+            .filter(|ip| ip.interface == Some(index))
+            .find_map(|ip| parse_host_cidr_v4(&ip.address))
+            .ok_or_else(|| anyhow!("prevResult lists no IPv4 address for interface {ifname:?}"))
+    }
+}
+
+/// Parse `a.b.c.d/len` keeping the host bits (unlike a subnet parse, which
+/// masks them off). `None` for anything else, including IPv6.
+pub fn parse_host_cidr_v4(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 32).then_some(())?;
+    Some((addr.parse().ok()?, prefix))
 }
 
 impl NetConf {
@@ -204,5 +266,57 @@ mod tests {
         assert_eq!(v["interfaces"][0]["name"], "eth0");
         // An empty MAC is omitted, not serialized as "".
         assert!(v["interfaces"][0].get("mac").is_none());
+    }
+
+    /// If this fails, CHECK reads its expected address from the wrong entry of
+    /// a chained prevResult, or cannot read the result this plugin wrote.
+    #[test]
+    fn prev_result_yields_the_address_of_this_interface_only() {
+        let json = r#"{
+            "cniVersion": "1.0.0",
+            "name": "velstra",
+            "type": "velstra-cni",
+            "prevResult": {
+                "cniVersion": "1.0.0",
+                "interfaces": [
+                    {"name": "vel0123abcd"},
+                    {"name": "eth0", "mac": "02:00:0a:f4:00:05", "sandbox": "/var/run/netns/p"}
+                ],
+                "ips": [
+                    {"address": "fd00::5/64", "interface": 1},
+                    {"address": "10.244.0.5/16", "gateway": "10.244.0.1", "interface": 1},
+                    {"address": "10.9.9.9/32", "interface": 0}
+                ]
+            }
+        }"#;
+        let conf: NetConf = serde_json::from_str(json).unwrap();
+        let prev = conf.prev_result.expect("prevResult parsed");
+        assert_eq!(
+            prev.address_for("eth0", "/var/run/netns/p").unwrap(),
+            (Ipv4Addr::new(10, 244, 0, 5), 16)
+        );
+        // Wrong sandbox, wrong name: not ours.
+        assert!(prev.address_for("eth0", "/var/run/netns/other").is_err());
+        assert!(prev.address_for("eth1", "/var/run/netns/p").is_err());
+        // An interface with no IPv4 entry is an error, not a default.
+        let none = PrevResult {
+            interfaces: vec![PrevInterface {
+                name: "eth0".into(),
+                sandbox: "/ns".into(),
+            }],
+            ips: vec![],
+        };
+        assert!(none.address_for("eth0", "/ns").is_err());
+    }
+
+    #[test]
+    fn host_cidr_parse_keeps_host_bits() {
+        assert_eq!(
+            parse_host_cidr_v4("10.244.0.5/16"),
+            Some((Ipv4Addr::new(10, 244, 0, 5), 16))
+        );
+        assert_eq!(parse_host_cidr_v4("10.244.0.5/33"), None);
+        assert_eq!(parse_host_cidr_v4("10.244.0.5"), None);
+        assert_eq!(parse_host_cidr_v4("fd00::1/64"), None);
     }
 }

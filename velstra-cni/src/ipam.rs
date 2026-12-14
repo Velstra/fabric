@@ -117,6 +117,30 @@ impl Ipam {
         Ok(())
     }
 
+    /// The address leased to `owner`, if any. Read-only: CHECK uses it to
+    /// confirm the allocation an ADD made is still on record.
+    pub fn lookup(&self, owner: &str) -> Result<Option<Ipv4Addr>> {
+        for entry in
+            fs::read_dir(&self.dir).with_context(|| format!("reading {}", self.dir.display()))?
+        {
+            let path = entry?.path();
+            let Some(ip) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<Ipv4Addr>().ok())
+            else {
+                continue;
+            };
+            if fs::read_to_string(&path)
+                .with_context(|| format!("reading IPAM lease {}", path.display()))?
+                == owner
+            {
+                return Ok(Some(ip));
+            }
+        }
+        Ok(None)
+    }
+
     /// The kernel owns lock lifetime. A busy owner is never declared stale by
     /// elapsed time, and the shared lock inode is never removed or replaced.
     fn lock(&self) -> Result<fs::File> {
@@ -343,6 +367,20 @@ mod tests {
         ipam.release("c1").unwrap();
         // Next allocation reuses the freed address.
         assert_eq!(ipam.allocate("c2", None).unwrap().0, a);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lookup_finds_only_the_owners_lease() {
+        let root = temp_root();
+        let ipam = Ipam::open("net", "10.0.0.0/29", &root).unwrap();
+        let (a, ..) = ipam.allocate("c1", None).unwrap();
+        let (b, ..) = ipam.allocate("c2", None).unwrap();
+        assert_eq!(ipam.lookup("c1").unwrap(), Some(a));
+        assert_eq!(ipam.lookup("c2").unwrap(), Some(b));
+        assert_eq!(ipam.lookup("c3").unwrap(), None);
+        ipam.release("c1").unwrap();
+        assert_eq!(ipam.lookup("c1").unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

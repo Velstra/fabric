@@ -2,14 +2,16 @@
 //!
 //! A Kubernetes/CNI plugin that wires a pod into a Velstra-managed network: on
 //! `ADD` it allocates an IP (host-local IPAM), creates a veth pair into the pod
-//! netns, addresses and routes it, and returns a CNI result; on `DEL` it tears
-//! that down. The runtime invokes it with the `CNI_*` environment variables and
-//! the network config on stdin.
+//! netns, addresses and routes it, and returns a CNI result; on `CHECK` it
+//! verifies that attachment is still whole; on `DEL` it tears it down. The
+//! runtime invokes it with the `CNI_*` environment variables and the network
+//! config on stdin.
 //!
 //! This is the data-path plumbing slice. Attaching Velstra's XDP firewall/LB to
 //! each pod's host veth is done by the `velstra` agent (run as a DaemonSet)
 //! watching for the `vel*` interfaces this plugin creates — see `docs/`.
 
+mod check;
 mod cni;
 mod controller;
 mod ipam;
@@ -60,7 +62,7 @@ fn run() -> i32 {
     let outcome = match command.as_str() {
         "ADD" => cmd_add(&conf),
         "DEL" => cmd_del(&conf),
-        "CHECK" => Ok(None),
+        "CHECK" => cmd_check(&conf).map(|()| None),
         other => Err(anyhow!("unsupported CNI_COMMAND {other:?}")),
     };
 
@@ -218,6 +220,75 @@ fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
     Ok(None)
 }
 
+/// CNI CHECK: confirm the attachment the earlier ADD made is still whole —
+/// this plugin's own record of it (controller port record or IPAM lease), and
+/// the host veth, container address and routes the kernel holds — and fail
+/// with a CNI error naming what is missing or different.
+fn cmd_check(conf: &NetConf) -> Result<()> {
+    let netns = env("CNI_NETNS")?;
+    let ifname = env("CNI_IFNAME")?;
+    let container_id = env("CNI_CONTAINERID")?;
+    let host_veth = net::veth_name(&container_id);
+    let state_root = Path::new(DEFAULT_STATE_ROOT);
+
+    let prev = conf
+        .prev_result
+        .as_ref()
+        .ok_or_else(|| anyhow!("CHECK needs the prevResult of the earlier ADD"))?;
+    let (address, prefix) = prev.address_for(&ifname, &netns)?;
+    let subnet = conf
+        .subnet
+        .as_deref()
+        .ok_or_else(|| anyhow!("network config is missing `subnet`"))?;
+    let (subnet_prefix, gateway) = prefix_and_gateway(subnet, conf.gateway.as_deref())?;
+    if prefix != subnet_prefix {
+        bail!("prevResult gives {address}/{prefix}, but the network is a /{subnet_prefix}");
+    }
+
+    check_recorded(conf, state_root, &container_id, address)?;
+    let observed = net::observe(&netns, &ifname, &host_veth, address)?;
+    check::verify(
+        &check::Expected {
+            host_veth: &host_veth,
+            ifname: &ifname,
+            address,
+            prefix,
+            gateway,
+            require_xdp: !conf.controllers.is_empty(),
+        },
+        &observed,
+    )
+}
+
+/// The plugin's own record of the attachment: in controller mode the port
+/// record DEL needs to release the controller port; standalone, the IPAM lease
+/// for exactly the address the runtime was told about.
+fn check_recorded(
+    conf: &NetConf,
+    state_root: &Path,
+    container_id: &str,
+    address: Ipv4Addr,
+) -> Result<()> {
+    if !conf.controllers.is_empty() {
+        if read_port(state_root, container_id).is_none() {
+            bail!("CHECK failed: no controller port is recorded for container {container_id}");
+        }
+        return Ok(());
+    }
+    let subnet = conf
+        .subnet
+        .as_deref()
+        .ok_or_else(|| anyhow!("network config is missing `subnet`"))?;
+    let ipam = Ipam::open(&conf.name, subnet, state_root)?;
+    match ipam.lookup(container_id)? {
+        Some(leased) if leased == address => Ok(()),
+        Some(leased) => {
+            bail!("CHECK failed: container {container_id} holds lease {leased}, not {address}")
+        }
+        None => bail!("CHECK failed: no IPAM lease is recorded for container {container_id}"),
+    }
+}
+
 /// Build the CNI ADD result. An empty `mac` is omitted by the serializer.
 fn cni_result(
     conf: &NetConf,
@@ -345,6 +416,60 @@ mod tests {
         assert_eq!(gw, "10.9.9.9".parse::<Ipv4Addr>().unwrap());
 
         assert!(prefix_and_gateway("not-a-cidr", None).is_err());
+    }
+
+    fn test_conf(controllers: &[&str]) -> NetConf {
+        NetConf {
+            cni_version: "1.0.0".into(),
+            name: "check-net".into(),
+            plugin_type: "velstra-cni".into(),
+            subnet: Some("10.0.0.0/29".into()),
+            gateway: None,
+            controllers: controllers.iter().map(|c| c.to_string()).collect(),
+            vni: Some(5000),
+            node: Some("node-a".into()),
+            node_file: None,
+            tls_ca: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_domain: None,
+            prev_result: None,
+        }
+    }
+
+    fn test_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "velstra-cni-main-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    /// If this fails, CHECK passes an attachment whose ownership record is gone
+    /// — exactly the state in which a later DEL can no longer release it.
+    #[test]
+    fn check_requires_the_recorded_lease_or_port() {
+        let root = test_root("check");
+        let standalone = test_conf(&[]);
+        let ipam = Ipam::open(&standalone.name, "10.0.0.0/29", &root).unwrap();
+        let (ip, ..) = ipam.allocate("pod-a", None).unwrap();
+
+        check_recorded(&standalone, &root, "pod-a", ip).unwrap();
+        let wrong = Ipv4Addr::new(10, 0, 0, 6);
+        let err = check_recorded(&standalone, &root, "pod-a", wrong).unwrap_err();
+        assert!(err.to_string().contains("holds lease"), "{err}");
+        ipam.release("pod-a").unwrap();
+        let err = check_recorded(&standalone, &root, "pod-a", ip).unwrap_err();
+        assert!(err.to_string().contains("no IPAM lease"), "{err}");
+
+        let controller = test_conf(&["http://127.0.0.1:1"]);
+        let err = check_recorded(&controller, &root, "pod-b", ip).unwrap_err();
+        assert!(err.to_string().contains("no controller port"), "{err}");
+        record_port(&root, "pod-b", "port-5000-10.0.0.2").unwrap();
+        check_recorded(&controller, &root, "pod-b", ip).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
