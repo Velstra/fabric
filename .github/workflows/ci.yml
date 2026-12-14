@@ -25,21 +25,17 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Which nightly compiles the data plane, and therefore which LLVM bpf-linker
-  # is built against.
+  # is built against. Dated, so a rustc or LLVM change reaches the data plane
+  # only as a reviewed change to this line.
   #
-  # Pinned, and not out of caution: rustc's rolling nightly is on LLVM 23,
-  # whose BPF backend emits `r11` — a register the instruction set does not
-  # have — and the kernel refuses the load outright with "R11 is invalid".
-  # Measured on the same tree: twelve `r11` references in the object built with
-  # LLVM 23, none in the one built with LLVM 22. Velstra/fabric#8 tracks
-  # getting rid of this; when it is gone, delete the variable and the two
-  # steps that read it.
-  #
-  # As late as an LLVM-22 nightly goes: rustc moved to 23 somewhere between
-  # 2026-07-20 (still 22) and 2026-08-15 (23), and 2026-08-01 is on the right
-  # side of it. Measured on this tree, that toolchain builds the data plane
-  # with no `r11` in the object at all.
-  VELSTRA_EBPF_TOOLCHAIN: nightly-2026-08-01
+  # LLVM 23's BPF backend passes the sixth and later arguments of a BPF-to-BPF
+  # call on the stack through `r11`, a register the instruction set does not
+  # have, and the kernel refuses the load with "R11 is invalid"
+  # (Velstra/fabric#8). Every call the data plane makes stays within five
+  # arguments, and the `build` job disassembles the object and fails on any
+  # `r11` (tests/check-bpf-registers.sh), so a new call that crosses the line
+  # is caught before it reaches a kernel.
+  VELSTRA_EBPF_TOOLCHAIN: nightly-2026-12-14
 
 jobs:
   # Fast lane: the std-testable crates (logic, config, gRPC). No eBPF toolchain,
