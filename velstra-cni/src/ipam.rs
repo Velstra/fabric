@@ -94,8 +94,12 @@ impl Ipam {
     /// Release every address held by `container_id` (idempotent).
     pub fn release(&self, container_id: &str) -> Result<()> {
         let _lock = self.lock()?;
-        for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
+        for entry in
+            fs::read_dir(&self.dir).with_context(|| format!("reading {}", self.dir.display()))?
+        {
+            let path = entry
+                .with_context(|| format!("reading {}", self.dir.display()))?
+                .path();
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -111,8 +115,8 @@ impl Ipam {
                     .with_context(|| format!("removing IPAM lease {}", path.display()))?;
             }
         }
-        fs::File::open(&self.dir)?
-            .sync_all()
+        fs::File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
             .context("syncing released IPAM leases")?;
         Ok(())
     }

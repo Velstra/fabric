@@ -212,12 +212,22 @@ fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
         return Ok(None);
     }
 
-    if let Some(subnet) = conf.subnet.as_deref()
-        && let Ok(ipam) = Ipam::open(&conf.name, subnet, Path::new(DEFAULT_STATE_ROOT))
-    {
-        let _ = ipam.release(&container_id);
-    }
+    release_lease(conf, Path::new(DEFAULT_STATE_ROOT), &container_id)?;
     Ok(None)
+}
+
+/// Standalone DEL: free the IPAM lease held by `owner`. A lease that is
+/// already gone is success (DEL is idempotent), but failing to open or update
+/// the lease store is not: reporting success then would leak the address for
+/// good, because the runtime never retries a DEL it was told succeeded.
+fn release_lease(conf: &NetConf, state_root: &Path, owner: &str) -> Result<()> {
+    // Without a subnet no ADD could have allocated anything to release.
+    let Some(subnet) = conf.subnet.as_deref() else {
+        return Ok(());
+    };
+    Ipam::open(&conf.name, subnet, state_root)
+        .and_then(|ipam| ipam.release(owner))
+        .with_context(|| format!("releasing the IPAM lease of {owner}"))
 }
 
 /// CNI CHECK: confirm the attachment the earlier ADD made is still whole —
@@ -468,6 +478,51 @@ mod tests {
         assert!(err.to_string().contains("no controller port"), "{err}");
         record_port(&root, "pod-b", "port-5000-10.0.0.2").unwrap();
         check_recorded(&controller, &root, "pod-b", ip).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// If this fails, a standalone DEL either reports success while the lease
+    /// store could not be read or written (leaking the address, since the
+    /// runtime will not retry), or stops being idempotent for an attachment
+    /// that is already gone.
+    #[test]
+    fn standalone_del_reports_storage_failures_but_not_absent_leases() {
+        let root = test_root("release");
+        let conf = test_conf(&[]);
+
+        // Nothing allocated yet: DEL of an unknown container succeeds.
+        release_lease(&conf, &root, "never-added").unwrap();
+
+        let ipam = Ipam::open(&conf.name, "10.0.0.0/29", &root).unwrap();
+        let (mine, ..) = ipam.allocate("pod-a", None).unwrap();
+        let (theirs, ..) = ipam.allocate("pod-b", None).unwrap();
+        release_lease(&conf, &root, "pod-a").unwrap();
+        assert_eq!(ipam.lookup("pod-a").unwrap(), None);
+        assert_eq!(ipam.lookup("pod-b").unwrap(), Some(theirs));
+        // A repeated DEL is still success.
+        release_lease(&conf, &root, "pod-a").unwrap();
+
+        // An unreadable lease entry is a storage failure, not "nothing to do".
+        std::fs::create_dir(root.join(&conf.name).join("10.0.0.6")).unwrap();
+        let err = release_lease(&conf, &root, "pod-b").unwrap_err();
+        assert!(format!("{err:#}").contains("releasing the IPAM lease of pod-b"));
+        // Once storage recovers, the retried DEL completes.
+        std::fs::remove_dir(root.join(&conf.name).join("10.0.0.6")).unwrap();
+        release_lease(&conf, &root, "pod-b").unwrap();
+        assert_eq!(ipam.lookup("pod-b").unwrap(), None);
+        assert_eq!(ipam.allocate("pod-c", None).unwrap().0, mine);
+
+        // A state root that cannot be opened at all is a failure too.
+        let blocked = test_root("release-blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        assert!(release_lease(&conf, &blocked, "pod-a").is_err());
+        let _ = std::fs::remove_file(&blocked);
+
+        // No subnet: no ADD could have allocated, so there is nothing to free.
+        let mut no_subnet = test_conf(&[]);
+        no_subnet.subnet = None;
+        release_lease(&no_subnet, &blocked, "pod-a").unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
     }
