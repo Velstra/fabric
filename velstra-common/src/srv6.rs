@@ -146,6 +146,15 @@ impl Srv6Config {
         let overhead = (SRV6_L2_OUTER_LEN - 14) as u16; // outer IPv6 = 40
         self.underlay_mtu.saturating_sub(overhead)
     }
+
+    /// The largest inner **IP packet** that fits: [`Self::max_inner_len`] less
+    /// the inner Ethernet header, i.e. `underlay_mtu - 54` (1446 on a 1500-byte
+    /// underlay). The MTU the encapsulation guard announces to a sender whose
+    /// packet is too big, and the MTU a tenant interface should be given.
+    #[inline]
+    pub const fn inner_ip_mtu(&self) -> u16 {
+        self.max_inner_len().saturating_sub(14)
+    }
 }
 
 // SAFETY: `#[repr(C)]`, byte arrays + `u16` + bytes, padding explicitly zeroed.

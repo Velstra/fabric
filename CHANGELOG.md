@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **The overlay tells a sender when its packet is too big for the underlay
+  (#31).** The VXLAN/Geneve and SRv6 encapsulation guards dropped an oversized
+  inner frame with only the `overlay_too_big` counter, so a DF sender never
+  learned the path MTU. TCP stalled on its first full-size segment and UDP
+  timed out. An IPv4 packet with DF set is now answered with ICMP
+  Fragmentation Needed carrying the tenant IP MTU (`underlay_mtu - 50` for
+  VXLAN/Geneve, `- 54` for SRv6), from the inner destination back out the
+  ingress port. The rules follow Linux's bridged-tunnel PMTU reply: no
+  answer without exactly DF, to ICMP errors, to broadcast or multicast, or
+  below 576. Answers are rate-limited host-wide to 1000/s with a burst of 50
+  and counted in the new `overlay_pmtu_icmp` counter. Packets without DF are
+  still dropped without an answer. Inner IPv6 and flooded frames get no error;
+  see [Path MTU](docs/overlay.md#path-mtu).
+
 ### Changed
 
 - **The agent verifies its eBPF programs on several threads at start-up.**

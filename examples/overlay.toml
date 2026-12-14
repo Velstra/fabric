@@ -24,7 +24,7 @@ default_action = "pass"
 local_vtep     = "10.10.0.1"
 underlay_iface = "eth0"
 encap          = "vxlan"
-underlay_mtu   = 1500          # inner frames must be <= 1464 bytes (mtu - 36)
+underlay_mtu   = 1500          # inner frames <= 1464 bytes (mtu - 36): tenant IP MTU 1450 (mtu - 50)
 
 # The tenant's firewall policy (its security group). This is *independent* of the
 # overlay segment: the same ruleset can front ports on different VNIs, and one VNI

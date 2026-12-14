@@ -71,6 +71,7 @@ mod icmp_nat;
 mod icmp_related;
 mod link_layer;
 mod napt_domain;
+mod pmtu;
 mod reject_v6;
 mod telemetry;
 use aya_log_ebpf::info;
@@ -4455,13 +4456,30 @@ pub fn velstra_forward(ctx: XdpContext) -> u32 {
 const ENCAP_MISS: u32 = u32::MAX;
 /// [`encap_phase`]: a bounds check failed (the caller's `Err(())`).
 const ENCAP_MALFORMED: u32 = u32::MAX - 1;
+/// [`encap_phase`]: the MTU guard refused the frame; the low 16 bits carry the
+/// tenant MTU to announce ([`encap_too_big`]). The caller answers it with
+/// `pmtu::frag_needed`, so that subprogram's frame stacks on
+/// `velstra_forward`'s alone and not on `encap_phase`'s as well: all three
+/// together were 576 bytes, past the verifier's 512.
+const ENCAP_TOO_BIG: u32 = 0x4000_0000;
+/// The upper half of an [`encap_phase`] result that marks [`ENCAP_TOO_BIG`];
+/// no XDP action and neither other sentinel has these bits.
+const ENCAP_TOO_BIG_MASK: u32 = 0xffff_0000;
+
+/// The [`encap_phase`] result for a frame the MTU guard refused, announcing
+/// `mtu` to a sender that may be told.
+#[inline(always)]
+const fn encap_too_big(mtu: u16) -> u32 {
+    ENCAP_TOO_BIG | mtu as u32
+}
 
 /// Phase 4, overlay encapsulation, as its own BPF function: the SRv6 path
 /// (B9) when the host runs that wire format — a tenant frame whose inner
 /// destination MAC resolves to a remote End.DT2U service SID is wrapped in
 /// outer Ethernet + IPv6 — and otherwise VXLAN/Geneve when this tenant's inner
 /// destination lives on another host. Either redirects onto the underlay; a
-/// miss means "local" and returns [`ENCAP_MISS`].
+/// miss means "local" and returns [`ENCAP_MISS`], a frame too big for the
+/// underlay [`ENCAP_TOO_BIG`].
 ///
 /// Out of line for the verifier's combined-stack limit: inlined, the outer
 /// headers it builds sat in `velstra_forward`'s frame, and that frame plus
@@ -4567,6 +4585,9 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
     match encap_phase(ctx, s, ttl, ip_checksum) {
         ENCAP_MISS => {}
         ENCAP_MALFORMED => return Err(()),
+        refused if refused & ENCAP_TOO_BIG_MASK == ENCAP_TOO_BIG => {
+            return Ok(pmtu::frag_needed(ctx, refused as u16));
+        }
         action => return Ok(action),
     }
 
@@ -5883,8 +5904,9 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
 /// Ethernet + IPv6 stack (reduced encap — a single SID in the IPv6 destination,
 /// no SRH) and redirect it onto the underlay.
 ///
-/// Returns `Ok(Some(action))` when it took over the packet, or `Ok(None)` to
-/// fall through (no SRv6 FDB entry / SRv6 disabled — treated as local).
+/// Returns `Ok(Some(action))` when it took over the packet (or
+/// [`encap_too_big`] when the MTU guard refused it), or `Ok(None)` to fall
+/// through (no SRv6 FDB entry / SRv6 disabled — treated as local).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_srv6_encap(
@@ -5970,10 +5992,11 @@ fn try_srv6_encap(
 
     // MTU guard: the outer IPv6 header adds 40 bytes; if the result would exceed
     // the underlay MTU, drop loudly rather than emit a frame the underlay silently
-    // black-holes. Size the tenant MTU to `underlay_mtu - 40`.
+    // black-holes, and tell a DF sender the MTU that does fit (`underlay_mtu - 54`
+    // for the inner IP packet) with ICMP Fragmentation Needed — see `pmtu`.
     if inner_len > scfg.max_inner_len() {
         bump(Counter::OverlayTooBig);
-        return Ok(Some(xdp_action::XDP_DROP));
+        return Ok(Some(encap_too_big(scfg.inner_ip_mtu())));
     }
 
     // Per-CPU slot rather than this frame: see `SRV6_ENCAP_SCRATCH`.
@@ -6119,8 +6142,9 @@ fn try_decap_inner(ctx: &XdpContext, ihl_bytes: usize) -> Result<u32, ()> {
 /// encapsulated with the tenant's **L3** VNI (symmetric IRB).
 ///
 /// Returns `Ok(Some(action))` when it took over the packet (redirected, or passed
-/// after a failed head-grow), or `Ok(None)` to fall through (no FDB entry / the
-/// overlay is disabled — the destination is treated as local).
+/// after a failed head-grow, or [`encap_too_big`] when the MTU guard refused
+/// it), or `Ok(None)` to fall through (no FDB entry / the overlay is disabled —
+/// the destination is treated as local).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn try_encap(
@@ -6211,11 +6235,14 @@ fn try_encap(
 
     // MTU guard: encapsulating would add the outer headers; if the result would
     // exceed the underlay MTU, drop loudly (a counter) rather than emit a frame
-    // the underlay silently black-holes. Operators must size the tenant MTU to
-    // `underlay_mtu - 36` (or enable jumbo frames on the underlay).
+    // the underlay silently black-holes, and tell a DF sender the MTU that does
+    // fit with ICMP Fragmentation Needed — see `pmtu`. Operators should still
+    // size the tenant interface MTU to `underlay_mtu - 50` (the inner IP packet;
+    // the frame limit is `underlay_mtu - 36`) or enable jumbo frames on the
+    // underlay: a packet without DF can only be dropped.
     if inner_len > ocfg.max_inner_len() {
         bump(Counter::OverlayTooBig);
-        return Ok(Some(xdp_action::XDP_DROP));
+        return Ok(Some(encap_too_big(ocfg.inner_ip_mtu())));
     }
 
     // Built into a per-CPU slot, never onto this frame: see `ENCAP_SCRATCH`.

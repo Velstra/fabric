@@ -48,6 +48,7 @@ mod npt;
 mod overlay;
 mod packet;
 pub mod parse;
+mod pmtu;
 mod policy;
 mod portal;
 mod ratelimit;
@@ -114,6 +115,12 @@ pub use packet::{
     llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
 };
 pub use parse::{ParseResult, parse_frame};
+pub use pmtu::{
+    ICMP_FRAG_NEEDED, ICMP_FRAG_NEEDED_FRAME, ICMP_FRAG_NEEDED_PREPEND, ICMP_FRAG_NEEDED_QUOTE,
+    ICMP_FRAG_NEEDED_TOTAL_LEN, PMTU_ICMP_BURST, PMTU_ICMP_MIN_MTU, PMTU_ICMP_RATE,
+    icmp_frag_needed_allowed, icmp_frag_needed_header, icmp_frag_needed_ip_header,
+    icmp_frag_needed_message, icmp_is_error, plan_icmp_frag_needed,
+};
 pub use policy::{
     Action, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, Counter, MAX_BLOCKLIST, MAX_RULE_LIMITS,
     PORT_RULE_IN_ONLY, PORT_RULE_LOG, PORT_RULE_OUT_ONLY, PORT_RULE_PRESENT, PORT_RULE_V4_ONLY,

@@ -446,11 +446,17 @@ pub enum Counter {
     /// packet is refused instead of overwriting it (DP-24). Reason subset of
     /// DroppedRule.
     NatClaimCollision = 54,
+    /// An overlay encapsulation guard answered a too-big IPv4 packet with ICMP
+    /// Fragmentation Needed carrying the tenant MTU. A subset of
+    /// [`Counter::OverlayTooBig`], which still counts every refused frame; the
+    /// difference is frames that were not answered (no DF, an ICMP error, a
+    /// group address, IP options, or over the answer rate limit).
+    OverlayPmtuIcmp = 55,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 55;
+    pub const COUNT: u32 = 56;
 
     /// The array index of this counter.
     #[inline]
@@ -511,6 +517,7 @@ impl Counter {
             52 => Counter::FragmentNatTranslated,
             53 => Counter::NatOpenerRequired,
             54 => Counter::NatClaimCollision,
+            55 => Counter::OverlayPmtuIcmp,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -582,6 +589,7 @@ impl Counter {
             Counter::FragmentNatTranslated => "fragment_nat_translated",
             Counter::NatOpenerRequired => "nat_opener_required",
             Counter::NatClaimCollision => "nat_claim_collision",
+            Counter::OverlayPmtuIcmp => "overlay_pmtu_icmp",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1340,7 +1348,10 @@ mod tests {
             "egress_nat_unsupported_dropped"
         );
         assert_eq!(Counter::NatClaimCollision.index(), 54);
-        assert_eq!(Counter::COUNT, 55);
+        assert_eq!(Counter::OverlayTooBig.index(), 19);
+        assert_eq!(Counter::OverlayPmtuIcmp.index(), 55);
+        assert_eq!(Counter::OverlayPmtuIcmp.label(), "overlay_pmtu_icmp");
+        assert_eq!(Counter::COUNT, 56);
     }
 
     #[test]
