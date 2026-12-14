@@ -16,20 +16,18 @@ mod cni;
 mod controller;
 mod ipam;
 mod net;
+mod record;
 
-use std::{
-    io::Read,
-    net::Ipv4Addr,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{io::Read, net::Ipv4Addr, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::{
     cni::{CniError, CniResult, Dns, Interface, IpConfig, NetConf, Route, SUPPORTED_VERSIONS},
+    controller::operation_deadline,
     ipam::{DEFAULT_STATE_ROOT, Ipam},
+    record::PortRecord,
 };
 
 fn main() {
@@ -157,8 +155,42 @@ fn cmd_add_controller(
     let (prefix, gateway) = prefix_and_gateway(subnet, conf.gateway.as_deref())?;
     let node = resolve_node_id(conf)?;
     let tls = conf.tls_options();
+    let state_root = Path::new(DEFAULT_STATE_ROOT);
 
-    let port = controller::create_port(&conf.controllers, &tls, vni, &node, host_veth, None)?;
+    // Record the create before sending it: if it times out after the leader
+    // committed it, this is what lets DEL find the port again.
+    let pending = PortRecord::Pending {
+        host: node.clone(),
+        tap: host_veth.to_string(),
+    };
+    record::write(state_root, container_id, &pending)?;
+    let port = match controller::create_port(
+        &conf.controllers,
+        &tls,
+        vni,
+        &node,
+        host_veth,
+        operation_deadline(),
+    ) {
+        Ok(port) => port,
+        Err(failure) => {
+            return Err(record::settle_failed_create(
+                state_root,
+                container_id,
+                failure,
+                || {
+                    controller::reclaim_port(
+                        &conf.controllers,
+                        &tls,
+                        vni,
+                        &node,
+                        host_veth,
+                        operation_deadline(),
+                    )
+                },
+            ));
+        }
+    };
     let ip_addr: Ipv4Addr = port
         .ip
         .parse()
@@ -174,7 +206,7 @@ fn cmd_add_controller(
         Some(&port.mac),
     ) {
         // Roll back the port so a retry can reuse the address.
-        let _ = controller::remove_port(&conf.controllers, &tls, &port.id);
+        let _ = controller::remove_port(&conf.controllers, &tls, &port.id, operation_deadline());
         return Err(e.context("setting up pod networking"));
     }
 
@@ -185,12 +217,12 @@ fn cmd_add_controller(
     // firewall never attaches, rather than admitting an unenforced pod.
     if let Err(e) = net::wait_for_xdp(host_veth, XDP_ENFORCE_TIMEOUT) {
         let _ = net::teardown(host_veth);
-        let _ = controller::remove_port(&conf.controllers, &tls, &port.id);
+        let _ = controller::remove_port(&conf.controllers, &tls, &port.id, operation_deadline());
         return Err(e.context("waiting for the firewall to attach to the pod interface"));
     }
 
     // Remember the port id so DEL (which only gets the container id) can find it.
-    record_port(Path::new(DEFAULT_STATE_ROOT), container_id, &port.id)?;
+    record::write(state_root, container_id, &PortRecord::Port(port.id.clone()))?;
 
     Ok(Some(cni_result(
         conf, ifname, netns, ip_addr, prefix, gateway, &port.mac,
@@ -206,9 +238,31 @@ fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
         // Keep the port record until the controller accepts deletion. Dropping
         // it first makes a failed DEL unrecoverable: the retry no longer knows
         // which port still holds the address.
-        release_recorded_port(Path::new(DEFAULT_STATE_ROOT), &container_id, |port_id| {
-            controller::remove_port(&conf.controllers, &conf.tls_options(), port_id)
-        })?;
+        // A pending record is a create whose outcome ADD never learned; the
+        // port is found again through the leader and removed.
+        let tls = conf.tls_options();
+        record::release(
+            Path::new(DEFAULT_STATE_ROOT),
+            &container_id,
+            |port_id| {
+                controller::remove_port(&conf.controllers, &tls, port_id, operation_deadline())
+                    .map_err(|f| anyhow!("removing controller port {port_id}: {f}"))
+            },
+            |host, tap| {
+                let vni = conf
+                    .vni
+                    .ok_or_else(|| anyhow!("controller mode requires `vni`"))?;
+                controller::reclaim_port(
+                    &conf.controllers,
+                    &tls,
+                    vni,
+                    host,
+                    tap,
+                    operation_deadline(),
+                )
+                .map_err(|f| anyhow!("reclaiming the port of a timed-out create on {tap}: {f}"))
+            },
+        )?;
         return Ok(None);
     }
 
@@ -280,7 +334,7 @@ fn check_recorded(
     address: Ipv4Addr,
 ) -> Result<()> {
     if !conf.controllers.is_empty() {
-        if read_port(state_root, container_id).is_none() {
+        if record::read(state_root, container_id)?.is_none() {
             bail!("CHECK failed: no controller port is recorded for container {container_id}");
         }
         return Ok(());
@@ -362,55 +416,6 @@ fn resolve_node_id(conf: &NetConf) -> Result<String> {
     bail!("could not determine node id (set `node`, `nodeFile`, or a hostname)")
 }
 
-/// Path of the per-container record mapping a container id to its port id.
-fn port_record_path(state_root: &Path, container_id: &str) -> PathBuf {
-    state_root.join("ports").join(container_id)
-}
-
-/// Persist `container_id -> port_id` so DEL can later find the port to remove.
-fn record_port(state_root: &Path, container_id: &str, port_id: &str) -> Result<()> {
-    let path = port_record_path(state_root, container_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(&path, port_id).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
-/// Read and delete the port id recorded for `container_id` (idempotent).
-#[cfg(test)]
-fn take_port(state_root: &Path, container_id: &str) -> Option<String> {
-    let id = read_port(state_root, container_id)?;
-    forget_port(state_root, container_id);
-    Some(id)
-}
-
-fn read_port(state_root: &Path, container_id: &str) -> Option<String> {
-    let path = port_record_path(state_root, container_id);
-    let id = std::fs::read_to_string(&path).ok()?.trim().to_string();
-    (!id.is_empty()).then_some(id)
-}
-
-fn forget_port(state_root: &Path, container_id: &str) {
-    let _ = std::fs::remove_file(port_record_path(state_root, container_id));
-}
-
-/// Delete the controller port, then the local record. `remove` failing leaves
-/// the record in place so the next DEL can retry the same port id.
-fn release_recorded_port(
-    state_root: &Path,
-    container_id: &str,
-    mut remove: impl FnMut(&str) -> Result<()>,
-) -> Result<Option<String>> {
-    let Some(port_id) = read_port(state_root, container_id) else {
-        return Ok(None);
-    };
-    remove(&port_id)?;
-    forget_port(state_root, container_id);
-    Ok(Some(port_id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +452,7 @@ mod tests {
         }
     }
 
-    fn test_root(tag: &str) -> PathBuf {
+    fn test_root(tag: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "velstra-cni-main-test-{tag}-{}",
             std::process::id()
@@ -476,7 +481,12 @@ mod tests {
         let controller = test_conf(&["http://127.0.0.1:1"]);
         let err = check_recorded(&controller, &root, "pod-b", ip).unwrap_err();
         assert!(err.to_string().contains("no controller port"), "{err}");
-        record_port(&root, "pod-b", "port-5000-10.0.0.2").unwrap();
+        record::write(
+            &root,
+            "pod-b",
+            &PortRecord::Port("port-5000-10.0.0.2".into()),
+        )
+        .unwrap();
         check_recorded(&controller, &root, "pod-b", ip).unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
@@ -523,46 +533,6 @@ mod tests {
         let mut no_subnet = test_conf(&[]);
         no_subnet.subnet = None;
         release_lease(&no_subnet, &blocked, "pod-a").unwrap();
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn port_record_roundtrips_then_is_consumed() {
-        let root = std::env::temp_dir().join(format!("velstra-cni-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-
-        record_port(&root, "container-xyz", "port-5000-192.168.100.5").unwrap();
-        // First take returns the id; a second take finds nothing (consumed).
-        assert_eq!(
-            take_port(&root, "container-xyz").as_deref(),
-            Some("port-5000-192.168.100.5")
-        );
-        assert_eq!(take_port(&root, "container-xyz"), None);
-        // Unknown container ids are simply absent.
-        assert_eq!(take_port(&root, "never-seen"), None);
-
-        record_port(&root, "container-retry", "port-5001").unwrap();
-        let failure = release_recorded_port(&root, "container-retry", |_| {
-            bail!("controller unavailable")
-        });
-        assert!(failure.is_err());
-        assert_eq!(
-            read_port(&root, "container-retry").as_deref(),
-            Some("port-5001")
-        );
-        assert_eq!(
-            release_recorded_port(&root, "container-retry", |_| Ok(()))
-                .unwrap()
-                .as_deref(),
-            Some("port-5001")
-        );
-        assert_eq!(read_port(&root, "container-retry"), None);
-        assert_eq!(
-            release_recorded_port(&root, "container-retry", |_| bail!("must not be called"))
-                .unwrap(),
-            None
-        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
