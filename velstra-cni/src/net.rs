@@ -12,18 +12,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-/// Deterministic, ≤15-char host-side veth name derived from the container id, so
-/// DEL (which only gets the id) can find and delete the same interface.
-pub fn veth_name(container_id: &str) -> String {
-    // FNV-1a, truncated to 32 bits.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in container_id.bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("vel{:08x}", hash as u32) // "vel" + 8 hex = 11 chars
-}
-
 /// Run an `ip` command, surfacing stderr on failure.
 fn ip(args: &[&str]) -> Result<()> {
     let out = Command::new("ip")
@@ -143,7 +131,9 @@ pub fn setup(
 ) -> Result<()> {
     let link = NetnsLink::create(netns)?;
     let ns = link.name();
-    let peer = format!("{host_veth}p"); // temporary; renamed to ifname inside the ns
+    // Temporary; renamed to `ifname` inside the ns. `vep` keeps it as short as
+    // the host name and apart from every host veth (`vel`).
+    let peer = format!("vep{}", host_veth.strip_prefix("vel").unwrap_or(host_veth));
 
     // Remove any leftover from a previous, half-finished ADD with the same id.
     let _ = ip(&["link", "del", host_veth]);
@@ -331,14 +321,5 @@ mod tests {
     #[test]
     fn tearing_down_an_absent_interface_succeeds() {
         teardown("vel-no-such-if").unwrap();
-    }
-
-    #[test]
-    fn veth_name_is_deterministic_and_short() {
-        let a = veth_name("abc123");
-        assert_eq!(a, veth_name("abc123"));
-        assert_ne!(a, veth_name("abc124"));
-        assert!(a.len() <= 15, "ifname too long: {a}");
-        assert!(a.starts_with("vel"));
     }
 }

@@ -16,6 +16,7 @@ mod check;
 mod cni;
 mod controller;
 mod ipam;
+mod key;
 mod net;
 mod record;
 
@@ -28,6 +29,7 @@ use crate::{
     cni::{CniError, CniResult, Dns, Interface, IpConfig, NetConf, Route, SUPPORTED_VERSIONS},
     controller::operation_deadline,
     ipam::{DEFAULT_STATE_ROOT, Ipam},
+    key::{AttachmentKey, Located},
 };
 
 fn main() {
@@ -105,8 +107,8 @@ fn env(key: &str) -> Result<String> {
 fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
     let netns = env("CNI_NETNS")?;
     let ifname = env("CNI_IFNAME")?;
-    let container_id = env("CNI_CONTAINERID")?;
-    let host_veth = net::veth_name(&container_id);
+    let key = AttachmentKey::new(&conf.name, &env("CNI_CONTAINERID")?, &ifname)?;
+    let host_veth = key.host_veth();
     let state_root = Path::new(DEFAULT_STATE_ROOT);
     let plumbing = attach::HostNet {
         netns: &netns,
@@ -129,7 +131,7 @@ fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
         };
         let added = attach::add_controller(
             state_root,
-            &container_id,
+            &key.id(),
             &host_veth,
             prefix,
             gateway,
@@ -155,7 +157,7 @@ fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
     let ipam = Ipam::open(&conf.name, subnet, state_root)?;
     let (ip_addr, prefix, gateway) = attach::add_standalone(
         &ipam,
-        &container_id,
+        &key.id(),
         conf.gateway.as_deref(),
         &host_veth,
         &plumbing,
@@ -167,10 +169,12 @@ fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
 
 fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
     // DEL must succeed even if the resources are already gone.
-    let container_id = env("CNI_CONTAINERID")?;
+    let key = AttachmentKey::new(&conf.name, &env("CNI_CONTAINERID")?, &env("CNI_IFNAME")?)?;
+    let state_root = Path::new(DEFAULT_STATE_ROOT);
+    let located = locate(conf, state_root, &key)?;
     // The interface goes first: its address must not be released (to the
     // controller or the lease pool) while an interface still wears it.
-    net::teardown(&net::veth_name(&container_id))?;
+    net::teardown(&located.host_veth)?;
 
     if !conf.controllers.is_empty() {
         // Keep the port record until the controller accepts deletion. Dropping
@@ -180,8 +184,8 @@ fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
         // port is found again through the leader and removed.
         let tls = conf.tls_options();
         record::release(
-            Path::new(DEFAULT_STATE_ROOT),
-            &container_id,
+            state_root,
+            &located.record,
             |port_id| {
                 controller::remove_port(&conf.controllers, &tls, port_id, operation_deadline())
                     .map_err(|f| anyhow!("removing controller port {port_id}: {f}"))
@@ -204,8 +208,22 @@ fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
         return Ok(None);
     }
 
-    release_lease(conf, Path::new(DEFAULT_STATE_ROOT), &container_id)?;
+    release_lease(conf, state_root, &located.record)?;
     Ok(None)
+}
+
+/// Where the state of `key` lives: this version's layout, or the container-id
+/// layout of earlier versions for an attachment made before an upgrade.
+fn locate(conf: &NetConf, state_root: &Path, key: &AttachmentKey) -> Result<Located> {
+    let located = if !conf.controllers.is_empty() {
+        key::locate_port_record(state_root, key)
+    } else if let Some(subnet) = conf.subnet.as_deref() {
+        Ipam::open(&conf.name, subnet, state_root).and_then(|ipam| key::locate_lease(&ipam, key))
+    } else {
+        // Without a subnet no ADD could have allocated anything.
+        Ok(key.current())
+    };
+    located.with_context(|| format!("finding the state of attachment {}", key.id()))
 }
 
 /// Standalone DEL: free the IPAM lease held by `owner`. A lease that is
@@ -229,8 +247,7 @@ fn release_lease(conf: &NetConf, state_root: &Path, owner: &str) -> Result<()> {
 fn cmd_check(conf: &NetConf) -> Result<()> {
     let netns = env("CNI_NETNS")?;
     let ifname = env("CNI_IFNAME")?;
-    let container_id = env("CNI_CONTAINERID")?;
-    let host_veth = net::veth_name(&container_id);
+    let key = AttachmentKey::new(&conf.name, &env("CNI_CONTAINERID")?, &ifname)?;
     let state_root = Path::new(DEFAULT_STATE_ROOT);
 
     let prev = conf
@@ -247,11 +264,12 @@ fn cmd_check(conf: &NetConf) -> Result<()> {
         bail!("prevResult gives {address}/{prefix}, but the network is a /{subnet_prefix}");
     }
 
-    check_recorded(conf, state_root, &container_id, address)?;
-    let observed = net::observe(&netns, &ifname, &host_veth, address)?;
+    let located = locate(conf, state_root, &key)?;
+    check_recorded(conf, state_root, &located.record, address)?;
+    let observed = net::observe(&netns, &ifname, &located.host_veth, address)?;
     check::verify(
         &check::Expected {
-            host_veth: &host_veth,
+            host_veth: &located.host_veth,
             ifname: &ifname,
             address,
             prefix,
@@ -265,15 +283,16 @@ fn cmd_check(conf: &NetConf) -> Result<()> {
 /// The plugin's own record of the attachment: in controller mode the port
 /// record DEL needs to release the controller port; standalone, the IPAM lease
 /// for exactly the address the runtime was told about.
+/// `record` is the port record name or lease owner [`locate`] found.
 fn check_recorded(
     conf: &NetConf,
     state_root: &Path,
-    container_id: &str,
+    record: &str,
     address: Ipv4Addr,
 ) -> Result<()> {
     if !conf.controllers.is_empty() {
-        if record::read(state_root, container_id)?.is_none() {
-            bail!("CHECK failed: no controller port is recorded for container {container_id}");
+        if record::read(state_root, record)?.is_none() {
+            bail!("CHECK failed: no controller port is recorded for attachment {record}");
         }
         return Ok(());
     }
@@ -282,12 +301,12 @@ fn check_recorded(
         .as_deref()
         .ok_or_else(|| anyhow!("network config is missing `subnet`"))?;
     let ipam = Ipam::open(&conf.name, subnet, state_root)?;
-    match ipam.lookup(container_id)? {
+    match ipam.lookup(record)? {
         Some(leased) if leased == address => Ok(()),
         Some(leased) => {
-            bail!("CHECK failed: container {container_id} holds lease {leased}, not {address}")
+            bail!("CHECK failed: attachment {record} holds lease {leased}, not {address}")
         }
-        None => bail!("CHECK failed: no IPAM lease is recorded for container {container_id}"),
+        None => bail!("CHECK failed: no IPAM lease is recorded for attachment {record}"),
     }
 }
 
@@ -472,6 +491,77 @@ mod tests {
         no_subnet.subnet = None;
         release_lease(&no_subnet, &blocked, "pod-a").unwrap();
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// If this fails, attaching one container to two networks, or to one
+    /// network through two interfaces, makes the second attachment share the
+    /// first's lease or port record, and deleting either breaks the other.
+    #[test]
+    fn two_attachments_of_one_container_are_released_separately() {
+        let root = test_root("attachments");
+        let blue_eth0 = AttachmentKey::new("blue", "pod-x", "eth0").unwrap();
+        let blue_net1 = AttachmentKey::new("blue", "pod-x", "net1").unwrap();
+        let red_eth0 = AttachmentKey::new("red", "pod-x", "eth0").unwrap();
+
+        // Standalone: two leases in one network, one in another.
+        let mut blue = test_conf(&[]);
+        blue.name = "blue".into();
+        let mut red = test_conf(&[]);
+        red.name = "red".into();
+        let blue_ipam = Ipam::open("blue", "10.0.0.0/29", &root).unwrap();
+        let red_ipam = Ipam::open("red", "10.0.0.0/29", &root).unwrap();
+        let a = blue_ipam.allocate(&blue_eth0.id(), None).unwrap().0;
+        let b = blue_ipam.allocate(&blue_net1.id(), None).unwrap().0;
+        let c = red_ipam.allocate(&red_eth0.id(), None).unwrap().0;
+        assert_ne!(a, b);
+
+        let located = locate(&blue, &root, &blue_eth0).unwrap();
+        assert_eq!(located.host_veth, blue_eth0.host_veth());
+        release_lease(&blue, &root, &located.record).unwrap();
+        assert_eq!(blue_ipam.lookup(&blue_eth0.id()).unwrap(), None);
+        assert_eq!(blue_ipam.lookup(&blue_net1.id()).unwrap(), Some(b));
+        assert_eq!(red_ipam.lookup(&red_eth0.id()).unwrap(), Some(c));
+
+        // Controller mode: one port record per attachment.
+        let controller = test_conf(&["http://127.0.0.1:1"]);
+        for (key, port) in [(&blue_eth0, "port-1"), (&blue_net1, "port-2")] {
+            record::write(&root, &key.id(), &record::PortRecord::Port(port.into())).unwrap();
+        }
+        let located = locate(&controller, &root, &blue_net1).unwrap();
+        let mut removed = Vec::new();
+        record::release(
+            &root,
+            &located.record,
+            |id| {
+                removed.push(id.to_string());
+                Ok(())
+            },
+            |_, _| bail!("nothing is pending"),
+        )
+        .unwrap();
+        assert_eq!(removed, ["port-2"]);
+        assert_eq!(
+            record::read(&root, &blue_eth0.id()).unwrap(),
+            Some(record::PortRecord::Port("port-1".into()))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// If this fails, DEL after an upgrade cannot find the lease or veth of a
+    /// pod attached by an earlier version, and its address leaks.
+    #[test]
+    fn del_finds_a_lease_taken_before_attachment_keys() {
+        let root = test_root("legacy");
+        let conf = test_conf(&[]);
+        let ipam = Ipam::open(&conf.name, "10.0.0.0/29", &root).unwrap();
+        ipam.allocate("pod-old", None).unwrap();
+        let key = AttachmentKey::new(&conf.name, "pod-old", "eth0").unwrap();
+        let located = locate(&conf, &root, &key).unwrap();
+        assert!(located.legacy);
+        assert_ne!(located.host_veth, key.host_veth());
+        release_lease(&conf, &root, &located.record).unwrap();
+        assert_eq!(ipam.lookup("pod-old").unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
