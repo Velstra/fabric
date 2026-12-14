@@ -37,7 +37,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 |---|---|
 | Ingress policy | `fw_pass`, `fw_default_drop`, `fw_icmp`, `fw_port`, `fw_blocklist_v4`, `fw_blocklist_v6` |
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `lb` |
-| Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_mac_fdb`, `local_mac_learn` |
+| Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `local_mac_learn` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 
 Other integration fixtures target different layers:

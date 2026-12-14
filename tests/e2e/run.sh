@@ -252,6 +252,81 @@ scenario_overlay_encap() {
   agent_stop
 }
 
+# Overlay path MTU (fabric#31). A 1500-byte underlay leaves 1450 bytes for the
+# tenant's IP packet (outer IPv4 20 + UDP 8 + VXLAN 8 + inner Ethernet 14). The
+# tenant interface keeps its 1500-byte MTU, so the guard — not the sender's own
+# stack — is what refuses these packets:
+#   * DF ICMP echo and DF UDP: answered with Fragmentation Needed, mtu 1450, and
+#     the sender's kernel records that MTU for the destination (`ip route get`);
+#   * the same size without DF: dropped, unanswered (XDP cannot fragment).
+# Each probe uses its own destination, because the learned MTU is per destination
+# and would otherwise make the sender fragment locally before the guard sees it.
+scenario_overlay_pmtu() {
+  section "Phase 4 — overlay PMTU: Fragmentation Needed for DF senders"
+  ns_add oph  # host (VTEP)
+  ns_add opc  # tenant VM
+  ns_add opu  # remote underlay peer
+  veth_pair oph tap0 - opc tap0c 192.168.100.1/24
+  veth_pair oph uplink0 10.20.0.1/24 opu under0 10.20.0.2/24
+  local umac
+  umac="$(nse opu cat /sys/class/net/under0/address)"
+  cat >"$WORKDIR/pmtu.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	underlay_mtu = 1500
+	[[interface]]
+	name = "tap0"
+	policy = 0
+	vni = 5000
+	[[tunnel]]
+	vni = 5000
+	inner_dst = "192.168.100.0/24"
+	remote_vtep = "10.20.0.2"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+  agent_start oph -- --iface tap0 --iface uplink0 --config "$WORKDIR/pmtu.toml" \
+    || { bad "agent start"; return; }
+  local peer
+  for peer in 2 3 4; do
+    nse opc ip neigh replace "192.168.100.$peer" lladdr "02:00:00:00:0b:0$peer" dev tap0c
+  done
+  # A packet that fits is encapsulated and not answered.
+  nse opc ping -c1 -W1 -M do -s 1422 192.168.100.2 >/dev/null 2>&1 || true
+  settle
+  assert_ge "$LAST_LOG" overlay_encap 1 "a 1450-byte DF packet fits the overlay"
+  assert_zero "$LAST_LOG" overlay_pmtu_icmp "a packet that fits is not answered"
+
+  # DF ICMP echo, IP length 1468.
+  nse opc ping -c1 -W1 -M do -s 1440 192.168.100.2 >/dev/null 2>&1 || true
+  settle
+  assert_ge "$LAST_LOG" overlay_pmtu_icmp 1 "DF echo answered with Fragmentation Needed"
+  assert_cmd "sender learned mtu 1450 for the echo destination" -- \
+    bash -c "ip netns exec opc ip -4 route get 192.168.100.2 | grep -q 'mtu 1450'"
+
+  # DF UDP: Linux sets DF on UDP by default (IP_PMTUDISC_WANT). IP length 1468.
+  # The socket stays open for a second: the kernel records a UDP sender's MTU
+  # only when the error finds the socket.
+  nse opc bash -c 'exec 3>/dev/udp/192.168.100.3/9; head -c 1440 /dev/zero >&3; sleep 1' \
+    2>/dev/null || true
+  settle
+  assert_ge "$LAST_LOG" overlay_pmtu_icmp 2 "DF UDP answered with Fragmentation Needed"
+  assert_cmd "sender learned mtu 1450 for the UDP destination" -- \
+    bash -c "ip netns exec opc ip -4 route get 192.168.100.3 | grep -q 'mtu 1450'"
+
+  # Without DF: refused by the guard, not answered.
+  local icmp_before big_before
+  icmp_before="$(counter "$LAST_LOG" overlay_pmtu_icmp)"
+  big_before="$(counter "$LAST_LOG" overlay_too_big)"
+  nse opc ping -c1 -W1 -M dont -s 1440 192.168.100.4 >/dev/null 2>&1 || true
+  settle
+  assert_ge "$LAST_LOG" overlay_too_big "$((big_before + 1))" "non-DF oversized packet dropped"
+  assert_unchanged "$LAST_LOG" overlay_pmtu_icmp "$icmp_before" "non-DF oversized packet not answered"
+  agent_stop
+}
+
 # B1 — per-MAC MAC-FDB forwarding. Programs a `[[mac_route]]` (and NO `[[tunnel]]`)
 # so the ONLY way a tenant frame can be encapsulated is by matching its inner
 # destination MAC in MAC_FDB. The inner dst IP is deliberately left out of any
@@ -624,8 +699,8 @@ scenario_lb() {
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_blocklist_v6
-  egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_mac_fdb
-  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_pmtu
+  overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
 )
 
 main() {

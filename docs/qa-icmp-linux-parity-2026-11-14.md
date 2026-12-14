@@ -75,3 +75,10 @@ including all 65,536 checksum words. Exact packet/error-queue comparison was
 not relaxed. The earlier red receipts are not overwritten. Scope remains
 IPv4 UDP quotes on SNAT/DNAT/hairpin, physical-state and policy guards; fragment
 NAT, general PMTU, TCP-error quotes and final-image certification remain open.
+
+Update 2026-12-14 (fabric#31): the overlay part of general PMTU is now defined.
+The VXLAN/Geneve and SRv6 encapsulation guards answer a too-big IPv4 DF packet
+with Fragmentation Needed, following Linux's bridged-tunnel PMTU reply. The
+remaining gaps, inner IPv6 and flooded frames, are listed in
+[Path MTU](overlay.md#path-mtu). This report's receipts predate that change and
+do not cover it.
