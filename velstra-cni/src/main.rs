@@ -291,10 +291,15 @@ fn check_recorded(
     address: Ipv4Addr,
 ) -> Result<()> {
     if !conf.controllers.is_empty() {
-        if record::read(state_root, record)?.is_none() {
-            bail!("CHECK failed: no controller port is recorded for attachment {record}");
-        }
-        return Ok(());
+        // A pending record is a create whose outcome ADD never learned; only a
+        // recorded port id is the attachment a successful ADD leaves behind.
+        return match record::read(state_root, record)? {
+            Some(record::PortRecord::Port(_)) => Ok(()),
+            Some(record::PortRecord::Pending { .. }) => bail!(
+                "CHECK failed: the controller port of attachment {record} was never confirmed"
+            ),
+            None => bail!("CHECK failed: no controller port is recorded for attachment {record}"),
+        };
     }
     let subnet = conf
         .subnet
@@ -438,6 +443,13 @@ mod tests {
         let controller = test_conf(&["http://127.0.0.1:1"]);
         let err = check_recorded(&controller, &root, "pod-b", ip).unwrap_err();
         assert!(err.to_string().contains("no controller port"), "{err}");
+        let pending = record::PortRecord::Pending {
+            host: "node-a".into(),
+            tap: "vel0123abcd".into(),
+        };
+        record::write(&root, "pod-b", &pending).unwrap();
+        let err = check_recorded(&controller, &root, "pod-b", ip).unwrap_err();
+        assert!(err.to_string().contains("never confirmed"), "{err}");
         record::write(
             &root,
             "pod-b",

@@ -157,15 +157,31 @@ pub fn add_controller(
     ports: &impl Ports,
     plumbing: &impl Plumbing,
 ) -> Result<ControllerAttachment> {
-    // Record the create before sending it: if it times out after the leader
-    // committed it, this is what lets DEL find the port again.
-    let pending = PortRecord::Pending {
-        host: ports.host().to_string(),
-        tap: host_veth.to_string(),
-    };
-    record::write(state_root, record_key, &pending)?;
+    // A port already recorded for this attachment (an earlier ADD whose
+    // rollback could not remove it, or a repeated ADD) stays recorded until
+    // the create succeeds: CreatePort answers with that same port, and if it
+    // fails, the existing record is still what lets DEL remove the port.
+    let recorded_port = matches!(
+        record::read(state_root, record_key)?,
+        Some(PortRecord::Port(_))
+    );
+    if !recorded_port {
+        // Record the create before sending it: if it times out after the
+        // leader committed it, this is what lets DEL find the port again.
+        let pending = PortRecord::Pending {
+            host: ports.host().to_string(),
+            tap: host_veth.to_string(),
+        };
+        record::write(state_root, record_key, &pending)?;
+    }
     let port = match ports.create(host_veth) {
         Ok(port) => port,
+        Err(failure) if recorded_port => {
+            return Err(anyhow!(
+                "creating the controller port: {failure}; the port already recorded for \
+                 this attachment is kept for DEL"
+            ));
+        }
         Err(failure) => {
             return Err(record::settle_failed_create(
                 state_root,
@@ -316,6 +332,7 @@ mod tests {
 
     struct FakePorts {
         ip: &'static str,
+        fail_create: Option<Outcome>,
         fail_remove: bool,
         /// Runs inside `create`, after the pending record was written.
         on_create: Box<dyn Fn()>,
@@ -326,6 +343,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 ip: "10.0.0.5",
+                fail_create: None,
                 fail_remove: false,
                 on_create: Box::new(|| {}),
                 log: RefCell::default(),
@@ -341,6 +359,12 @@ mod tests {
         fn create(&self, tap: &str) -> Result<AllocatedPort, RpcFailure> {
             self.log.borrow_mut().push(format!("create {tap}"));
             (self.on_create)();
+            if let Some(outcome) = self.fail_create {
+                return Err(RpcFailure {
+                    outcome,
+                    error: anyhow!("ctl-1: create failed"),
+                });
+            }
             Ok(AllocatedPort {
                 id: "port-5000-10.0.0.5".into(),
                 ip: self.ip.into(),
@@ -555,6 +579,31 @@ mod tests {
             record::read(&root, KEY).unwrap(),
             Some(PortRecord::Port("port-5000-10.0.0.5".into()))
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// If this fails, a repeated ADD that cannot reach the controller drops
+    /// the only record of a port an earlier ADD left behind, or reclaims a
+    /// port it never created.
+    #[test]
+    fn a_failed_repeat_add_keeps_the_port_already_recorded() {
+        let root = root("repeat");
+        let existing = PortRecord::Port("port-5000-10.0.0.5".into());
+        for outcome in [Outcome::NotApplied, Outcome::Rejected, Outcome::Unknown] {
+            record::write(&root, KEY, &existing).unwrap();
+            let ports = FakePorts {
+                fail_create: Some(outcome),
+                ..FakePorts::default()
+            };
+            let net = FakeNet::default();
+            let err = add(&root, &ports, &net).unwrap_err();
+            assert!(err.to_string().contains("kept for DEL"), "{err}");
+            assert_eq!(log(&ports.log), ["create vel0123abcd"], "{outcome:?}");
+            assert_eq!(record::read(&root, KEY).unwrap(), Some(existing.clone()));
+        }
+        // When the create answers (with the same port), ADD completes.
+        add(&root, &FakePorts::default(), &FakeNet::default()).unwrap();
+        assert_eq!(record::read(&root, KEY).unwrap(), Some(existing));
         let _ = std::fs::remove_dir_all(&root);
     }
 
