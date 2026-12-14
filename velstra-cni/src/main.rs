@@ -11,6 +11,7 @@
 //! each pod's host veth is done by the `velstra` agent (run as a DaemonSet)
 //! watching for the `vel*` interfaces this plugin creates — see `docs/`.
 
+mod attach;
 mod check;
 mod cni;
 mod controller;
@@ -18,7 +19,7 @@ mod ipam;
 mod net;
 mod record;
 
-use std::{io::Read, net::Ipv4Addr, path::Path, time::Duration};
+use std::{io::Read, net::Ipv4Addr, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -27,7 +28,6 @@ use crate::{
     cni::{CniError, CniResult, Dns, Interface, IpConfig, NetConf, Route, SUPPORTED_VERSIONS},
     controller::operation_deadline,
     ipam::{DEFAULT_STATE_ROOT, Ipam},
-    record::PortRecord,
 };
 
 fn main() {
@@ -107,9 +107,44 @@ fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
     let ifname = env("CNI_IFNAME")?;
     let container_id = env("CNI_CONTAINERID")?;
     let host_veth = net::veth_name(&container_id);
+    let state_root = Path::new(DEFAULT_STATE_ROOT);
+    let plumbing = attach::HostNet {
+        netns: &netns,
+        ifname: &ifname,
+    };
 
     if !conf.controllers.is_empty() {
-        return cmd_add_controller(conf, &netns, &ifname, &container_id, &host_veth);
+        let vni = conf
+            .vni
+            .ok_or_else(|| anyhow!("controller mode requires `vni`"))?;
+        let subnet = conf.subnet.as_deref().ok_or_else(|| {
+            anyhow!("controller mode requires `subnet` for the pod prefix/gateway")
+        })?;
+        let (prefix, gateway) = prefix_and_gateway(subnet, conf.gateway.as_deref())?;
+        let ports = attach::ControllerPorts {
+            endpoints: &conf.controllers,
+            tls: conf.tls_options(),
+            vni,
+            host: resolve_node_id(conf)?,
+        };
+        let added = attach::add_controller(
+            state_root,
+            &container_id,
+            &host_veth,
+            prefix,
+            gateway,
+            &ports,
+            &plumbing,
+        )?;
+        return Ok(Some(cni_result(
+            conf,
+            &ifname,
+            &netns,
+            added.ip_addr,
+            prefix,
+            gateway,
+            &added.mac,
+        )));
     }
 
     // Standalone mode: the plugin's own host-local IPAM.
@@ -117,122 +152,25 @@ fn cmd_add(conf: &NetConf) -> Result<Option<CniResult>> {
         .subnet
         .as_deref()
         .ok_or_else(|| anyhow!("network config is missing `subnet`"))?;
-    let ipam = Ipam::open(&conf.name, subnet, Path::new(DEFAULT_STATE_ROOT))?;
-    let (ip_addr, prefix, gateway) = ipam.allocate(&container_id, conf.gateway.as_deref())?;
-
-    if let Err(e) = net::setup(&netns, &ifname, &host_veth, ip_addr, prefix, gateway, None) {
-        // Roll back the IP so a retry can reuse it.
-        let _ = ipam.release(&container_id);
-        return Err(e.context("setting up pod networking"));
-    }
-
+    let ipam = Ipam::open(&conf.name, subnet, state_root)?;
+    let (ip_addr, prefix, gateway) = attach::add_standalone(
+        &ipam,
+        &container_id,
+        conf.gateway.as_deref(),
+        &host_veth,
+        &plumbing,
+    )?;
     Ok(Some(cni_result(
         conf, &ifname, &netns, ip_addr, prefix, gateway, "",
-    )))
-}
-
-/// How long controller-mode ADD waits for the agent to attach its XDP firewall
-/// to the new pod veth before failing closed (M3). Generous relative to the
-/// agent's config poll interval so a busy agent still completes in time.
-const XDP_ENFORCE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Controller-integrated ADD: the controller allocates the IP/MAC and, on the
-/// next derive, pushes this node's agent an interface binding for `host_veth`.
-fn cmd_add_controller(
-    conf: &NetConf,
-    netns: &str,
-    ifname: &str,
-    container_id: &str,
-    host_veth: &str,
-) -> Result<Option<CniResult>> {
-    let vni = conf
-        .vni
-        .ok_or_else(|| anyhow!("controller mode requires `vni`"))?;
-    let subnet = conf
-        .subnet
-        .as_deref()
-        .ok_or_else(|| anyhow!("controller mode requires `subnet` for the pod prefix/gateway"))?;
-    let (prefix, gateway) = prefix_and_gateway(subnet, conf.gateway.as_deref())?;
-    let node = resolve_node_id(conf)?;
-    let tls = conf.tls_options();
-    let state_root = Path::new(DEFAULT_STATE_ROOT);
-
-    // Record the create before sending it: if it times out after the leader
-    // committed it, this is what lets DEL find the port again.
-    let pending = PortRecord::Pending {
-        host: node.clone(),
-        tap: host_veth.to_string(),
-    };
-    record::write(state_root, container_id, &pending)?;
-    let port = match controller::create_port(
-        &conf.controllers,
-        &tls,
-        vni,
-        &node,
-        host_veth,
-        operation_deadline(),
-    ) {
-        Ok(port) => port,
-        Err(failure) => {
-            return Err(record::settle_failed_create(
-                state_root,
-                container_id,
-                failure,
-                || {
-                    controller::reclaim_port(
-                        &conf.controllers,
-                        &tls,
-                        vni,
-                        &node,
-                        host_veth,
-                        operation_deadline(),
-                    )
-                },
-            ));
-        }
-    };
-    let ip_addr: Ipv4Addr = port
-        .ip
-        .parse()
-        .map_err(|_| anyhow!("controller returned an invalid ip {:?}", port.ip))?;
-
-    if let Err(e) = net::setup(
-        netns,
-        ifname,
-        host_veth,
-        ip_addr,
-        prefix,
-        gateway,
-        Some(&port.mac),
-    ) {
-        // Roll back the port so a retry can reuse the address.
-        let _ = controller::remove_port(&conf.controllers, &tls, &port.id, operation_deadline());
-        return Err(e.context("setting up pod networking"));
-    }
-
-    // Close the fail-open window (M3): the pod veth is now up and addressed, but
-    // the agent has not necessarily attached the XDP firewall to it yet. Block
-    // until it has — kubelet only starts the pod's containers once ADD returns —
-    // and fail *closed* (tear the pod networking down, release the port) if the
-    // firewall never attaches, rather than admitting an unenforced pod.
-    if let Err(e) = net::wait_for_xdp(host_veth, XDP_ENFORCE_TIMEOUT) {
-        let _ = net::teardown(host_veth);
-        let _ = controller::remove_port(&conf.controllers, &tls, &port.id, operation_deadline());
-        return Err(e.context("waiting for the firewall to attach to the pod interface"));
-    }
-
-    // Remember the port id so DEL (which only gets the container id) can find it.
-    record::write(state_root, container_id, &PortRecord::Port(port.id.clone()))?;
-
-    Ok(Some(cni_result(
-        conf, ifname, netns, ip_addr, prefix, gateway, &port.mac,
     )))
 }
 
 fn cmd_del(conf: &NetConf) -> Result<Option<CniResult>> {
     // DEL must succeed even if the resources are already gone.
     let container_id = env("CNI_CONTAINERID")?;
-    let _ = net::teardown(&net::veth_name(&container_id));
+    // The interface goes first: its address must not be released (to the
+    // controller or the lease pool) while an interface still wears it.
+    net::teardown(&net::veth_name(&container_id))?;
 
     if !conf.controllers.is_empty() {
         // Keep the port record until the controller accepts deletion. Dropping
@@ -484,7 +422,7 @@ mod tests {
         record::write(
             &root,
             "pod-b",
-            &PortRecord::Port("port-5000-10.0.0.2".into()),
+            &record::PortRecord::Port("port-5000-10.0.0.2".into()),
         )
         .unwrap();
         check_recorded(&controller, &root, "pod-b", ip).unwrap();

@@ -236,11 +236,15 @@ pub fn shows_route(route_show_output: &str, want: &[(&str, &str)]) -> bool {
     })
 }
 
-/// Tear down a pod's host-side veth (its peer disappears with the netns).
-/// Idempotent: a missing interface is not an error.
+/// Tear down a pod's host-side veth (its peer goes with it). Idempotent: a
+/// missing interface is success, but one that exists and could not be deleted
+/// is an error — its address must not be handed out again while it lives.
 pub fn teardown(host_veth: &str) -> Result<()> {
-    let _ = ip(&["link", "del", host_veth]);
-    Ok(())
+    match ip(&["link", "del", host_veth]) {
+        Ok(()) => Ok(()),
+        Err(_) if ip_output(&["link", "show", "dev", host_veth]).is_none() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +326,11 @@ mod tests {
             "10.244.0.5 dev vel1a2b3c4d scope link",
             &[("dev", "vel1a2b3c4d")]
         ));
+    }
+
+    #[test]
+    fn tearing_down_an_absent_interface_succeeds() {
+        teardown("vel-no-such-if").unwrap();
     }
 
     #[test]
