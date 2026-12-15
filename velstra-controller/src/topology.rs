@@ -538,10 +538,18 @@ fn append_es_entries(
                 .map(|h| IpAddr::V4(h.vtep_ip)),
         );
         pes.remove(&me);
+        // What the agent accepts as a peer, so a stray address in the feed
+        // cannot fail this host's derive (and with it every host's).
         let mut peers: Vec<String> = pes
             .iter()
-            .filter(|pe| pe.is_ipv4())
-            .map(IpAddr::to_string)
+            .filter_map(|pe| match pe {
+                IpAddr::V4(v4)
+                    if !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast() =>
+                {
+                    Some(v4.to_string())
+                }
+                _ => None,
+            })
             .collect();
         if peers.len() > velstra_common::MAX_ES_PEERS {
             log::warn!(
@@ -1501,6 +1509,8 @@ mod tests {
             // A PE outside the fabric on the same segment, and one on another.
             "+ evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.10.0.9 mode all-active label 0",
             "+ evpn ad 03:02:00:5e:00:00:01:00:00:02 pe 10.10.0.8 mode all-active label 0",
+            // An IPv6 PE: on the segment, but no peer the VXLAN filter can match.
+            "+ evpn es 03:02:00:5e:00:00:01:00:00:01 peer fd00::9",
         ] {
             assert!(
                 learned.apply(&parse_evpn_event(line).expect(line)),

@@ -211,11 +211,23 @@ fn parse_list<T: std::str::FromStr>(s: &str) -> Option<Vec<T>> {
     s.split(',').map(|v| v.parse().ok()).collect()
 }
 
+/// A PE address: an IP a VTEP can have. The unspecified address in a `df` line
+/// would make every PE a non-DF, and in a peer list the DF candidate nobody is,
+/// so it and group addresses reject the line like any other malformed field.
+fn parse_pe(s: &str) -> Option<IpAddr> {
+    let ip: IpAddr = s.parse().ok()?;
+    let usable = match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    };
+    usable.then_some(ip)
+}
+
 fn parse_es(withdraw: bool, t: &[&str]) -> Option<MhEvent> {
     let esi = parse_esi(t.get(3)?)?;
     match (*t.get(4)?, withdraw) {
         ("peer", _) if t.len() == 6 => {
-            let pe: IpAddr = t[5].parse().ok()?;
+            let pe = parse_pe(t[5])?;
             Some(if withdraw {
                 MhEvent::EsPeerWithdraw { esi, pe }
             } else {
@@ -256,7 +268,7 @@ fn parse_df(t: &[&str]) -> Option<MhEvent> {
         esi,
         vni: vni?.parse().ok()?,
         df: LearnedDf {
-            pe: pe?.parse().ok()?,
+            pe: parse_pe(pe?)?,
             local,
         },
     })
@@ -266,13 +278,13 @@ fn parse_ad(withdraw: bool, t: &[&str]) -> Option<MhEvent> {
     let esi = parse_esi(t.get(3)?)?;
     if withdraw {
         let [pe] = fields(&t[4..], ["pe"], &[])?;
-        let pe = pe?.parse().ok()?;
+        let pe = parse_pe(pe?)?;
         return Some(MhEvent::AdWithdraw { esi, pe });
     }
     let [pe, mode, label] = fields(&t[4..], ["pe", "mode", "label"], &[])?;
     Some(MhEvent::AdUpdate {
         esi,
-        pe: pe?.parse().ok()?,
+        pe: parse_pe(pe?)?,
         ad: LearnedAd {
             single_active: parse_mode(mode?)?,
             label: label?.parse().ok()?,
@@ -288,7 +300,10 @@ fn parse_alias(withdraw: bool, t: &[&str]) -> Option<MhEvent> {
         return Some(MhEvent::AliasWithdraw { esi, vni });
     }
     let [vni, vteps, mode] = fields(&t[4..], ["vni", "vteps", "mode"], &[])?;
-    let set: BTreeSet<IpAddr> = parse_list::<IpAddr>(vteps?)?.into_iter().collect();
+    let set = vteps?
+        .split(',')
+        .map(parse_pe)
+        .collect::<Option<BTreeSet<IpAddr>>>()?;
     Some(MhEvent::AliasUpdate {
         esi,
         vni: vni?.parse().ok()?,
@@ -741,6 +756,12 @@ mod tests {
             format!("+ evpn df {ESI} vni x pe 10.0.0.1 role df"),
             format!("+ evpn alias {ESI} vni 10100 vteps 10.0.0.1,nope mode all-active"),
             format!("+ evpn es {ESI} local name s mode all-active vnis 1,x"),
+            // Addresses no PE can have.
+            format!("+ evpn df {ESI} vni 10100 pe 0.0.0.0 role non-df"),
+            format!("+ evpn es {ESI} peer ::"),
+            format!("+ evpn ad {ESI} pe 224.0.0.1 mode all-active label 0"),
+            format!("- evpn ad {ESI} pe 255.255.255.255"),
+            format!("+ evpn alias {ESI} vni 10100 vteps 10.0.0.1,ff02::1 mode all-active"),
             // Missing, unknown, repeated and dangling fields.
             format!("+ evpn df {ESI} vni 10100 pe 10.0.0.1"),
             format!("+ evpn ad {ESI} pe 10.0.0.2 mode all-active"),
