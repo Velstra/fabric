@@ -58,4 +58,4 @@ The [local fabric quickstart](https://velstra.github.io/fabric/quickstart.html) 
 
 Agent/control plane: AGPL-3.0-or-later. Shared ABI/protobuf libraries:
 MIT OR Apache-2.0. eBPF: GPL-2.0-or-later OR MIT.
-See [LICENSING.md](LICENSING.md) for commercial terms and the component split.
+See [LICENSING.md](LICENSING.md) for the component split.
