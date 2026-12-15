@@ -43,6 +43,14 @@
 //! number space from the L2 VNIs above. That distinction is load-bearing: reading
 //! a type-5 route as a bridging update would program a routed prefix into an L2
 //! table.
+//!
+//! Every connection starts with a full dump. A withdrawal made while the
+//! controller was not connected is never sent as a `-` line; it is just missing
+//! from the next dump. So the dump is collected on the side ([`EvpnSync`]) and
+//! becomes the learned state at `% end-of-dump`, except that entries it does not
+//! name are held stale for [`STALE_HOLD`] (the BGP graceful-restart window)
+//! before they are purged: a freshly restarted Wren dumps before BGP has
+//! reconverged. A stream that ends before `% end-of-dump` changes nothing.
 
 use std::{
     collections::BTreeMap,
@@ -56,6 +64,7 @@ use log::{info, warn};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    time::Instant,
 };
 
 use crate::{Shared, re_derive};
@@ -312,7 +321,7 @@ pub struct LearnedMac {
 }
 
 /// The controller's in-memory view of the remote EVPN state.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EvpnLearned {
     /// `(vni, mac) -> where it lives`. `BTreeMap` for deterministic derive order.
     macs: BTreeMap<(u32, [u8; 6]), LearnedMac>,
@@ -426,6 +435,16 @@ impl EvpnLearned {
         }
     }
 
+    /// Replace the whole learned state with `next`, returning whether it
+    /// differed (so the caller can skip a needless re-derive).
+    pub fn replace(&mut self, next: EvpnLearned) -> bool {
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
     /// Iterate learned type-2 MACs as `(vni, mac, &LearnedMac)`, in a
     /// deterministic order (the derive step relies on this for stable output).
     pub fn iter_macs(&self) -> impl Iterator<Item = (u32, [u8; 6], &LearnedMac)> {
@@ -454,66 +473,330 @@ impl EvpnLearned {
     }
 }
 
+/// How long an entry missing from a reconnect's dump stays in effect, stale,
+/// before it is purged. Matches the BGP graceful-restart window this stack
+/// uses (routes are retained ~120 s across a restart): a Wren that restarts
+/// dumps before its sessions have reconverged, so an entry absent from that
+/// first dump is as likely late as withdrawn. Withdrawing it at once would
+/// pull every remote MAC, flood VTEP and prefix from all node configs until
+/// BGP came back.
+pub const STALE_HOLD: Duration = Duration::from_secs(120);
+
+/// The identity of one learned entry: what a withdraw line names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryKey {
+    Mac(u32, [u8; 6]),
+    Flood(u32, IpAddr),
+    Prefix(u32, String),
+}
+
+impl EntryKey {
+    /// The entry an event adds or withdraws; `None` for `EndOfDump`.
+    fn of(ev: &EvpnMonitorEvent) -> Option<Self> {
+        Some(match ev {
+            EvpnMonitorEvent::MacUpdate { vni, mac, .. }
+            | EvpnMonitorEvent::MacWithdraw { vni, mac } => Self::Mac(*vni, *mac),
+            EvpnMonitorEvent::FloodUpdate { vni, vtep, .. }
+            | EvpnMonitorEvent::FloodWithdraw { vni, vtep } => Self::Flood(*vni, *vtep),
+            EvpnMonitorEvent::PrefixUpdate { l3_vni, prefix, .. }
+            | EvpnMonitorEvent::PrefixWithdraw { l3_vni, prefix } => {
+                Self::Prefix(*l3_vni, prefix.clone())
+            }
+            EvpnMonitorEvent::EndOfDump => return None,
+        })
+    }
+
+    /// The withdraw line that removes this entry.
+    fn withdraw(&self) -> EvpnMonitorEvent {
+        match self {
+            Self::Mac(vni, mac) => EvpnMonitorEvent::MacWithdraw {
+                vni: *vni,
+                mac: *mac,
+            },
+            Self::Flood(vni, vtep) => EvpnMonitorEvent::FloodWithdraw {
+                vni: *vni,
+                vtep: *vtep,
+            },
+            Self::Prefix(l3_vni, prefix) => EvpnMonitorEvent::PrefixWithdraw {
+                l3_vni: *l3_vni,
+                prefix: prefix.clone(),
+            },
+        }
+    }
+}
+
+impl EvpnLearned {
+    /// Every entry's identity.
+    fn keys(&self) -> Vec<EntryKey> {
+        let macs = self.macs.keys().map(|&(vni, mac)| EntryKey::Mac(vni, mac));
+        let floods = self
+            .floods
+            .iter()
+            .flat_map(|(vni, vteps)| vteps.keys().map(move |vtep| EntryKey::Flood(*vni, *vtep)));
+        let prefixes = self
+            .prefixes
+            .keys()
+            .map(|(vni, prefix)| EntryKey::Prefix(*vni, prefix.clone()));
+        macs.chain(floods).chain(prefixes).collect()
+    }
+
+    fn contains(&self, key: &EntryKey) -> bool {
+        match key {
+            EntryKey::Mac(vni, mac) => self.macs.contains_key(&(*vni, *mac)),
+            EntryKey::Flood(vni, vtep) => {
+                self.floods.get(vni).is_some_and(|v| v.contains_key(vtep))
+            }
+            EntryKey::Prefix(vni, prefix) => self.prefixes.contains_key(&(*vni, prefix.clone())),
+        }
+    }
+
+    /// Copy the entry `key` names from `from`, if it holds one.
+    fn copy_entry(&mut self, from: &EvpnLearned, key: &EntryKey) {
+        match key {
+            EntryKey::Mac(vni, mac) => {
+                if let Some(entry) = from.macs.get(&(*vni, *mac)) {
+                    self.macs.insert((*vni, *mac), entry.clone());
+                }
+            }
+            EntryKey::Flood(vni, vtep) => {
+                if let Some(sid) = from.floods.get(vni).and_then(|v| v.get(vtep)) {
+                    self.floods.entry(*vni).or_default().insert(*vtep, *sid);
+                }
+            }
+            EntryKey::Prefix(vni, prefix) => {
+                let k = (*vni, prefix.clone());
+                if let Some(entry) = from.prefixes.get(&k) {
+                    self.prefixes.insert(k, entry.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The Wren-facing half of the `monitor evpn` client, free of I/O and of the
+/// clock: time comes in as an explicit `now`. One lives for the whole monitor
+/// task, across reconnects.
+///
+/// Every (re)connect starts with a full dump of Wren's EVPN state. Anything Wren
+/// withdrew while we were not connected is simply absent from it — no withdraw
+/// line will ever say so — so the dump cannot just be applied on top of what we
+/// hold. It is built into a fresh [`EvpnLearned`] and, at `% end-of-dump`,
+/// becomes the learned state, except that an entry we held which the dump does
+/// not name is kept in effect as **stale** for [`STALE_HOLD`] and only then
+/// purged ([`Self::purge_expired`]). A stale entry that is announced again (live,
+/// or in a later dump) is fresh again; a live withdraw removes it at once.
+///
+/// Until `% end-of-dump` the previous state stays in effect untouched, so a
+/// stream that ends mid-dump neither wipes nor partially replaces it.
+#[derive(Debug, Default)]
+pub struct EvpnSync {
+    /// The dump being received; `None` outside a dump (live updates).
+    dump: Option<EvpnLearned>,
+    /// Entries in effect only because they are being held, with the time each
+    /// is purged. Every key here is also in the live state.
+    stale: BTreeMap<EntryKey, Instant>,
+}
+
+impl EvpnSync {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A connection was made: the next events are its initial dump. A dump a
+    /// previous connection left unfinished is discarded.
+    pub fn start_dump(&mut self) {
+        self.dump = Some(EvpnLearned::default());
+    }
+
+    /// Whether a connection's initial dump is still being received.
+    pub fn is_dumping(&self) -> bool {
+        self.dump.is_some()
+    }
+
+    /// Discard an unfinished dump, returning whether there was one.
+    pub fn abandon_dump(&mut self) -> bool {
+        self.dump.take().is_some()
+    }
+
+    /// How many entries are currently held stale.
+    pub fn stale_len(&self) -> usize {
+        self.stale.len()
+    }
+
+    /// When the next stale entry is due to be purged, if any is held.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.stale.values().min().copied()
+    }
+
+    /// Consume one parsed event at time `now`, updating `live` where the event
+    /// takes effect. Returns whether `live` changed (so node configs must be
+    /// re-derived).
+    pub fn feed(&mut self, ev: EvpnMonitorEvent, now: Instant, live: &mut EvpnLearned) -> bool {
+        match self.dump.take() {
+            Some(snapshot) if ev == EvpnMonitorEvent::EndOfDump => {
+                self.finish_dump(snapshot, now, live)
+            }
+            Some(mut snapshot) => {
+                snapshot.apply(&ev);
+                self.dump = Some(snapshot);
+                false
+            }
+            None => {
+                // A live announcement makes a stale entry fresh; a live
+                // withdraw removes it. Either way it is no longer held.
+                if let Some(key) = EntryKey::of(&ev) {
+                    self.stale.remove(&key);
+                }
+                live.apply(&ev)
+            }
+        }
+    }
+
+    /// The dump is complete: it becomes the learned state, plus every entry we
+    /// held that it does not name, kept stale. An entry already stale keeps its
+    /// deadline — a Wren that keeps restarting must not keep it alive forever.
+    fn finish_dump(&mut self, snapshot: EvpnLearned, now: Instant, live: &mut EvpnLearned) -> bool {
+        let mut next = snapshot;
+        let deadline = now + STALE_HOLD;
+        for key in live.keys() {
+            if next.contains(&key) {
+                self.stale.remove(&key);
+            } else {
+                next.copy_entry(live, &key);
+                self.stale.entry(key).or_insert(deadline);
+            }
+        }
+        live.replace(next)
+    }
+
+    /// Remove every stale entry whose deadline is at or before `now`. Returns
+    /// whether `live` changed.
+    pub fn purge_expired(&mut self, now: Instant, live: &mut EvpnLearned) -> bool {
+        let mut expired = Vec::new();
+        self.stale.retain(|key, deadline| {
+            if *deadline <= now {
+                expired.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut changed = false;
+        for key in expired {
+            changed |= live.apply(&key.withdraw());
+        }
+        changed
+    }
+}
+
 /// Long-lived task: subscribe to Wren's `monitor evpn` feed and keep the
 /// controller's [`EvpnLearned`] in sync, re-deriving (and thus re-pushing) node
 /// configs whenever the learned state changes. Never panics the controller: on
 /// any I/O error or disconnect it logs and reconnects with a bounded backoff, so
-/// a Wren restart (or Wren not being up yet) is transparent.
+/// a Wren restart (or Wren not being up yet) is transparent. Stale entries keep
+/// expiring while it is disconnected: if Wren stays down past [`STALE_HOLD`],
+/// purging them is the right outcome.
 pub async fn run_evpn_monitor(socket: PathBuf, shared: Arc<Shared>) {
     info!("evpn monitor: watching wren socket {}", socket.display());
+    let mut sync = EvpnSync::new();
     loop {
-        match monitor_once(&socket, &shared).await {
+        match monitor_once(&socket, &shared, &mut sync).await {
             Ok(()) => info!("evpn monitor: stream ended; reconnecting"),
             Err(e) => warn!("evpn monitor: {e}; retry in {RECONNECT_BACKOFF:?}"),
         }
-        tokio::time::sleep(RECONNECT_BACKOFF).await;
+        purging(tokio::time::sleep(RECONNECT_BACKOFF), &shared, &mut sync).await;
     }
 }
 
 /// One connection lifecycle: connect, request the feed, and apply lines until
-/// EOF/error. During the initial dump, changes are accumulated and a single
-/// re-derive is triggered at `% end-of-dump`; live changes after that trigger a
+/// EOF/error, purging expired stale entries whenever one falls due. The initial
+/// dump becomes the learned state at `% end-of-dump` (see [`EvpnSync`]), with
+/// one re-derive if that changed anything; live changes after that trigger a
 /// re-derive each.
-async fn monitor_once(socket: &Path, shared: &Arc<Shared>) -> std::io::Result<()> {
-    let mut stream = UnixStream::connect(socket).await?;
+async fn monitor_once(
+    socket: &Path,
+    shared: &Arc<Shared>,
+    sync: &mut EvpnSync,
+) -> std::io::Result<()> {
+    let mut stream = purging(UnixStream::connect(socket), shared, sync).await?;
     stream.write_all(b"monitor evpn\n").await?;
     let (rd, _wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
 
-    let mut dumped = false;
-    let mut dirty_in_dump = false;
-    while let Some(line) = lines.next_line().await? {
+    sync.start_dump();
+    while let Some(line) = purging(lines.next_line(), shared, sync).await? {
         let Some(ev) = parse_evpn_event(&line) else {
-            continue; // ignore usage/error/unknown lines
+            // Usage and unknown lines are skipped. An `error:` line is Wren
+            // explaining why it is about to close the stream (e.g. this client
+            // fell behind); the reconnect that follows re-syncs from a dump.
+            if line.trim_start().starts_with("error:") {
+                warn!("evpn monitor: wren: {}", line.trim());
+            }
+            continue;
         };
-        if ev == EvpnMonitorEvent::EndOfDump {
-            dumped = true;
-            {
-                // Summarise the snapshot. Flood VTEPs are counted but not
-                // programmed yet (held for the BUM datapath, B2).
-                let learned = shared.evpn_learned.read().await;
-                let macs = learned.iter_macs().count();
-                let floods: usize = learned.floods().values().map(BTreeMap::len).sum();
-                info!(
-                    "evpn monitor: snapshot complete ({macs} mac(s), {floods} flood vtep(s) held)"
-                );
+        let ends_dump = sync.is_dumping() && ev == EvpnMonitorEvent::EndOfDump;
+        let changed = {
+            let mut live = shared.evpn_learned.write().await;
+            let changed = sync.feed(ev, Instant::now(), &mut live);
+            if ends_dump {
+                log_snapshot(&live, sync.stale_len());
             }
-            if dirty_in_dump {
-                trigger_rederive(shared).await;
-            }
-            continue;
-        }
-        let changed = shared.evpn_learned.write().await.apply(&ev);
-        if !changed {
-            continue;
-        }
-        if dumped {
+            changed
+        };
+        if changed {
             trigger_rederive(shared).await;
-        } else {
-            dirty_in_dump = true;
         }
     }
+    if sync.abandon_dump() {
+        info!("evpn monitor: stream ended before end-of-dump; keeping the previous learned state");
+    }
     Ok(())
+}
+
+/// Summarise the learned state after a dump. Flood VTEPs are counted but not
+/// programmed yet (held for the BUM datapath, B2).
+fn log_snapshot(live: &EvpnLearned, stale: usize) {
+    let macs = live.iter_macs().count();
+    let floods: usize = live.floods().values().map(BTreeMap::len).sum();
+    let prefixes = live.iter_prefixes().count();
+    info!(
+        "evpn monitor: snapshot complete ({macs} mac(s), {floods} flood vtep(s) held, \
+         {prefixes} prefix(es)); {stale} entr(y/ies) absent from the dump held stale \
+         for up to {STALE_HOLD:?}"
+    );
+}
+
+/// Drive `fut` to completion, purging expired stale entries (and re-deriving)
+/// whenever one falls due in the meantime. `fut` is polled to completion, never
+/// dropped half-way, so this is safe around a line reader.
+async fn purging<F: Future>(fut: F, shared: &Arc<Shared>, sync: &mut EvpnSync) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        let deadline = sync.next_deadline();
+        tokio::select! {
+            // Purge first when both are ready, so an entry due by the time
+            // `fut` completes is gone before the caller goes on.
+            biased;
+            () = sleep_until_some(deadline) => purge_stale(shared, sync).await,
+            out = &mut fut => return out,
+        }
+    }
+}
+
+/// Sleep until `deadline`, or forever if there is none.
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn purge_stale(shared: &Arc<Shared>, sync: &mut EvpnSync) {
+    let changed = sync.purge_expired(Instant::now(), &mut *shared.evpn_learned.write().await);
+    if changed {
+        info!("evpn monitor: purged stale entries not re-announced within {STALE_HOLD:?}");
+        trigger_rederive(shared).await;
+    }
 }
 
 /// Re-derive every node config from the topology + learned EVPN state and push
@@ -929,5 +1212,324 @@ mod tests {
 
         // EndOfDump is never a state change.
         assert!(!learned.apply(&EvpnMonitorEvent::EndOfDump));
+    }
+
+    const LINE_A: &str = "+ evpn vni 100 mac 02:00:00:00:00:0a ip 10.1.0.10 vtep 10.0.0.2";
+    const LINE_B: &str = "+ evpn vni 100 mac 02:00:00:00:00:0b ip 10.1.0.11 vtep 10.0.0.3";
+
+    fn learned_from(lines: &[&str]) -> EvpnLearned {
+        let mut learned = EvpnLearned::default();
+        for line in lines {
+            learned.apply(&parse_evpn_event(line).unwrap());
+        }
+        learned
+    }
+
+    const WITHDRAW_A: &str = "- evpn vni 100 mac 02:00:00:00:00:0a";
+    const FLOOD_C: &str = "+ evpn vni 100 flood 10.0.0.9";
+    const PREFIX_D: &str = "+ evpn l3vni 50100 prefix 10.20.0.0/24 vtep 10.0.0.9";
+    const END: &str = "% end-of-dump";
+
+    /// Feed one connection's `lines` into `sync` and `live` at time `now`, the
+    /// way `monitor_once` does, and return how many re-derives it triggers.
+    fn connection(
+        sync: &mut EvpnSync,
+        live: &mut EvpnLearned,
+        now: Instant,
+        lines: &[&str],
+    ) -> usize {
+        sync.start_dump();
+        let mut rederives = 0;
+        for ev in lines.iter().filter_map(|line| parse_evpn_event(line)) {
+            if sync.feed(ev, now, live) {
+                rederives += 1;
+            }
+        }
+        rederives
+    }
+
+    /// A sync and live state that went through one complete dump of `lines`.
+    fn synced(now: Instant, lines: &[&str]) -> (EvpnSync, EvpnLearned) {
+        let mut sync = EvpnSync::new();
+        let mut live = EvpnLearned::default();
+        let mut dump = lines.to_vec();
+        dump.push(END);
+        connection(&mut sync, &mut live, now, &dump);
+        (sync, live)
+    }
+
+    #[test]
+    fn the_dump_is_buffered_until_end_of_dump() {
+        let t0 = Instant::now();
+        let mut sync = EvpnSync::new();
+        let mut live = EvpnLearned::default();
+        sync.start_dump();
+        assert!(sync.is_dumping());
+        assert!(!sync.feed(parse_evpn_event(LINE_A).unwrap(), t0, &mut live));
+        assert_eq!(live, EvpnLearned::default(), "nothing applies mid-dump");
+        assert!(sync.feed(EvpnMonitorEvent::EndOfDump, t0, &mut live));
+        assert!(!sync.is_dumping());
+        assert_eq!(live, learned_from(&[LINE_A]));
+        // The first dump has nothing to compare with, so nothing is stale.
+        assert_eq!(sync.next_deadline(), None);
+    }
+
+    /// The core of #77: B was withdrawn while disconnected, so the reconnect's
+    /// dump names only A. B must go — but only after the graceful-restart hold,
+    /// because a restarted Wren dumps before its BGP sessions have reconverged
+    /// and an entry missing from that dump may well come back.
+    #[test]
+    fn an_entry_missing_from_a_reconnect_dump_is_purged_at_the_deadline() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(connection(&mut sync, &mut live, t1, &[LINE_A, END]), 0);
+        assert_eq!(live, learned_from(&[LINE_A, LINE_B]), "B is held, stale");
+        assert_eq!(sync.next_deadline(), Some(t1 + STALE_HOLD));
+
+        let just_before = t1 + STALE_HOLD - Duration::from_millis(1);
+        assert!(!sync.purge_expired(just_before, &mut live));
+        assert_eq!(live, learned_from(&[LINE_A, LINE_B]));
+
+        assert!(sync.purge_expired(t1 + STALE_HOLD, &mut live));
+        assert_eq!(live, learned_from(&[LINE_A]));
+        assert_eq!(sync.next_deadline(), None);
+        assert!(!sync.purge_expired(t1 + STALE_HOLD * 2, &mut live));
+    }
+
+    /// Wren restarted and has not reconverged: the dump is empty. Everything
+    /// stays in effect for the hold, then goes in one purge (one re-derive).
+    #[test]
+    fn an_empty_dump_keeps_everything_until_the_hold_expires() {
+        let t0 = Instant::now();
+        let before = [LINE_A, LINE_B, FLOOD_C, PREFIX_D];
+        let (mut sync, mut live) = synced(t0, &before);
+
+        assert_eq!(connection(&mut sync, &mut live, t0, &[END]), 0);
+        assert_eq!(live, learned_from(&before));
+
+        assert!(sync.purge_expired(t0 + STALE_HOLD, &mut live));
+        assert_eq!(live, EvpnLearned::default());
+        assert!(!sync.purge_expired(t0 + STALE_HOLD, &mut live));
+    }
+
+    /// A stale entry announced again after the dump is fresh again and
+    /// survives the deadline; only the entries never re-announced go.
+    #[test]
+    fn a_stale_entry_reannounced_live_survives_the_deadline() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+        // Empty dump, then BGP reconverges and A comes back as a live update.
+        // A was in effect all along, so re-announcing it changes nothing.
+        assert_eq!(connection(&mut sync, &mut live, t0, &[END, LINE_A]), 0);
+
+        assert!(sync.purge_expired(t0 + STALE_HOLD, &mut live));
+        assert_eq!(live, learned_from(&[LINE_A]));
+    }
+
+    /// The same holds for an entry a later dump names again.
+    #[test]
+    fn a_stale_entry_in_a_later_dump_survives_the_deadline() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+        connection(&mut sync, &mut live, t0, &[END]);
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(connection(&mut sync, &mut live, t1, &[LINE_A, END]), 0);
+
+        assert!(sync.purge_expired(t0 + STALE_HOLD, &mut live));
+        assert_eq!(live, learned_from(&[LINE_A]));
+    }
+
+    /// A Wren that keeps restarting must not keep a missing entry alive: a
+    /// later dump that still lacks it does not extend its deadline.
+    #[test]
+    fn a_repeated_dump_does_not_extend_the_hold() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A]);
+        connection(&mut sync, &mut live, t0, &[END]);
+        let t1 = t0 + Duration::from_secs(60);
+        connection(&mut sync, &mut live, t1, &[END]);
+        assert_eq!(sync.next_deadline(), Some(t0 + STALE_HOLD));
+    }
+
+    /// A live withdraw is authoritative: a stale entry it names goes at once,
+    /// with its own re-derive, and is no longer waiting for the deadline.
+    #[test]
+    fn a_live_withdraw_removes_a_stale_entry_at_once() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+        assert_eq!(connection(&mut sync, &mut live, t0, &[END, WITHDRAW_A]), 1);
+        assert_eq!(live, learned_from(&[LINE_B]));
+
+        assert!(sync.purge_expired(t0 + STALE_HOLD, &mut live));
+        assert_eq!(live, EvpnLearned::default());
+    }
+
+    /// An entry the dump names with a new value takes that value at
+    /// end-of-dump; it is fresh, not stale.
+    #[test]
+    fn a_dump_updates_a_moved_entry_immediately() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A]);
+        let moved = "+ evpn vni 100 mac 02:00:00:00:00:0a ip 10.1.0.10 vtep 10.0.0.7";
+        assert_eq!(connection(&mut sync, &mut live, t0, &[moved, END]), 1);
+        assert_eq!(live, learned_from(&[moved]));
+        assert_eq!(sync.next_deadline(), None);
+    }
+
+    /// A stream that ends before `% end-of-dump` must leave the live state
+    /// exactly as it was — neither wiped nor partially replaced — and must not
+    /// start a hold either.
+    #[test]
+    fn a_stream_ending_mid_dump_leaves_the_live_state_alone() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+        let lines = [LINE_B, WITHDRAW_A, "error: monitor fell behind; reconnect"];
+        assert_eq!(connection(&mut sync, &mut live, t0, &lines), 0);
+        assert!(sync.abandon_dump());
+        assert_eq!(live, learned_from(&[LINE_A, LINE_B]));
+        assert_eq!(sync.next_deadline(), None);
+    }
+
+    /// Reconnecting to an unchanged Wren must not re-derive and re-push every
+    /// host config for nothing.
+    #[test]
+    fn an_identical_dump_triggers_no_rederive() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[LINE_A, LINE_B]);
+        assert_eq!(
+            connection(&mut sync, &mut live, t0, &[LINE_B, LINE_A, END]),
+            0
+        );
+        assert_eq!(live, learned_from(&[LINE_A, LINE_B]));
+        assert_eq!(sync.next_deadline(), None);
+    }
+
+    /// After the dump, live updates apply one by one, each re-deriving only if
+    /// it changed something.
+    #[test]
+    fn live_updates_after_the_dump_apply_incrementally() {
+        let t0 = Instant::now();
+        let mut sync = EvpnSync::new();
+        let mut live = EvpnLearned::default();
+        let lines = [
+            LINE_A, END,        // A in: 1
+            LINE_B,     // new: 2
+            LINE_B,     // duplicate: no re-derive
+            WITHDRAW_A, // 3
+            END,        // a stray second marker changes nothing
+        ];
+        assert_eq!(connection(&mut sync, &mut live, t0, &lines), 3);
+        assert_eq!(live, learned_from(&[LINE_B]));
+    }
+
+    /// A Unix socket path unique to this test process and `name`. Kept under the
+    /// system temp dir and short: `sun_path` holds 108 bytes.
+    fn socket_path(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("velstra-evpn-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// One step of a fake Wren's script.
+    enum Say {
+        Line(&'static str),
+        /// Keep the connection open, saying nothing, for this long.
+        Wait(Duration),
+    }
+
+    /// Serve exactly one `monitor evpn` connection: check the request, play
+    /// `script`, then close the stream.
+    async fn fake_wren_once(listener: &tokio::net::UnixListener, script: &[Say]) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut request = String::new();
+        BufReader::new(rd).read_line(&mut request).await.unwrap();
+        assert_eq!(request, "monitor evpn\n");
+        for step in script {
+            match step {
+                Say::Line(line) => wr.write_all(format!("{line}\n").as_bytes()).await.unwrap(),
+                Say::Wait(d) => tokio::time::sleep(*d).await,
+            }
+        }
+        wr.shutdown().await.unwrap();
+    }
+
+    /// One client connection against a fake Wren playing `script`.
+    async fn connect_once(
+        listener: &tokio::net::UnixListener,
+        socket: &Path,
+        shared: &Arc<Shared>,
+        sync: &mut EvpnSync,
+        script: &[Say],
+    ) {
+        let ((), monitored) = tokio::join!(
+            fake_wren_once(listener, script),
+            monitor_once(socket, shared, sync)
+        );
+        monitored.unwrap();
+    }
+
+    async fn learned(shared: &Shared) -> EvpnLearned {
+        shared.evpn_learned.read().await.clone()
+    }
+
+    fn lines(lines: &[&'static str]) -> Vec<Say> {
+        lines.iter().map(|l| Say::Line(l)).collect()
+    }
+
+    /// Issue #77 end to end, against a fake Wren on a real Unix socket, with
+    /// tokio's clock paused so the 120 s hold costs no wall time.
+    ///
+    /// A withdrawal Wren sent while the controller was disconnected used to be
+    /// lost for good: the next dump was merged into the old state. Now an entry
+    /// missing from a reconnect dump is purged when the hold expires — by the
+    /// timer, both while disconnected and while a connection is open.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_dumps_resync_the_learned_state() {
+        let socket = socket_path("resync");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let shared = Arc::new(Shared::new(None, None));
+        let mut sync = EvpnSync::new();
+
+        // First connection: A and B.
+        let script = lines(&[LINE_A, LINE_B, END]);
+        connect_once(&listener, &socket, &shared, &mut sync, &script).await;
+        assert_eq!(learned(&shared).await, learned_from(&[LINE_A, LINE_B]));
+
+        // A connection that dies mid-dump — after an `error:` line, as Wren
+        // sends when it drops a client that fell behind. Its half-received
+        // snapshot (B only) must neither wipe nor partially replace anything.
+        let script = lines(&[LINE_B, "error: monitor fell behind; reconnect"]);
+        connect_once(&listener, &socket, &shared, &mut sync, &script).await;
+        assert_eq!(learned(&shared).await, learned_from(&[LINE_A, LINE_B]));
+        assert_eq!(sync.next_deadline(), None);
+
+        // B was withdrawn while we were away: the dump names only A. B is
+        // held, stale, until the hold expires.
+        let script = lines(&[LINE_A, END]);
+        connect_once(&listener, &socket, &shared, &mut sync, &script).await;
+        assert_eq!(learned(&shared).await, learned_from(&[LINE_A, LINE_B]));
+        assert!(sync.next_deadline().is_some());
+
+        // Wren stays down: the reconnect backoff still runs the purge timer.
+        let backoff = STALE_HOLD + Duration::from_secs(1);
+        purging(tokio::time::sleep(backoff), &shared, &mut sync).await;
+        assert_eq!(learned(&shared).await, learned_from(&[LINE_A]));
+
+        // Wren restarts empty and keeps the stream open past the hold, then
+        // learns B. A is purged by the timer while the stream is open, and the
+        // live B that follows applies on top.
+        let script = [
+            Say::Line(END),
+            Say::Wait(STALE_HOLD + Duration::from_secs(1)),
+            Say::Line(LINE_B),
+        ];
+        connect_once(&listener, &socket, &shared, &mut sync, &script).await;
+        assert_eq!(learned(&shared).await, learned_from(&[LINE_B]));
+
+        let _ = std::fs::remove_file(&socket);
     }
 }

@@ -51,3 +51,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "http2",
 ] }
+
+[dev-dependencies]
+# `test-util` pauses tokio's clock, so the EVPN stale-hold test exercises the
+# 120 s purge timer without waiting for it.
+tokio = { workspace = true, features = ["test-util"] }
