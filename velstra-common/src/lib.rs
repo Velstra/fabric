@@ -36,6 +36,7 @@ mod config;
 mod conntrack;
 mod dhcp;
 mod firewall_session;
+mod flow_admission;
 mod forward;
 mod fragment_guard;
 mod icmp_related;
@@ -70,6 +71,9 @@ pub use conntrack::{
 };
 pub use dhcp::{DHCP_FIB_NOT_FORWARDED, dhcp_fib_is_local, dhcpv4_reply_matches};
 pub use firewall_session::{FirewallSession, FirewallSessionKey, SessionDirection, SessionError};
+pub use flow_admission::{
+    Revalidation, RuleTables, opening_verdict_v4, revalidate, rule_winner_v4,
+};
 pub use forward::{
     ForwardOutcome, Rewrite, RouteEntry, csum_replace_u16, decrement_ttl, ipv4_checksum,
     plan_forward,

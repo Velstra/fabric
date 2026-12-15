@@ -35,7 +35,7 @@ impl Default for ConntrackTimeouts {
 /// Address-family tagged key. IPv4 uses the first four address bytes and zeros
 /// the rest. Echo identifiers occupy src_port, echo types occupy dst_port.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FirewallKey {
     pub policy: u32,
     pub src: [u8; 16],

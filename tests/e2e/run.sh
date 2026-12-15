@@ -100,6 +100,143 @@ scenario_fw_port() {
   agent_stop
 }
 
+# A reload that takes an address out of the group a rule allows ends that
+# address's established connection at once (#79); a connection the new policy
+# still admits survives the same reload.
+scenario_fw_reload_revoke() {
+  section "Phase 1 — reload ends connections the new policy no longer admits"
+  if ! have python3; then
+    skip "python3 missing; skipping"
+    return
+  fi
+  ns_add rra; ns_add rrb
+  veth_pair rra va 10.10.9.1/24 rrb vb 10.10.9.2/24
+  nse rra ip addr add 10.10.9.3/24 dev va
+  # The group {10.10.9.1, 10.10.9.3} may reach tcp/7001; anything else is dropped.
+  local member
+  : >"$WORKDIR/rr-full.toml"
+  printf 'default_action = "drop"\nstateful = true\n' >>"$WORKDIR/rr-full.toml"
+  cp "$WORKDIR/rr-full.toml" "$WORKDIR/rr-narrow.toml"
+  for member in 10.10.9.1 10.10.9.3; do
+    printf '[[port_rule]]\nproto = "tcp"\nport = 7001\nsrc = "%s/32"\naction = "pass"\n' \
+      "$member" >>"$WORKDIR/rr-full.toml"
+  done
+  printf '[[port_rule]]\nproto = "tcp"\nport = 7001\nsrc = "10.10.9.3/32"\naction = "pass"\n' \
+    >>"$WORKDIR/rr-narrow.toml"
+  cp "$WORKDIR/rr-full.toml" "$WORKDIR/rr.toml"
+  agent_start rrb -- --iface vb --config "$WORKDIR/rr.toml" --query-socket "$WORKDIR/rr.sock" \
+    || { bad "agent start"; return; }
+  local agent_log=$LAST_LOG
+
+  cat >"$WORKDIR/rr-server.py" <<'PY'
+import socketserver
+
+
+class Echo(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            self.wfile.write(line)
+
+
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+socketserver.ThreadingTCPServer(("10.10.9.2", 7001), Echo).serve_forever()
+PY
+  cat >"$WORKDIR/rr-client.py" <<'PY'
+import os
+import socket
+import sys
+import time
+
+work = sys.argv[1]
+
+
+def connect(source):
+    try:
+        return socket.create_connection(
+            ("10.10.9.2", 7001), timeout=3, source_address=(source, 0)
+        )
+    except OSError:
+        return None
+
+
+def echoes(sock, message):
+    if sock is None:
+        return False
+    try:
+        sock.settimeout(3)
+        sock.sendall(message)
+        return sock.recv(64) == message
+    except OSError:
+        return False
+
+
+revoked, kept = connect("10.10.9.1"), connect("10.10.9.3")
+print("before", echoes(revoked, b"a1\n"), echoes(kept, b"b1\n"), flush=True)
+open(os.path.join(work, "rr-ready"), "w").close()
+deadline = time.time() + 30
+while not os.path.exists(os.path.join(work, "rr-go")) and time.time() < deadline:
+    time.sleep(0.1)
+print("after", echoes(revoked, b"a2\n"), echoes(kept, b"b2\n"), flush=True)
+fresh_revoked, fresh_kept = connect("10.10.9.1"), connect("10.10.9.3")
+print("fresh", echoes(fresh_revoked, b"a3\n"), echoes(fresh_kept, b"b3\n"), flush=True)
+PY
+  cat >"$WORKDIR/rr-reload.py" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+    control.settimeout(10)
+    control.connect(sys.argv[1])
+    control.sendall(b"reload\n")
+    print(control.recv(256).decode().strip())
+PY
+
+  nse rrb python3 -B "$WORKDIR/rr-server.py" >/dev/null 2>&1 &
+  local server=$!
+  _AGENTS+=("$server")
+  sleep 0.5
+  nse rra python3 -B "$WORKDIR/rr-client.py" "$WORKDIR" >"$WORKDIR/rr-client.out" 2>&1 &
+  local client=$!
+  local waited=0
+  while [ ! -e "$WORKDIR/rr-ready" ] && [ "$waited" -lt 100 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if grep -q '^before True True$' "$WORKDIR/rr-client.out"; then
+    ok "both group members connected through the allow rule"
+  else
+    bad "connections before the reload [$(tr '\n' ' ' <"$WORKDIR/rr-client.out")]"
+  fi
+
+  cp "$WORKDIR/rr-narrow.toml" "$WORKDIR/rr.toml"
+  local reply
+  reply="$(python3 -B "$WORKDIR/rr-reload.py" "$WORKDIR/rr.sock" 2>&1)"
+  if [ "$reply" = "ok" ]; then ok "reload without 10.10.9.1 applied"; else bad "reload [reply: $reply]"; fi
+  : >"$WORKDIR/rr-go"
+  wait "$client" 2>/dev/null || true
+
+  if grep -q '^after False True$' "$WORKDIR/rr-client.out"; then
+    ok "the removed member's connection is cut; the other member's survives"
+  else
+    bad "connections after the reload [$(tr '\n' ' ' <"$WORKDIR/rr-client.out")]"
+  fi
+  if grep -q '^fresh False True$' "$WORKDIR/rr-client.out"; then
+    ok "the removed member cannot reconnect; the other member can"
+  else
+    bad "new connections after the reload [$(tr '\n' ' ' <"$WORKDIR/rr-client.out")]"
+  fi
+  if grep -q 'ended 1 connection(s) the new policy refuses' "$agent_log"; then
+    ok "the agent reports exactly one connection ended"
+  else
+    bad "no 'ended 1 connection(s)' line in the agent log"
+    grep -i 'policy change' "$agent_log" | tail -3 | sed 's/^/       /' >&2
+  fi
+  kill -TERM "$server" 2>/dev/null || true
+  wait "$server" 2>/dev/null || true
+  agent_stop
+}
+
 scenario_fw_blocklist_v6() {
   section "Phase 1 — IPv6 source blocklist (dual-stack)"
   if ! ping -6 -c0 ::1 >/dev/null 2>&1 && ! ping6 -c0 ::1 >/dev/null 2>&1; then
@@ -698,7 +835,7 @@ scenario_lb() {
 
 # ---------------------------------------------------------------------------
 ALL=(
-  fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_blocklist_v6
+  fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
 )

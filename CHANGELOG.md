@@ -4,6 +4,26 @@
 
 ### Fixed
 
+- **A reload ends the established connections the new policy no longer admits
+  (#79).** A stateful zone judges a connection by its rules only on the
+  opening packet; later packets pass on the tracked state. A `reload` that took
+  an address out of an allowed group therefore left that address's
+  established connections running until they went idle, and only
+  `reload-reset` ended them, together with every other connection. After a
+  policy is published (a `reload`, a controller update or a FlowSpec change),
+  the agent now walks `FW_FLOWS` in kernel batches. It re-judges each IPv4
+  connection's opening packet against the old and the new rules with the
+  datapath's own decision logic. A connection the old policy admitted and the
+  new one refuses is ended by deleting both of its entries, as the expiry
+  collector does, so HA state replication sends the deletion to the peer.
+  Because an entry does not record which hook opened it, a refused connection
+  is ended only when the route back to its initiator leaves through an
+  interface of the zone tracking it. Connections the host opened, connections
+  from behind another zone and connections the new policy still admits keep
+  running. The agent logs the judged, ended and kept counts. IPv6 connections,
+  zones with MAC rules and connections to a still-forwarded port are not
+  judged.
+
 - **The controller forgets EVPN routes withdrawn while it was disconnected from
   Wren (#77).** After a reconnect, the controller applied Wren's initial
   `monitor evpn` dump on top of what it had already learned. A MAC/IP route,
