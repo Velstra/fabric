@@ -114,17 +114,20 @@ pub(super) const NOTE_NEW_SRC: u64 = 1 << 40;
 
 /// [`note_first`] for XDP ingress, reading identification and fragment word
 /// from the packet itself so the forwarding tail keeps them off its stack.
+/// `data`/`end` are the packet bounds (`ctx.data()`, `ctx.data_end()`).
 /// `src_proto` is the source address word with the protocol in bits 32..40
 /// and [`NOTE_NEW_SRC`] set when `new_ip` replaces the source rather than the
 /// destination; the other address is recorded unchanged.
 ///
-/// Four arguments, not five: LLVM 23 promotes `ctx` into the packet's
-/// `data`/`data_end` words, which costs one more, and a sixth would be passed
-/// through `r11`, which the kernel refuses (Velstra/fabric#8).
+/// The bounds are passed as full-width words, not as `&XdpContext`: LLVM 23
+/// promotes a context argument that is only read into the two 32-bit
+/// `data`/`data_end` words, and the callee then zero-extends them with
+/// shifts, which the verifier refuses as pointer arithmetic on `pkt_end`.
+/// Five arguments is the limit; a sixth would be passed through `r11`, which
+/// the kernel refuses too (Velstra/fabric#8).
 #[inline(never)]
-pub(super) fn note_first_xdp(ctx: &XdpContext, src_proto: u64, dst: u32, new_ip: u32) {
-    let data = ctx.data();
-    if data + O_IP_ID + 4 > ctx.data_end() {
+pub(super) fn note_first_xdp(data: usize, end: usize, src_proto: u64, dst: u32, new_ip: u32) {
+    if data + O_IP_ID + 4 > end {
         return;
     }
     let src = src_proto as u32;

@@ -6472,7 +6472,8 @@ fn try_load_balance(
             // A reply has its source translated, a forward flow its destination.
             let new_side = if reverse { frag_nat::NOTE_NEW_SRC } else { 0 };
             frag_nat::note_first_xdp(
-                ctx,
+                ctx.data(),
+                ctx.data_end(),
                 u32::from_ne_bytes(src_addr) as u64 | (proto as u64) << 32 | new_side,
                 u32::from_ne_bytes(dst_addr),
                 u32::from_ne_bytes(nat.new_ip),
