@@ -1,6 +1,7 @@
 # Developer Certificate of Origin: every commit of an outside pull request
 # carries a Signed-off-by trailer matching its author (see DCO and
-# CONTRIBUTING.md). Maintainers' and bots' pull requests are skipped.
+# CONTRIBUTING.md). Same-repository branches and bots' pull requests are
+# skipped.
 #
 # Runs on pull_request with a read-only token. Commit metadata is pull
 # request data: it is read from git and compared, never executed.
@@ -15,7 +16,12 @@ permissions:
 jobs:
   dco:
     name: DCO
+    # Skip branches of this repository (only people with write access can
+    # push them; outside contributors come from forks), bots, and maintainers.
+    # author_association alone is not enough: private org members show up
+    # as CONTRIBUTOR in the event payload.
     if: >-
+      github.event.pull_request.head.repo.full_name != github.repository &&
       github.event.pull_request.user.type != 'Bot' &&
       !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-24.04
