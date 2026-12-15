@@ -19,6 +19,7 @@ flowchart LR
 | Keep known ARP and IPv6 neighbor lookups on the originating host | [Local neighbor discovery](overlay.md#local-neighbor-discovery) |
 | Carry a tenant Ethernet frame across an IPv6 underlay | [Ethernet over SRv6](overlay.md#ethernet-over-srv6) |
 | Size tenant MTUs for the overlay; what a too-big packet gets back | [Path MTU](overlay.md#path-mtu) |
+| Attach a host to several fabric hosts as one EVPN Ethernet Segment | [EVPN multihoming](overlay.md#evpn-multihoming) |
 | See evidence that packets traversed my policy | [Verify packet handling](TESTING.md) |
 | Configure workload ports, IP allocation or a service VIP | [Topology and API reference](CONFIGURATION.md) |
 | Attach a Kubernetes pod to a tenant network | [CNI deployment](kubernetes.md) |
