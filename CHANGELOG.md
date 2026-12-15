@@ -74,6 +74,9 @@
 
 ### Changed
 
+- Contributions now use the Developer Certificate of Origin (DCO) instead of
+  a CLA: sign off each commit with `git commit -s`. A `DCO` check verifies
+  sign-offs on pull requests.
 - **The agent verifies its eBPF programs on several threads at start-up.**
   Loading a program is the kernel verifier walking it, and that walk is most
   of an agent start; on 6.18 the same object costs about 1.4x the verifier time
