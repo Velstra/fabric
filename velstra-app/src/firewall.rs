@@ -27,9 +27,9 @@ use log::warn;
 use tokio::sync::Mutex;
 use velstra_common::{
     Action, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, CgnatLayout,
-    Cidr4, Cidr6, ConfigFlags, Counter, FirewallKey, FirewallState, FloodSet, FlowKey, FlowState,
-    GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS, MacFdbKey, NdKey, Npt66,
-    OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
+    Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet, FlowKey,
+    FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS, MacFdbKey, NdKey,
+    Npt66, OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
     PortalClientKey, PortalGate, PortalSeenKey, RateBucket, RouteEntry, ScopedAddr, ScopedAddr6,
     ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
     ScopedSrcPortKey6, ServiceKey, ServiceValue, Srv6Config, Srv6Endpoint, Srv6FloodSet,
@@ -37,11 +37,14 @@ use velstra_common::{
     TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
 };
 use velstra_config::{
-    PolicyConfig, PortIdentity, ResolvedFloodVtep, ResolvedInterface, ResolvedIrbRoute,
-    ResolvedMacRoute, ResolvedNd6, ResolvedNeighbor, ResolvedNpt66, ResolvedPortForward,
-    ResolvedRoute, ResolvedService, ResolvedSrv6, ResolvedSrv6Flood, ResolvedSrv6IrbRoute,
-    ResolvedSrv6LocalSid, ResolvedSrv6Route, ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
+    PolicyConfig, PortIdentity, ResolvedEsPort, ResolvedFloodVtep, ResolvedInterface,
+    ResolvedIrbRoute, ResolvedMacRoute, ResolvedNd6, ResolvedNeighbor, ResolvedNpt66,
+    ResolvedPortForward, ResolvedRoute, ResolvedService, ResolvedSrv6, ResolvedSrv6Flood,
+    ResolvedSrv6IrbRoute, ResolvedSrv6LocalSid, ResolvedSrv6Route, ResolvedSynProxy,
+    ResolvedTunnel, RuntimeConfig,
 };
+
+mod segment;
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -784,6 +787,9 @@ pub struct Firewall {
     /// after startup has to be picked up — and attaching twice would put two
     /// classifiers on one ingress, replicating every broadcast frame twice.
     bum_attached: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    /// EVPN multihoming hooks: the underlay's source-VTEP marker and the
+    /// DF/split-horizon filter on each Ethernet Segment attachment.
+    es_hooks: segment::EsHooks,
     /// TC egress classifiers installed for current interfaces. Controller-driven
     /// tenant taps appear after startup, so their firewall hook is reconciled.
     egress_attached: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
@@ -1249,6 +1255,7 @@ impl Firewall {
             config_attached,
             route_ifindices: prepared.route_ifindices,
             bum_attached: BTreeMap::new(),
+            es_hooks: segment::EsHooks::default(),
             egress_attached,
             explicit_egress_ifaces: if egress { ifaces.to_vec() } else { Vec::new() },
             conntrack: None,
@@ -1264,6 +1271,7 @@ impl Firewall {
             runtime_mappings: BTreeMap::new(),
         };
         fw.sync_bum_attachments(cfg);
+        fw.es_hooks.sync(&mut fw.ebpf, cfg);
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
         fw.sweep_unheld_pins();
@@ -1458,6 +1466,7 @@ impl Firewall {
     fn prune_stale_links(&mut self) {
         self.xdp_links.retain(|name, link| link.is_current(name));
         self.bum_attached.retain(|name, link| link.is_current(name));
+        self.es_hooks.prune();
         self.egress_attached
             .retain(|name, link| link.is_current(name));
         self.attached
@@ -2405,6 +2414,7 @@ impl Firewall {
                         self.write_block(&cidr, true)?;
                     }
                     self.sync_bum_attachments(&previous);
+                    self.es_hooks.sync(&mut self.ebpf, &previous);
                     self.retire_egress_attachments(&previous);
                     Ok(())
                 })();
@@ -2451,6 +2461,7 @@ impl Firewall {
         self.runtime_mappings
             .retain(|key, _| retained_mappings.contains(key));
         self.sync_bum_attachments(&merged);
+        self.es_hooks.sync(&mut self.ebpf, &merged);
         self.retire_egress_attachments(&merged);
         self.applied = merged;
         self.route_ifindices = prepared.route_ifindices.clone();
@@ -3910,6 +3921,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
                 o.encap,
                 o.underlay_mtu,
             )
+            .with_es_tagging(!cfg.es_ports.is_empty())
         }
         None => OverlayConfig::DISABLED,
     };
@@ -4132,6 +4144,7 @@ fn apply_config_quiesced(
     program_mss_clamp(ebpf, &cfg.interfaces)?;
     program_port_bindings(ebpf, &cfg.interfaces)?;
     program_port_limits(ebpf, &cfg.interfaces)?;
+    program_es_ports(ebpf, &cfg.es_ports)?;
     program_mac_rules(ebpf, &cfg.policies)?;
     program_cgnat(ebpf, &cfg.interfaces)?;
     program_npt66(ebpf, &cfg.npt66)?;
@@ -6418,7 +6431,7 @@ const VERIFIED_XDP: [&str; 11] = [
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 12] = [
+const VERIFIED_TC: [&str; 14] = [
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -6431,6 +6444,8 @@ const VERIFIED_TC: [&str; 12] = [
     "velstra_related_egress_apply",
     "velstra_bum",
     "velstra_ha_guard",
+    segment::MARK_PROGRAM,
+    segment::EGRESS_PROGRAM,
 ];
 
 /// The programs [`Firewall::load_and_attach`] loads, in the order it loads
@@ -8376,6 +8391,31 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
                 let _ = limits.remove(&ifindex);
             }
         }
+    }
+    Ok(())
+}
+
+/// Write `ES_PORTS`: the designated-forwarder role and split-horizon peers of
+/// each EVPN Ethernet Segment attachment, keyed by its ifindex.
+///
+/// Reconciled against the configuration like the port ceilings: an attachment
+/// removed outright, or whose interface has gone, loses its entry, and the
+/// filter then passes everything on that ifindex. An attachment not present
+/// yet is skipped; the apply that follows its creation writes it.
+fn program_es_ports(ebpf: &mut Ebpf, es_ports: &[ResolvedEsPort]) -> Result<()> {
+    let present: Vec<(u32, &ResolvedEsPort)> = es_ports
+        .iter()
+        .filter_map(|p| if_nametoindex(&p.iface).ok().map(|ifindex| (ifindex, p)))
+        .collect();
+    let keep: HashSet<u32> = present.iter().map(|(ifindex, _)| *ifindex).collect();
+    let mut map: HashMap<_, u32, EsPort> = HashMap::try_from(
+        ebpf.map_mut("ES_PORTS")
+            .ok_or_else(|| anyhow!("ES_PORTS map missing"))?,
+    )?;
+    drop_unlisted(&mut map, &keep)?;
+    for (ifindex, port) in present {
+        map.insert(ifindex, EsPort::new(&port.peers, port.non_df), 0)
+            .with_context(|| format!("programming ethernet segment port {}", port.iface))?;
     }
     Ok(())
 }
