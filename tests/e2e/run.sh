@@ -833,11 +833,180 @@ scenario_lb() {
   agent_stop
 }
 
+# EVPN multihoming (fabric#81): two PEs share an Ethernet Segment toward one
+# CE, a single-homed host hangs off the non-DF, and a remote VTEP floods into
+# the segment's VNI.
+#
+#   mhr (remote, kernel vxlan) --+
+#   mh1 (PE1, DF)  uplink0 ------+-- mhu (underlay switch)
+#   mh2 (PE2, non-DF) uplink0 ---+
+#   mh1 es0 -- ce1 (mhc, the CE) ce2 -- es0 mh2 lp0 -- mhl (single-homed)
+#
+# Each PE bridges its underlay port with its local ports, so a decapsulated BUM
+# frame reaches the segment through the kernel bridge, where the egress filter
+# sits. The CE is attached to BOTH PEs, so whatever it sends into one PE comes
+# back to the other through the overlay; the other PE's `es_split_horizon`
+# counts exactly that traffic. That is the design working, not a leak, and it
+# is why every assertion below is a delta over one phase's own traffic, with
+# the link-local IPv6 chatter (DAD, MLD, router solicitations) that every
+# interface emits by default switched off first.
+scenario_evpn_multihoming() {
+  section "EVPN multihoming — DF filtering and split horizon"
+  local esi="03:02:00:5e:00:00:01:00:00:01" n=3
+  local ns
+  for ns in mhu mh1 mh2 mhr mhc mhl; do ns_add "$ns"; done
+  nse mhu ip link add sw0 type bridge
+  nse mhu ip link set sw0 up
+  veth_pair mh1 uplink0 - mhu sw1 -
+  veth_pair mh2 uplink0 - mhu sw2 -
+  veth_pair mhr under0 10.30.0.9/24 mhu sw9 -
+  local p
+  for p in sw1 sw2 sw9; do nse mhu ip link set "$p" master sw0; done
+  veth_pair mh1 es0 - mhc ce1 192.168.51.11/24
+  veth_pair mh2 es0 - mhc ce2 192.168.50.12/24
+  veth_pair mh2 lp0 - mhl lp0c 192.168.50.20/24
+  local pe
+  for pe in mh1 mh2; do
+    nse "$pe" ip link add br0 type bridge
+    nse "$pe" ip link set uplink0 master br0
+    nse "$pe" ip link set es0 master br0
+    nse "$pe" ip link set br0 up
+  done
+  nse mh2 ip link set lp0 master br0
+  local m1 m2 m9
+  m1="$(nse mh1 cat /sys/class/net/uplink0/address)"
+  m2="$(nse mh2 cat /sys/class/net/uplink0/address)"
+  m9="$(nse mhr cat /sys/class/net/under0/address)"
+
+  # The remote VTEP: a kernel vxlan device that head-end replicates its BUM
+  # traffic to both PEs. The PEs' underlay ports carry no address, so their
+  # MACs are given rather than resolved.
+  nse mhr ip link add vx0 type vxlan id 5000 local 10.30.0.9 dstport 4789 dev under0 nolearning
+  nse mhr ip addr add 192.168.50.9/24 dev vx0
+  nse mhr ip link set vx0 up
+  nse mhr bridge fdb append 00:00:00:00:00:00 dev vx0 dst 10.30.0.1
+  nse mhr bridge fdb append 00:00:00:00:00:00 dev vx0 dst 10.30.0.2
+  nse mhr ip neigh replace 10.30.0.1 lladdr "$m1" dev under0
+  nse mhr ip neigh replace 10.30.0.2 lladdr "$m2" dev under0
+
+  # Only the frames each phase sends may move its counters. `all` applies to
+  # every interface already in the namespace.
+  for ns in mhu mh1 mh2 mhr mhc mhl; do
+    nse "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+  done
+
+  # pe_config <n> <other n> <other mac> <non_df_vnis>
+  pe_config() {
+    cat <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.30.0.$1"
+	underlay_iface = "uplink0"
+	[[interface]]
+	name = "es0"
+	policy = 0
+	vni = 5000
+	esi = "$esi"
+	[[ethernet_segment]]
+	esi = "$esi"
+	peers = ["10.30.0.$2"]
+	non_df_vnis = [$4]
+	[[flood_vtep]]
+	vni = 5000
+	remote_vtep = "10.30.0.$2"
+	via_mac = "$3"
+	out_iface = "uplink0"
+	[[flood_vtep]]
+	vni = 5000
+	remote_vtep = "10.30.0.9"
+	via_mac = "$m9"
+	out_iface = "uplink0"
+	EOF
+  }
+  pe_config 1 2 "$m2" "" >"$WORKDIR/mh-pe1.toml"
+  pe_config 2 1 "$m1" "5000" >"$WORKDIR/mh-pe2.toml"
+  # PE2's single-homed port: same VNI, no segment.
+  cat >>"$WORKDIR/mh-pe2.toml" <<-EOF
+	[[interface]]
+	name = "lp0"
+	policy = 0
+	vni = 5000
+	EOF
+
+  agent_start mh1 -- --iface es0 --iface uplink0 --config "$WORKDIR/mh-pe1.toml" \
+    || { bad "PE1 agent start"; return; }
+  local log1="$LAST_LOG" pid1="$LAST_PID"
+  agent_start mh2 -- --iface es0 --iface lp0 --iface uplink0 --config "$WORKDIR/mh-pe2.toml" \
+    || { bad "PE2 agent start"; kill -TERM "$pid1" 2>/dev/null; return; }
+  local log2="$LAST_LOG"
+  settle
+
+  # flood <ns> <dev> <target>: $n ARP requests, one a second (a ping's ARP
+  # retries if arping is missing). Rising counters are asserted as lower bounds.
+  flood() {
+    nse "$1" timeout $((n + 3)) arping -c "$n" -I "$2" "$3" >/dev/null 2>&1 \
+      || nse "$1" ping -c "$n" -W1 -I "$2" "$3" >/dev/null 2>&1 || true
+  }
+  local s1 s2 rx
+
+  # 1. Remote BUM: the DF delivers it onto the segment, the non-DF does not.
+  s1="$(snapshot "$log1")"
+  s2="$(snapshot "$log2")"
+  flood mhr vx0 192.168.50.99
+  settle
+  assert_rose "$log1" "$s1" es_bum_delivered "$n" "the DF delivers remote BUM onto the segment"
+  assert_rose "$log2" "$s2" es_df_filtered "$n" "the non-DF keeps remote BUM off the segment"
+  assert_rose "$log1" "$s1" es_df_filtered 0 "the DF filters none of it" exact
+  assert_rose "$log2" "$s2" es_bum_delivered 0 "the non-DF delivers none of it" exact
+  assert_rose "$log1" "$s1" es_split_horizon 0 "remote BUM is no split-horizon case (PE1)" exact
+  assert_rose "$log2" "$s2" es_split_horizon 0 "remote BUM is no split-horizon case (PE2)" exact
+
+  # 2. The CE floods into PE2. PE2 replicates every frame (its own CE's traffic
+  #    is never filtered) and the remote VTEP receives them; PE1 does not hand
+  #    them back to the segment they came from.
+  s1="$(snapshot "$log1")"
+  s2="$(snapshot "$log2")"
+  rx="$(rx_packets mhr vx0)"
+  flood mhc ce2 192.168.50.98
+  settle
+  assert_rose "$log2" "$s2" bum_replicated $((2 * n)) "PE2 replicates each CE frame to PE1 and the remote"
+  assert_grew "remote VTEP received the CE's frames" "$(rx_packets mhr vx0)" "$rx" "$n"
+  assert_rose "$log1" "$s1" es_split_horizon "$n" "PE1 keeps its segment peer's BUM off the segment"
+  assert_rose "$log1" "$s1" es_bum_delivered 0 "PE1 delivers none of it to the segment" exact
+
+  # 3. The same from the CE's other link: now PE2 is the one that must refuse
+  #    it, which is what its es_split_horizon counts in normal operation.
+  s1="$(snapshot "$log1")"
+  s2="$(snapshot "$log2")"
+  flood mhc ce1 192.168.51.97
+  settle
+  assert_rose "$log1" "$s1" bum_replicated $((2 * n)) "PE1 replicates each CE frame to PE2 and the remote"
+  assert_rose "$log2" "$s2" es_split_horizon "$n" "PE2 keeps its segment peer's BUM off the segment"
+  assert_rose "$log2" "$s2" es_df_filtered 0 "a peer's BUM is split horizon, not DF filtering" exact
+
+  # 4. Local bias: BUM from PE2's single-homed host reaches the CE through
+  #    PE2, the non-DF, because it never crossed the overlay; PE1 refuses its
+  #    overlay copy, since PE2 has delivered it.
+  s1="$(snapshot "$log1")"
+  s2="$(snapshot "$log2")"
+  rx="$(rx_packets mhc ce2)"
+  flood mhl lp0c 192.168.50.97
+  settle
+  assert_grew "the non-DF delivers local BUM onto the segment" "$(rx_packets mhc ce2)" "$rx" "$n"
+  assert_rose "$log2" "$s2" es_df_filtered 0 "the non-DF filters none of its local BUM" exact
+  assert_rose "$log2" "$s2" es_split_horizon 0 "nor counts it as split horizon" exact
+  assert_rose "$log1" "$s1" es_split_horizon "$n" "PE1 refuses the overlay copy (local bias)"
+
+  agent_stop                              # stops PE2 (LAST_PID)
+  kill -TERM "$pid1" 2>/dev/null || true  # stop PE1 (the EXIT trap also reaps it)
+}
+
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  evpn_multihoming
 )
 
 main() {

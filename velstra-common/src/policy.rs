@@ -452,11 +452,22 @@ pub enum Counter {
     /// difference is frames that were not answered (no DF, an ICMP error, a
     /// group address, IP options, or over the answer rate limit).
     OverlayPmtuIcmp = 55,
+    /// EVPN multihoming: overlay BUM traffic kept off an Ethernet Segment
+    /// attachment because another PE is the designated forwarder for its VNI
+    /// (RFC 7432 §8.5).
+    EsDfFiltered = 56,
+    /// EVPN multihoming: overlay BUM traffic kept off an Ethernet Segment
+    /// attachment because a PE on the same segment sent it and has delivered it
+    /// there itself (split horizon / local bias, RFC 8365 §8.3.1).
+    EsSplitHorizon = 57,
+    /// EVPN multihoming: overlay BUM traffic delivered onto an Ethernet Segment
+    /// attachment, this PE being its designated forwarder.
+    EsBumDelivered = 58,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 56;
+    pub const COUNT: u32 = 59;
 
     /// The array index of this counter.
     #[inline]
@@ -518,6 +529,9 @@ impl Counter {
             53 => Counter::NatOpenerRequired,
             54 => Counter::NatClaimCollision,
             55 => Counter::OverlayPmtuIcmp,
+            56 => Counter::EsDfFiltered,
+            57 => Counter::EsSplitHorizon,
+            58 => Counter::EsBumDelivered,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -590,6 +604,9 @@ impl Counter {
             Counter::NatOpenerRequired => "nat_opener_required",
             Counter::NatClaimCollision => "nat_claim_collision",
             Counter::OverlayPmtuIcmp => "overlay_pmtu_icmp",
+            Counter::EsDfFiltered => "es_df_filtered",
+            Counter::EsSplitHorizon => "es_split_horizon",
+            Counter::EsBumDelivered => "es_bum_delivered",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1351,7 +1368,10 @@ mod tests {
         assert_eq!(Counter::OverlayTooBig.index(), 19);
         assert_eq!(Counter::OverlayPmtuIcmp.index(), 55);
         assert_eq!(Counter::OverlayPmtuIcmp.label(), "overlay_pmtu_icmp");
-        assert_eq!(Counter::COUNT, 56);
+        assert_eq!(Counter::EsDfFiltered.index(), 56);
+        assert_eq!(Counter::EsSplitHorizon.label(), "es_split_horizon");
+        assert_eq!(Counter::EsBumDelivered.index(), 58);
+        assert_eq!(Counter::COUNT, 59);
     }
 
     #[test]

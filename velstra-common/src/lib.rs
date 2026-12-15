@@ -54,6 +54,7 @@ mod policy;
 mod portal;
 mod ratelimit;
 mod reject;
+mod segment;
 pub mod srv6;
 mod state_publication;
 mod synproxy;
@@ -144,6 +145,7 @@ pub use reject::{
     icmpv6_error_allowed, icmpv6_port_unreachable_checksum, plan_icmp_unreachable,
     plan_icmpv6_port_unreachable, plan_tcp_rst, plan_tcp_rst_v6, tcp_flags,
 };
+pub use segment::{EsMeta, EsPort, EsVerdict, MAX_ES_PEERS, es_verdict};
 pub use srv6::{
     SRV6_L2_OUTER_LEN, Srv6Config, Srv6Encap, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint,
     Srv6LocalSid, Srv6Sid, Srv6SidKey, build_service_sid, build_srv6_encap, decode_service_sid,

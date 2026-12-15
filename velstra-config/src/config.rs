@@ -846,6 +846,10 @@ pub struct InterfaceFile {
     /// created by whoever plugs a guest in, and nothing holds them.
     #[serde(default)]
     pub activate: bool,
+    /// The EVPN Ethernet Segment this interface attaches to (multihoming,
+    /// RFC 7432 §8), naming an `[[ethernet_segment]]`. Omitted ⇒ single-homed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esi: Option<String>,
 }
 
 /// Stateful-firewall idle timeouts, in seconds. Zero and values over seven
@@ -1030,6 +1034,10 @@ pub struct FileConfig {
     /// TOML.
     #[serde(rename = "flood_vtep")]
     pub flood_vteps: Vec<FloodVtepCfg>,
+    /// EVPN Ethernet Segments this host attaches to. Spelled
+    /// `[[ethernet_segment]]`. See [`crate::EthernetSegmentCfg`].
+    #[serde(default, rename = "ethernet_segment")]
+    pub ethernet_segments: Vec<crate::EthernetSegmentCfg>,
     /// C16 NPTv6 (RFC 6296) stateless prefix translations. Spelled `[[npt66]]`.
     #[serde(default, rename = "npt66")]
     pub npt66: Vec<Npt66Cfg>,
@@ -1790,6 +1798,9 @@ pub struct RuntimeConfig {
     /// BUM head-end replication flood entries for the `FLOOD_LIST` map (B2). The
     /// agent groups these by `vni` into one `FloodSet` per segment.
     pub flood_vteps: Vec<ResolvedFloodVtep>,
+    /// EVPN multihoming attachments for the `ES_PORTS` map: one per interface
+    /// that names an `[[ethernet_segment]]`.
+    pub es_ports: Vec<crate::ResolvedEsPort>,
     /// NPTv6 (RFC 6296) prefix translations for the `NPTV6` map (C16).
     pub npt66: Vec<ResolvedNpt66>,
     /// C9 stateful-HA conntrack sync, or `None` if this node is not in an HA pair.
@@ -1950,6 +1961,7 @@ impl RuntimeConfig {
             neighbors: Vec::new(),
             nd_neighbors: Vec::new(),
             flood_vteps: Vec::new(),
+            es_ports: Vec::new(),
             npt66: Vec::new(),
             ha: None,
             conntrack_sync: None,
@@ -2804,6 +2816,20 @@ impl FileConfig {
             });
         }
 
+        let es_ports = crate::segment::resolve_segments(
+            &self.ethernet_segments,
+            &interfaces
+                .iter()
+                .zip(&self.interfaces)
+                .map(|(resolved, file)| crate::segment::Attachment {
+                    name: &resolved.name,
+                    vni: resolved.vni,
+                    esi: file.esi.as_deref(),
+                })
+                .collect::<Vec<_>>(),
+            overlay.as_ref().map(|o| o.local_vtep_ip),
+        )?;
+
         // Phase 4 (B9): SRv6 endpoint + forwarding entries. SRv6 and VXLAN/Geneve
         // are mutually exclusive per host (one overlay wire format at a time).
         if self.srv6.is_some() && overlay.is_some() {
@@ -2978,6 +3004,7 @@ impl FileConfig {
             neighbors,
             nd_neighbors,
             flood_vteps,
+            es_ports,
             npt66,
             ha: self.ha.clone(),
             conntrack_sync: self
@@ -3305,6 +3332,29 @@ impl fmt::Display for RuntimeConfig {
                     f,
                     "  - vni {} flood -> vtep {r0}.{r1}.{r2}.{r3} via {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{ff:02x} dev {}",
                     fv.vni, fv.out_iface,
+                )?;
+            }
+        }
+        if !self.es_ports.is_empty() {
+            writeln!(
+                f,
+                "es_ports       : {} (evpn multihoming attachments)",
+                self.es_ports.len()
+            )?;
+            for p in &self.es_ports {
+                let peers: Vec<String> = p
+                    .peers
+                    .iter()
+                    .map(|o| std::net::Ipv4Addr::from(*o).to_string())
+                    .collect();
+                writeln!(
+                    f,
+                    "  - {} vni {} esi {} {} peers [{}]",
+                    p.iface,
+                    p.vni,
+                    crate::fmt_esi(&p.esi),
+                    if p.non_df { "non-df" } else { "df" },
+                    peers.join(", "),
                 )?;
             }
         }

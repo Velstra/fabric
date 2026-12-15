@@ -73,6 +73,7 @@ mod link_layer;
 mod napt_domain;
 mod pmtu;
 mod reject_v6;
+mod segment;
 mod telemetry;
 use aya_log_ebpf::info;
 use conntrack::{
@@ -3749,7 +3750,14 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
             bump(Counter::OverlayDropUntrusted);
             return Ok(xdp_action::XDP_DROP);
         }
-        let result = try_decap(ctx, ihl_bytes);
+        // EVPN multihoming: a host with Ethernet Segments hands the sender on
+        // to the segment filter (`segment`); 0 tags nothing.
+        let es_tag = if ocfg.tags_es() {
+            u32::from_ne_bytes(src_addr)
+        } else {
+            0
+        };
+        let result = try_decap(ctx, ihl_bytes, es_tag);
         return if result == u32::MAX {
             Err(())
         } else {
@@ -6084,13 +6092,17 @@ fn try_srv6_encap(
 /// front of the packet. We remove exactly the outer stack — `eth + ihl + udp +
 /// shim` — which for our own (option-less) encapsulation equals
 /// [`OVERLAY_OUTER_LEN`].
+///
+/// `es_tag` is the outer source VTEP (`u32::from_ne_bytes`) when this host
+/// attaches to an EVPN Ethernet Segment, else `0`: a frame left to the kernel
+/// bridge then carries it in XDP metadata (see `segment`).
 #[inline(never)]
-fn try_decap(ctx: &XdpContext, ihl_bytes: usize) -> u32 {
-    try_decap_inner(ctx, ihl_bytes).unwrap_or(u32::MAX)
+fn try_decap(ctx: &XdpContext, ihl_bytes: usize, es_tag: u32) -> u32 {
+    try_decap_inner(ctx, ihl_bytes, es_tag).unwrap_or(u32::MAX)
 }
 
 #[inline(always)]
-fn try_decap_inner(ctx: &XdpContext, ihl_bytes: usize) -> Result<u32, ()> {
+fn try_decap_inner(ctx: &XdpContext, ihl_bytes: usize, es_tag: u32) -> Result<u32, ()> {
     // The VXLAN/Geneve shim follows eth + IPv4(ihl) + UDP(8); its VNI is bytes 4..7
     // (`decode_vni`). Read it through a bounds-checked pointer before any header is
     // stripped.
@@ -6128,6 +6140,9 @@ fn try_decap_inner(ctx: &XdpContext, ihl_bytes: usize) -> Result<u32, ()> {
             return Ok(NEED_GUEST_DELIVERY);
         }
         return Ok(xdp_action::XDP_DROP);
+    }
+    if es_tag != 0 {
+        segment::tag_source(ctx, es_tag.to_ne_bytes());
     }
     Ok(xdp_action::XDP_PASS)
 }

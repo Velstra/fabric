@@ -83,7 +83,9 @@ pub struct OverlayConfig {
     pub underlay_mtu: u16,
     /// Encapsulation ([`encap_kind`]).
     pub encap: u8,
-    /// `1` when the overlay is active; `0` disables encap/decap entirely.
+    /// Bit [`OverlayConfig::ACTIVE`] when the overlay is active (`0` disables
+    /// encap/decap entirely), plus [`OverlayConfig::TAG_ES`] when decapsulated
+    /// frames must carry their source VTEP to the Ethernet Segment filter.
     pub enabled: u8,
 }
 
@@ -114,14 +116,38 @@ impl OverlayConfig {
             udp_port,
             underlay_mtu,
             encap,
-            enabled: 1,
+            enabled: Self::ACTIVE,
         }
     }
+
+    /// The `enabled` bit that turns the overlay on.
+    pub const ACTIVE: u8 = 1;
+    /// The `enabled` bit set when this host attaches to an EVPN Ethernet
+    /// Segment: decapsulation then hands each frame's source VTEP on to the
+    /// segment filter (see [`crate::EsMeta`]). Off, decap is exactly as before.
+    pub const TAG_ES: u8 = 2;
 
     /// Whether the overlay is active.
     #[inline]
     pub const fn is_enabled(&self) -> bool {
-        self.enabled != 0
+        self.enabled & Self::ACTIVE != 0
+    }
+
+    /// Whether decapsulated frames carry their source VTEP ([`Self::TAG_ES`]).
+    #[inline]
+    pub const fn tags_es(&self) -> bool {
+        self.enabled & Self::TAG_ES != 0
+    }
+
+    /// This config with Ethernet Segment tagging switched on or off.
+    #[inline]
+    pub const fn with_es_tagging(self, on: bool) -> Self {
+        let enabled = if on {
+            self.enabled | Self::TAG_ES
+        } else {
+            self.enabled & !Self::TAG_ES
+        };
+        Self { enabled, ..self }
     }
 
     /// The largest inner frame (in bytes) that still fits the underlay MTU once

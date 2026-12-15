@@ -102,3 +102,69 @@ sudo ./tests/e2e/run.sh overlay_pmtu
 ```
 
 The scenario sends DF ICMP echo and DF UDP that are 18 bytes too big. It expects `overlay_pmtu_icmp` to rise and the tenant to have learned `mtu 1450` for each destination (`ip route get`). It then sends the same size without DF and expects `overlay_too_big` to rise and `overlay_pmtu_icmp` to stay unchanged.
+
+## EVPN multihoming
+
+A host, switch or appliance can attach to several fabric hosts at once, for example over a LACP bond, as one EVPN Ethernet Segment (RFC 7432 §8). Without help, every attached host would deliver the overlay's broadcast, unknown-unicast and multicast (BUM) traffic onto the segment, and each would hand the segment's own BUM back to it through the overlay. The agent prevents both on VXLAN and Geneve hosts:
+
+| Overlay BUM frame leaving on a segment attachment | What happens | Counter |
+|---|---|---|
+| Sent by another PE on the same segment | Dropped: that PE delivered it to the segment already (split horizon, RFC 8365 §8.3.1) | `es_split_horizon` |
+| Sent by any other VTEP, and another PE is the designated forwarder (DF) for the attachment's VNI | Dropped | `es_df_filtered` |
+| Sent by any other VTEP, and this host is the DF | Delivered | `es_bum_delivered` |
+
+`es_split_horizon` rises in normal operation. Every broadcast or multicast frame the attached device sends into one PE, including the link-local chatter of each of its links (ARP, IPv6 duplicate address detection, MLD, router solicitations), comes back to the other PEs through the overlay, and each of them counts it there. A rising `es_split_horizon` is a loop prevented, not a fault.
+
+Traffic from local ports is never filtered, and neither is unicast traffic: on the attachment, a flooded unknown unicast frame looks the same as one the bridge knew the port for, and dropping the second would lose traffic. An unknown unicast frame may therefore reach the segment twice. A non-DF host still delivers BUM traffic from its own single-homed ports onto the segment (local bias): that traffic never crossed the overlay, and the other PEs refuse their overlay copy of it.
+
+In a topology, give each attached port the segment's ESI. Ports of several hosts with the same ESI form the segment:
+
+```toml
+[[port]]
+network = 5000
+host = "host-1"
+tap = "bond0"
+esi = "03:02:00:5e:00:00:01:00:00:01"
+```
+
+The controller derives one `[[ethernet_segment]]` per segment for each host, naming the other PEs on it and the VNIs another PE is the DF for. A node configuration can also state it directly:
+
+```toml
+[[interface]]
+name = "bond0"
+policy = 0
+vni = 5000
+esi = "03:02:00:5e:00:00:01:00:00:01"
+
+[[ethernet_segment]]
+esi = "03:02:00:5e:00:00:01:00:00:01"
+peers = ["10.10.0.2"]     # the other VTEPs on the segment, at most 8
+non_df_vnis = [5000]      # VNIs another VTEP is the designated forwarder for
+```
+
+An ESI is ten hex octets of type 0 to 5, as in Wren's `[[bgp.evpn.segment]]`; all-zero and all-ones are reserved. A segment needs an `[overlay]`, every declared segment needs an attached interface, and an attached interface needs a VNI.
+
+The peers are the other fabric hosts with a port on the segment, plus every PE Wren's `monitor evpn` feed places there (`es … peer`, `ad`, `alias` lines), so a Sentinel or another vendor's leaf on the segment is covered. The DF comes from the feed only: Wren's own `df` result when its router is on the segment, otherwise the RFC 7432 §8.5 modulus over the PEs the feed reports. Without a feed every host is the DF, which duplicates BUM traffic on the segment rather than losing it.
+
+The filter needs each frame's outer source VTEP, which decapsulation removes. On a host with segments, XDP leaves it in front of the decapsulated frame as metadata, a TC ingress hook on the underlay interface (`velstra_es_mark`) copies it into the packet mark, and a TC egress hook on each attachment (`velstra_es_egress`) reads the mark and the attachment's entry in `ES_PORTS`. Decapsulated frames reach the attachment through the kernel bridge, so the underlay interface and the attachment must be ports of the same bridge. Both hooks run before the firewall's own classifiers on their interface. A frame without the mark is delivered, so anything that loses it duplicates traffic and never drops it.
+
+Limits:
+
+- **SRv6** hosts are refused: the source of an SRv6 frame is a 128-bit locator, which the mark cannot carry.
+- The packet mark of decapsulated frames is set on hosts with segments, which matters only to other mark users on such a host. A non-DF drop also requires the mark to be a configured VTEP, so a mark set by something else cannot drop local traffic.
+- A driver without XDP metadata support leaves frames untagged; they are delivered.
+- The hooks are not pinned. While the agent is down, the segment receives duplicates.
+- Unicast load sharing across the PEs of a segment (aliasing, RFC 7432 §8.4) is not implemented: unicast to a host behind a segment goes to the PE it was learned behind.
+
+```sh
+sudo ./tests/e2e/run.sh evpn_multihoming
+```
+
+The scenario connects two PEs to one CE, a single-homed host to the non-DF, and a kernel VXLAN device as a remote VTEP. It switches off IPv6 in its namespaces so that only the frames each phase sends move the counters, and asserts each phase as a delta:
+
+| Phase | Must hold |
+|---|---|
+| The remote floods | `es_bum_delivered` rises on the DF, `es_df_filtered` on the non-DF; neither PE counts anything else |
+| The CE floods into the non-DF | the non-DF replicates every frame (`bum_replicated`), the remote receives them, the DF counts them in `es_split_horizon` and delivers none |
+| The CE floods into the DF | the DF replicates every frame, the non-DF counts them in `es_split_horizon`, not `es_df_filtered` |
+| The single-homed host floods | the CE receives the frames through the non-DF, which filters none of them; the DF refuses the overlay copy |

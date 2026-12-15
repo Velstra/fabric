@@ -8,6 +8,7 @@
 
 mod config;
 mod proto_convert;
+mod segment;
 
 pub use config::{
     ActionName, BackendCfg, ConntrackConfig, EncapName, FileConfig, FloodVtepCfg, ForwardMode,
@@ -22,3 +23,4 @@ pub use config::{
     TunnelCfg, load_file,
 };
 pub use proto_convert::{file_config_from_proto, file_config_to_proto, runtime_from_proto};
+pub use segment::{EthernetSegmentCfg, ResolvedEsPort, fmt_esi, parse_esi};

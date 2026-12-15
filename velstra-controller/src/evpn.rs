@@ -35,6 +35,7 @@
 //! - evpn vni <vni> flood <ipaddr>                        # BUM flood VTEP removed
 //! + evpn l3vni <vni> prefix <cidr> vtep <ipaddr> [router-mac <mac>] [gw <ipaddr>] [srv6 <sid>]
 //! - evpn l3vni <vni> prefix <cidr>                       # remote subnet withdrawn
+//! ± evpn es|df|ad|alias|mac-es ...                       # multihoming, see [`mh`]
 //! % end-of-dump                                          # initial snapshot done
 //! ```
 //!
@@ -51,6 +52,13 @@
 //! name are held stale for [`STALE_HOLD`] (the BGP graceful-restart window)
 //! before they are purged: a freshly restarted Wren dumps before BGP has
 //! reconverged. A stream that ends before `% end-of-dump` changes nothing.
+//!
+//! **Multihoming** (RFC 7432 §8): the `es`, `df`, `ad`, `alias` and `mac-es`
+//! lines are parsed and held by [`mh`] under the same dump and stale-hold rules
+//! as everything else; `topology::derive_configs` turns them into each attached
+//! host's designated-forwarder and split-horizon state.
+
+pub mod mh;
 
 use std::{
     collections::BTreeMap,
@@ -61,6 +69,7 @@ use std::{
 };
 
 use log::{info, warn};
+use mh::{MhEvent, MhKey, MhLearned};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -117,6 +126,8 @@ pub enum EvpnMonitorEvent {
     },
     /// A remote tenant subnet was withdrawn.
     PrefixWithdraw { l3_vni: u32, prefix: String },
+    /// A multihoming line (Ethernet Segment, DF, A-D, alias or MAC-to-segment).
+    Mh(MhEvent),
     /// The initial snapshot is complete; later lines are live updates.
     EndOfDump,
 }
@@ -158,6 +169,10 @@ pub fn parse_evpn_event(line: &str) -> Option<EvpnMonitorEvent> {
     let sign = t[0];
     if (sign != "+" && sign != "-") || t[1] != "evpn" {
         return None;
+    }
+    // Multihoming lines name their kind right after `evpn`.
+    if matches!(t[2], "es" | "df" | "ad" | "alias" | "mac-es") {
+        return mh::parse_mh_event(&t).map(EvpnMonitorEvent::Mh);
     }
     // `l3vni` introduces the routed (type-5) lines; `vni` the bridging ones. Any
     // other keyword is a format we do not know and must skip, not guess at.
@@ -334,6 +349,9 @@ pub struct EvpnLearned {
     /// alone: two tenants routinely use the same RFC 1918 subnet, and collapsing
     /// them onto one key would send one tenant's traffic to the other's VTEP.
     prefixes: BTreeMap<(u32, String), LearnedPrefix>,
+    /// Multihoming state: segments, DF results, A-D routes, alias sets and
+    /// MAC-to-segment bindings.
+    mh: MhLearned,
 }
 
 /// A single learned type-5 subnet: which `vtep` routes it and the egress router's
@@ -431,8 +449,14 @@ impl EvpnLearned {
             EvpnMonitorEvent::PrefixWithdraw { l3_vni, prefix } => {
                 self.prefixes.remove(&(*l3_vni, prefix.clone())).is_some()
             }
+            EvpnMonitorEvent::Mh(ev) => self.mh.apply(ev),
             EvpnMonitorEvent::EndOfDump => false,
         }
+    }
+
+    /// The learned multihoming state.
+    pub fn mh(&self) -> &MhLearned {
+        &self.mh
     }
 
     /// Replace the whole learned state with `next`, returning whether it
@@ -488,6 +512,7 @@ enum EntryKey {
     Mac(u32, [u8; 6]),
     Flood(u32, IpAddr),
     Prefix(u32, String),
+    Mh(MhKey),
 }
 
 impl EntryKey {
@@ -502,6 +527,7 @@ impl EntryKey {
             | EvpnMonitorEvent::PrefixWithdraw { l3_vni, prefix } => {
                 Self::Prefix(*l3_vni, prefix.clone())
             }
+            EvpnMonitorEvent::Mh(ev) => Self::Mh(MhKey::of(ev)),
             EvpnMonitorEvent::EndOfDump => return None,
         })
     }
@@ -521,6 +547,7 @@ impl EntryKey {
                 l3_vni: *l3_vni,
                 prefix: prefix.clone(),
             },
+            Self::Mh(key) => EvpnMonitorEvent::Mh(key.withdraw()),
         }
     }
 }
@@ -537,7 +564,8 @@ impl EvpnLearned {
             .prefixes
             .keys()
             .map(|(vni, prefix)| EntryKey::Prefix(*vni, prefix.clone()));
-        macs.chain(floods).chain(prefixes).collect()
+        let mh = self.mh.keys().map(EntryKey::Mh);
+        macs.chain(floods).chain(prefixes).chain(mh).collect()
     }
 
     fn contains(&self, key: &EntryKey) -> bool {
@@ -547,6 +575,7 @@ impl EvpnLearned {
                 self.floods.get(vni).is_some_and(|v| v.contains_key(vtep))
             }
             EntryKey::Prefix(vni, prefix) => self.prefixes.contains_key(&(*vni, prefix.clone())),
+            EntryKey::Mh(key) => self.mh.contains(key),
         }
     }
 
@@ -569,6 +598,7 @@ impl EvpnLearned {
                     self.prefixes.insert(k, entry.clone());
                 }
             }
+            EntryKey::Mh(key) => self.mh.copy_entry(&from.mh, key),
         }
     }
 }
@@ -759,10 +789,12 @@ fn log_snapshot(live: &EvpnLearned, stale: usize) {
     let macs = live.iter_macs().count();
     let floods: usize = live.floods().values().map(BTreeMap::len).sum();
     let prefixes = live.iter_prefixes().count();
+    let (segments, dfs, mac_es) = live.mh().counts();
     info!(
         "evpn monitor: snapshot complete ({macs} mac(s), {floods} flood vtep(s) held, \
-         {prefixes} prefix(es)); {stale} entr(y/ies) absent from the dump held stale \
-         for up to {STALE_HOLD:?}"
+         {prefixes} prefix(es), {segments} ethernet segment(s), {dfs} df result(s), \
+         {mac_es} multihomed mac(s)); {stale} entr(y/ies) absent from the dump held \
+         stale for up to {STALE_HOLD:?}"
     );
 }
 
@@ -1422,6 +1454,76 @@ mod tests {
         ];
         assert_eq!(connection(&mut sync, &mut live, t0, &lines), 3);
         assert_eq!(live, learned_from(&[LINE_B]));
+    }
+
+    /// The multihoming lines dispatch on the keyword after `evpn`; anything
+    /// else in that position is still a format this controller does not know,
+    /// and is skipped rather than guessed at.
+    #[test]
+    fn multihoming_lines_dispatch_and_unknown_kinds_are_skipped() {
+        let ev = parse_evpn_event("+ evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2");
+        assert!(matches!(
+            ev,
+            Some(EvpnMonitorEvent::Mh(mh::MhEvent::EsPeerUpdate { .. }))
+        ));
+        for unknown in [
+            "+ evpn esx 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2",
+            "+ evpn isid 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2",
+            "+ evpn smet 10100 source 10.0.0.2 group 239.1.1.1",
+            "- evpn df 03:02:00:5e:00:00:01:00:00:01 vni 10100",
+        ] {
+            assert_eq!(parse_evpn_event(unknown), None, "{unknown:?}");
+        }
+    }
+
+    const ES_PEER: &str = "+ evpn es 03:02:00:5e:00:00:01:00:00:01 peer 10.0.0.2";
+    const ES_LOCAL: &str =
+        "+ evpn es 03:02:00:5e:00:00:01:00:00:01 local name s mode all-active vnis 100";
+    const DF_LOCAL: &str = "+ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 100 pe 10.0.0.1 role df";
+    const DF_MOVED: &str =
+        "+ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 100 pe 10.0.0.2 role non-df";
+    const AD: &str = "+ evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2 mode all-active label 0";
+    const AD_WITHDRAW: &str = "- evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.0.0.2";
+    const ALIAS: &str =
+        "+ evpn alias 03:02:00:5e:00:00:01:00:00:01 vni 100 vteps 10.0.0.2 mode all-active";
+    const MAC_ES: &str =
+        "+ evpn mac-es vni 100 mac 02:00:00:00:00:0a esi 03:02:00:5e:00:00:01:00:00:01";
+
+    /// A reconnect dump that no longer names a multihoming entry holds it stale
+    /// like any other, including the two kinds Wren never withdraws by line (a
+    /// local segment and a DF result), and purges it at the deadline.
+    #[test]
+    fn multihoming_entries_missing_from_a_reconnect_dump_are_held_then_purged() {
+        let t0 = Instant::now();
+        let all = [ES_LOCAL, ES_PEER, DF_LOCAL, AD, ALIAS, MAC_ES, LINE_A];
+        let (mut sync, mut live) = synced(t0, &all);
+        assert_eq!(live, learned_from(&all));
+
+        // Wren restarted and has only re-learned the MAC so far.
+        assert_eq!(connection(&mut sync, &mut live, t0, &[LINE_A, END]), 0);
+        assert_eq!(live, learned_from(&all), "held, stale");
+        assert_eq!(sync.stale_len(), all.len() - 1);
+
+        assert!(sync.purge_expired(t0 + STALE_HOLD, &mut live));
+        assert_eq!(live, learned_from(&[LINE_A]));
+        assert_eq!(live.mh(), &mh::MhLearned::default());
+    }
+
+    /// A DF result that changed while disconnected takes effect at the end of
+    /// the dump, and a mass withdrawal live removes the A-D entry at once.
+    #[test]
+    fn multihoming_updates_apply_at_dump_end_and_live() {
+        let t0 = Instant::now();
+        let (mut sync, mut live) = synced(t0, &[ES_LOCAL, DF_LOCAL, AD]);
+        assert_eq!(
+            connection(&mut sync, &mut live, t0, &[ES_LOCAL, DF_MOVED, AD, END]),
+            1
+        );
+        assert_eq!(live, learned_from(&[ES_LOCAL, DF_MOVED, AD]));
+        assert_eq!(sync.next_deadline(), None);
+
+        assert!(sync.feed(parse_evpn_event(AD_WITHDRAW).unwrap(), t0, &mut live));
+        assert_eq!(live, learned_from(&[ES_LOCAL, DF_MOVED]));
     }
 
     /// A Unix socket path unique to this test process and `name`. Kept under the

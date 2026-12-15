@@ -54,6 +54,24 @@
   still dropped without an answer. Inner IPv6 and flooded frames get no error;
   see [Path MTU](docs/overlay.md#path-mtu).
 
+### Added
+
+- **EVPN multihoming: designated-forwarder filtering and split horizon (#81).**
+  A topology port can name an Ethernet Segment (`esi`); ports of several hosts
+  with the same ESI form one segment. The controller reads Wren's `es`, `df`,
+  `ad`, `alias` and `mac-es` monitor lines, holds them across a reconnect like
+  the other EVPN state, and derives one `[[ethernet_segment]]` per segment and
+  host: the other PEs on it (fabric hosts and every PE the feed reports) and
+  the VNIs another PE is the designated forwarder for. On VXLAN and Geneve
+  hosts the datapath keeps overlay BUM traffic off a segment attachment when
+  a PE on the same segment sent it (`es_split_horizon`) or another PE is the DF
+  (`es_df_filtered`); the DF's deliveries count in `es_bum_delivered`. Local
+  traffic and unicast are never filtered. Decapsulation hands the source VTEP
+  to the filter through XDP metadata and the packet mark, so the underlay
+  interface and the attachment must share a kernel bridge. SRv6 hosts and
+  unicast load sharing (aliasing) are not supported yet; see
+  [EVPN multihoming](docs/overlay.md#evpn-multihoming).
+
 ### Changed
 
 - **The agent verifies its eBPF programs on several threads at start-up.**
