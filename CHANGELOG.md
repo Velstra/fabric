@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- **The controller forgets EVPN routes withdrawn while it was disconnected from
+  Wren (#77).** After a reconnect, the controller applied Wren's initial
+  `monitor evpn` dump on top of what it had already learned. A MAC/IP route,
+  flood VTEP or type-5 prefix withdrawn while it was not connected (Wren
+  restarting, not up yet, or dropping a client that fell behind) never arrives
+  as a withdraw line, so it stayed learned and in every derived node config
+  indefinitely. Each connection's dump is now collected separately and
+  replaces the learned state at `% end-of-dump`, with one re-derive if that
+  changed anything. A stream that ends before `% end-of-dump` leaves the
+  previous state untouched. An `error:` line from Wren is logged as a warning.
+
 - **The overlay tells a sender when its packet is too big for the underlay
   (#31).** The VXLAN/Geneve and SRv6 encapsulation guards dropped an oversized
   inner frame with only the `overlay_too_big` counter, so a DF sender never
