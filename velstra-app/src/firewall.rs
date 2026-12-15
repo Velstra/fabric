@@ -861,6 +861,10 @@ type MappingValue = ([u8; 4], u16, Instant);
 /// filling the map and leaving no room for a forward somebody configured.
 const MAX_RUNTIME_MAPPINGS: usize = 256;
 
+/// `FW_FLOWS` entries read per kernel batch by the walk that ends the
+/// connections a new policy refuses (#79). The expiry collector's batch size.
+const REVALIDATION_BATCH: usize = 4096;
+
 impl Firewall {
     /// Exercise the real kernel verifier for every shipped XDP/TC entry point.
     /// No packet hook is attached and dropping the object releases all maps.
@@ -2018,7 +2022,9 @@ impl Firewall {
     /// Entries from the previously-applied config that are gone in `cfg` are
     /// removed first, then the new set is written. `CONNTRACK` is left alone (it
     /// is owned by the data plane), so existing flows keep working across a
-    /// reconfigure. This is what the controller-driven live updates call.
+    /// reconfigure — except the `FW_FLOWS` connections the new policy refuses,
+    /// which are ended once it is published (#79). This is what the
+    /// controller-driven live updates call.
     pub fn requires_restart(&self, cfg: &RuntimeConfig) -> bool {
         self.base.ha != cfg.ha
             || self.base.conntrack_sync != cfg.conntrack_sync
@@ -2154,6 +2160,81 @@ impl Firewall {
         Ok(())
     }
 
+    /// End the tracked connections the policy just published no longer
+    /// admits (#79): see `crate::flow_revocation`. `previous` and
+    /// `previous_tries` are what was in force before it.
+    fn end_unadmitted_flows(
+        &self,
+        previous: &RuntimeConfig,
+        previous_tries: &crate::policy_tries::PolicyTries,
+    ) -> Result<()> {
+        use crate::flow_revocation::{Forwards, KernelRoutes, Policy, judge};
+        let old = Policy::new(&previous.policies, previous_tries);
+        let new = Policy::new(&self.applied.policies, &self.tries);
+        if !new.tracks_connections() || old.same_as(&new) {
+            return Ok(());
+        }
+        let hooks = self.hooked_policies()?;
+        let forwards = Forwards::new(self.port_forward_snapshot()?);
+        // Duplicate handles, like the FlowSpec purge's: HA sync may hold the
+        // map, and its next difference sends these deletions to the peer the
+        // way it sends an expired connection's.
+        let walk = self.state_map("FW_FLOWS")?;
+        let mut flows = self.fw_flows_handle()?;
+        let mut routes = KernelRoutes::new();
+        let (mut read, mut ended, mut removed, mut unplaced) = (0, 0, 0, 0);
+        // The expiry collector's walk: one kernel batch at a time, its entries
+        // judged and deleted before the next is read, so the work is bounded
+        // by the table and the memory by the batch. A connection whose two
+        // entries straddle batches is judged twice, the same way both times.
+        let mut cursor = None;
+        loop {
+            let batch = crate::reclaim::lookup_batch::<FirewallKey, FirewallState>(
+                &walk,
+                cursor,
+                REVALIDATION_BATCH,
+            )?;
+            read += batch.entries.len();
+            let outcome = judge(&batch.entries, &old, &new, &hooks, &forwards, &mut routes);
+            unplaced += outcome.unplaced;
+            for initiator in &outcome.ended {
+                let gone = [*initiator, initiator.reverse()]
+                    .iter()
+                    .filter(|key| flows.remove(key).is_ok())
+                    .count();
+                if gone > 0 {
+                    ended += 1;
+                    removed += gone;
+                }
+            }
+            let Some(next) = batch.next else {
+                break;
+            };
+            cursor = Some(next);
+        }
+        log::info!(
+            "policy change: judged {read} connection state entries; ended {ended} connection(s) \
+             the new policy refuses ({removed} entries removed); kept {unplaced} it refuses whose \
+             initiator does not route through the zone tracking it"
+        );
+        Ok(())
+    }
+
+    /// The zone each interface carrying the XDP hook enforces, as the
+    /// datapath reads it: its `IFACE_POLICY` entry, or policy 0.
+    fn hooked_policies(&self) -> Result<BTreeMap<u32, PolicyId>> {
+        let zones: HashMap<_, u32, PolicyId> = HashMap::try_from(
+            self.ebpf
+                .map("IFACE_POLICY")
+                .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+        )?;
+        Ok(self
+            .xdp_links
+            .values()
+            .map(|link| (link.ifindex, zones.get(&link.ifindex, 0).unwrap_or(0)))
+            .collect())
+    }
+
     /// Put `base` + `flowspec` in force as one set.
     ///
     /// The whole policy set is rewritten rather than the changed rules alone,
@@ -2226,6 +2307,16 @@ impl Firewall {
         let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared)?;
         self.applied_intent.begin();
         let previous = self.applied.clone();
+        // What the connections tracked so far were admitted by, for the walk
+        // that ends those the new policy refuses (#79). A reset clears them
+        // all anyway, and without a stateful zone there are none.
+        let previous_tries = (!reset
+            && [&previous, &merged].iter().any(|cfg| {
+                cfg.policies
+                    .iter()
+                    .any(|p| p.global.has_flag(ConfigFlags::STATEFUL))
+            }))
+        .then(|| self.tries.clone());
         let previous_host = self.applied_host.clone();
         // A rollback may restore policy intent, but cannot make old host facts
         // current again. Never reopen that stale inventory after a failed
@@ -2367,6 +2458,15 @@ impl Firewall {
         let reopened = self.reopen_configuration();
         self.applied_intent.finish(reopened)?;
         self.last_apply_error = None;
+        // After the gate reopened: a packet that races a deletion meets the
+        // new policy. Best effort, like the FlowSpec purge — the policy is in
+        // force either way, and a connection the walk misses keeps running
+        // until it goes idle, as every connection did before it existed.
+        if let Some(previous_tries) = previous_tries
+            && let Err(error) = self.end_unadmitted_flows(&previous, &previous_tries)
+        {
+            log::warn!("could not end the connections the new policy refuses ({error:#})");
+        }
         Ok(())
     }
 

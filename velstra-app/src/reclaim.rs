@@ -330,16 +330,16 @@ fn walk_batch<K: Pod, V: Pod>(
     Ok((batch.entries.len(), deleted, batch.next.is_none()))
 }
 
-struct Batch<K, V> {
-    entries: Vec<(K, V)>,
+pub(crate) struct Batch<K, V> {
+    pub(crate) entries: Vec<(K, V)>,
     /// Where the next batch starts; `None` once the walk reached the end.
-    next: Option<u32>,
+    pub(crate) next: Option<u32>,
 }
 
 /// Linux UAPI `BPF_MAP_LOOKUP_BATCH` (command 24) on a hash-type map. The
 /// batch token is the kernel's bucket index, so a walk can resume from it on
 /// the next tick even though the map changed in between.
-fn lookup_batch<K: Pod, V: Pod>(
+pub(crate) fn lookup_batch<K: Pod, V: Pod>(
     map: &MapData,
     cursor: Option<u32>,
     count: usize,

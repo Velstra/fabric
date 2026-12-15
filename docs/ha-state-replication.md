@@ -36,6 +36,6 @@ sequenceDiagram
   end
 ```
 
-Each new session starts with a snapshot, then sends changed records and deletions. Every node sends to its peers and receives from them. Frames carry sequence numbers and an HMAC: this authenticates, it does not encrypt. Replication is asynchronous: a recent flow may still exist only on the failed node. Election, exclusive forwarding authority and ownership of a shared address must be provided separately.
+Each new session starts with a snapshot, then sends changed records and deletions. A connection the agent ends because a new policy refuses it is sent as a deletion, like an expired one, and the peer re-judges its own table when it applies the same policy. Every node sends to its peers and receives from them. Frames carry sequence numbers and an HMAC: this authenticates, it does not encrypt. Replication is asynchronous: a recent flow may still exist only on the failed node. Election, exclusive forwarding authority and ownership of a shared address must be provided separately.
 
 [Replication implementation and tests](https://github.com/Velstra/fabric/tree/main/velstra-app/src/conntrack_sync) · [Sentinel HA verification](https://github.com/Velstra/sentinel/blob/main/nix/ha-failover-test.nix)

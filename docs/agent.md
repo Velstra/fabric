@@ -35,6 +35,12 @@ stateDiagram-v2
   Restoring --> HeldClosed: restore failed
 ```
 
+### Connections a narrower policy refuses
+
+A stateful zone admits a connection by its rules once, on the opening packet, and every later packet by the tracked connection. After a replacement is published, by a `reload` on the query socket, a controller update or a FlowSpec change, the agent re-judges each tracked IPv4 connection against the old and the new rules. It ends a connection whose opening packet the old policy admitted and the new one refuses, provided the route back to its initiator leaves through an interface of the zone that tracks it. Every other connection keeps running. `reload-reset` still ends all of them.
+
+The agent logs how many state entries it judged and how many connections it ended. It also logs how many refused connections it kept because their initiator is this host, sits behind another zone or has no route. IPv6 connections, zones with MAC rules, and connections whose destination is still port-forwarded are not ended this way. They end when they go idle.
+
 ## Routing, NAT and overlays
 
 | Example | Use it to inspect |
