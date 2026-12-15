@@ -113,7 +113,9 @@ A host, switch or appliance can attach to several fabric hosts at once, for exam
 | Sent by any other VTEP, and another PE is the designated forwarder (DF) for the attachment's VNI | Dropped | `es_df_filtered` |
 | Sent by any other VTEP, and this host is the DF | Delivered | `es_bum_delivered` |
 
-Traffic from local ports is never filtered, and neither is unicast traffic: on the attachment, a flooded unknown unicast frame looks the same as one the bridge knew the port for, and dropping the second would lose traffic. An unknown unicast frame may therefore reach the segment twice.
+`es_split_horizon` rises in normal operation. Every broadcast or multicast frame the attached device sends into one PE, including the link-local chatter of each of its links (ARP, IPv6 duplicate address detection, MLD, router solicitations), comes back to the other PEs through the overlay, and each of them counts it there. A rising `es_split_horizon` is a loop prevented, not a fault.
+
+Traffic from local ports is never filtered, and neither is unicast traffic: on the attachment, a flooded unknown unicast frame looks the same as one the bridge knew the port for, and dropping the second would lose traffic. An unknown unicast frame may therefore reach the segment twice. A non-DF host still delivers BUM traffic from its own single-homed ports onto the segment (local bias): that traffic never crossed the overlay, and the other PEs refuse their overlay copy of it.
 
 In a topology, give each attached port the segment's ESI. Ports of several hosts with the same ESI form the segment:
 
@@ -158,4 +160,11 @@ Limits:
 sudo ./tests/e2e/run.sh evpn_multihoming
 ```
 
-The scenario connects two PEs to one CE and a kernel VXLAN device as a remote VTEP. A flood from the remote must raise `es_bum_delivered` on the DF and `es_df_filtered` on the other PE. A broadcast from the CE into the non-DF must raise `bum_replicated` there and `es_split_horizon` on the DF.
+The scenario connects two PEs to one CE, a single-homed host to the non-DF, and a kernel VXLAN device as a remote VTEP. It switches off IPv6 in its namespaces so that only the frames each phase sends move the counters, and asserts each phase as a delta:
+
+| Phase | Must hold |
+|---|---|
+| The remote floods | `es_bum_delivered` rises on the DF, `es_df_filtered` on the non-DF; neither PE counts anything else |
+| The CE floods into the non-DF | the non-DF replicates every frame (`bum_replicated`), the remote receives them, the DF counts them in `es_split_horizon` and delivers none |
+| The CE floods into the DF | the DF replicates every frame, the non-DF counts them in `es_split_horizon`, not `es_df_filtered` |
+| The single-homed host floods | the CE receives the frames through the non-DF, which filters none of them; the DF refuses the overlay copy |

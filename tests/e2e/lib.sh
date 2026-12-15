@@ -171,6 +171,41 @@ assert_unchanged() { # log name want msg
   fi
 }
 
+# Freeze an agent log's counters as they stand; prints a path `counter` reads.
+# Pair with `assert_rose` to judge one phase's traffic and nothing before it.
+snapshot() { # log
+  local snap="$WORKDIR/snap.$RANDOM$RANDOM"
+  cp "$1" "$snap" 2>/dev/null || : >"$snap"
+  echo "$snap"
+}
+
+# Passes when a counter rose by at least `min` since `snapshot` (or by exactly
+# `min` when the sixth argument is `exact`).
+assert_rose() { # log snapshot name min msg [exact]
+  local before now delta want="≥ $4"
+  [ "${6:-}" = exact ] && want="exactly $4"
+  before="$(counter "$2" "$3")"
+  now="$(counter "$1" "$3")"
+  delta=$((now - before))
+  if { [ "${6:-}" = exact ] && [ "$delta" -eq "$4" ]; } \
+    || { [ "${6:-}" != exact ] && [ "$delta" -ge "$4" ]; }; then
+    ok "$5 [$3 +$delta]"
+  else
+    bad "$5 [$3 +$delta ($before -> $now), expected $want]"
+    _dump "$1"
+  fi
+}
+
+# A packet count read from sysfs, for traffic no agent counts.
+rx_packets() { # ns dev
+  nse "$1" cat "/sys/class/net/$2/statistics/rx_packets" 2>/dev/null || echo 0
+}
+
+assert_grew() { # msg now before min
+  local delta=$(($2 - $3))
+  if [ "$delta" -ge "$4" ]; then ok "$1 [+$delta]"; else bad "$1 [+$delta, expected ≥ $4]"; fi
+}
+
 assert_cmd() { # msg -- cmd...   (passes if cmd succeeds)
   local msg=$1
   shift
