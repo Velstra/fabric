@@ -61,11 +61,11 @@ jobs:
             || { echo "::error::base must be main or release/X.Y, not '$BASE'"; exit 1; }
           [[ "$BRANCH" =~ ^bot/[A-Za-z0-9._/-]+$ && "$BRANCH" != *..* ]] \
             || { echo "::error::the bot only writes bot/* branches, not '$BRANCH'"; exit 1; }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.base }}
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/proposal
@@ -136,7 +136,7 @@ jobs:
       - name: Mint a velstra[bot] token for this repository
         if: steps.apply.outputs.changed == 'true'
         id: token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.VELSTRA_BOT_CLIENT_ID }}
           private-key: ${{ secrets.VELSTRA_BOT_PRIVATE_KEY }}
