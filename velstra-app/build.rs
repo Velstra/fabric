@@ -25,11 +25,13 @@ fn main() -> anyhow::Result<()> {
     };
     // Which nightly compiles the data plane.
     //
-    // Keep the default aligned with CI's verified LLVM 22 toolchain. Rolling
-    // nightly currently emits r11 in this program, which the kernel rejects.
-    // An explicit override still supports controlled compiler upgrades.
+    // Keep the default aligned with CI's `VELSTRA_EBPF_TOOLCHAIN`, the dated
+    // nightly the data plane is verified with. An explicit override still
+    // supports controlled compiler upgrades; `tests/check-bpf-registers.sh`
+    // says whether the object it produced uses `r11`, which the kernel refuses
+    // (Velstra/fabric#8).
     let pinned =
-        std::env::var("VELSTRA_EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2026-08-01".to_owned());
+        std::env::var("VELSTRA_EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2026-12-14".to_owned());
     let toolchain = Toolchain::Custom(&pinned);
     println!("cargo:rerun-if-env-changed=VELSTRA_EBPF_TOOLCHAIN");
     // The kernel program also embeds shared ABI/packet logic. Track these

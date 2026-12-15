@@ -87,6 +87,17 @@
   became 2.0 / 2.8 s, and 5.5 / 7.2 s at 4 vCPUs became 1.7 / 2.0 s. On one CPU
   nothing changes. Verified-instruction counts are identical to serial loading
   on 6.12, 6.18 and 7.3.
+- **The data plane is compiled with `nightly-2026-12-14` (LLVM 23), no longer
+  with the LLVM-22 `nightly-2026-08-01`** (#8). LLVM 23 passes the sixth and
+  later arguments of a BPF-to-BPF call on the stack through `r11`, which the
+  kernel refuses ("R11 is invalid"); two calls in the XDP forward path did that.
+  `plan_nat` is now always inlined, as LLVM 22 already did, and the
+  fragment-NAT note takes four arguments instead of five (LLVM 23 splits its
+  context argument in two), so no call needs more than five registers. Same
+  tree, both toolchains: no `r11` in either object (twelve before, with LLVM
+  23), and the deepest estimated call-chain stack is 496 of 512 bytes, as
+  before. CI's build job now disassembles the object and fails on any `r11`
+  (`tests/check-bpf-registers.sh`); bpf-linker follows the pin to LLVM 23.
 
 ## [0.5.0] — 2026-11-24
 

@@ -4,24 +4,32 @@ Choose the lightweight host build for controller and model work. Install the BPF
 
 ## Toolchain
 
-The agent embeds a BPF object built with `nightly-2026-08-01` and an LLVM 22-compatible `bpf-linker`. Use Rustup for both the host compiler and this BPF compiler:
+The agent embeds a BPF object built with `nightly-2026-12-14` (LLVM 23) and a `bpf-linker` linked against LLVM 23. `velstra-app/build.rs` uses that nightly unless `VELSTRA_EBPF_TOOLCHAIN` names another; CI sets the same value. Use Rustup for both the host compiler and this BPF compiler:
 
 ```sh
 rustup toolchain install stable --component rustfmt --component clippy
-rustup toolchain install nightly-2026-08-01 --component rust-src
-rustup run nightly-2026-08-01 rustc --version --verbose
+rustup toolchain install nightly-2026-12-14 --component rust-src
+rustup run nightly-2026-12-14 rustc --version --verbose
 ```
 
 Check the reported LLVM major before building the linker. On Debian/Ubuntu with the matching LLVM packages available:
 
 ```sh
-sudo apt-get install llvm-22-dev libpolly-22-dev
-export PATH="/usr/lib/llvm-22/bin:$PATH"
-cargo install bpf-linker --locked --no-default-features --features llvm-22
+sudo apt-get install llvm-23-dev libpolly-23-dev
+export PATH="/usr/lib/llvm-23/bin:$PATH"
+cargo install bpf-linker --locked --no-default-features --features llvm-23
 bpf-linker --version
 ```
 
-The repository’s [CI setup](https://github.com/Velstra/fabric/blob/main/.github/actions/bpf-linker/action.yml) documents its LLVM package source. The protobuf build uses vendored protoc unless an explicit `PROTOC` is supplied.
+The repository’s [CI setup](https://github.com/Velstra/fabric/blob/main/.github/actions/bpf-linker/action.yml) documents its LLVM package source.
+
+LLVM 23 passes the sixth and later arguments of a BPF-to-BPF call on the stack through `r11`, which is not a BPF register, and the kernel refuses such a program with `R11 is invalid` ([#8](https://github.com/Velstra/fabric/issues/8)). The data plane therefore keeps every call within five arguments; keep it that way when adding a non-inlined function. `tests/check-bpf-registers.sh` disassembles the built object and fails on any `r11`, without root, and CI runs it after the release build:
+
+```sh
+./tests/check-bpf-registers.sh target
+```
+
+The protobuf build uses vendored protoc unless an explicit `PROTOC` is supplied.
 
 ## Build
 
