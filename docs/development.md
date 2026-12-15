@@ -27,7 +27,9 @@ LLVM 23 passes the sixth and later arguments of a BPF-to-BPF call on the stack t
 
 ```sh
 ./tests/check-bpf-registers.sh target
-``` The protobuf build uses vendored protoc unless an explicit `PROTOC` is supplied.
+```
+
+The protobuf build uses vendored protoc unless an explicit `PROTOC` is supplied.
 
 ## Build
 
