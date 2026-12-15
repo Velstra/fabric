@@ -10,10 +10,15 @@
   flood VTEP or type-5 prefix withdrawn while it was not connected (Wren
   restarting, not up yet, or dropping a client that fell behind) never arrives
   as a withdraw line, so it stayed learned and in every derived node config
-  indefinitely. Each connection's dump is now collected separately and
-  replaces the learned state at `% end-of-dump`, with one re-derive if that
-  changed anything. A stream that ends before `% end-of-dump` leaves the
-  previous state untouched. An `error:` line from Wren is logged as a warning.
+  indefinitely. Each connection's dump is now collected separately and becomes
+  the learned state at `% end-of-dump`. An entry the controller held that the
+  dump does not name stays in effect as stale for 120 s, the BGP
+  graceful-restart window, because a restarted Wren dumps before BGP has
+  reconverged. It is purged, with a re-derive, if Wren has not announced it
+  again by then. That also happens if Wren stays down. A later dump does not
+  extend the hold, and a live withdraw still removes an entry at once. A stream
+  that ends before `% end-of-dump` changes nothing. An `error:` line from Wren
+  is logged as a warning.
 
 - **The overlay tells a sender when its packet is too big for the underlay
   (#31).** The VXLAN/Geneve and SRv6 encapsulation guards dropped an oversized
