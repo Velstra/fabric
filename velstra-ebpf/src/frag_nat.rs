@@ -119,12 +119,13 @@ pub(super) const NOTE_NEW_SRC: u64 = 1 << 40;
 /// and [`NOTE_NEW_SRC`] set when `new_ip` replaces the source rather than the
 /// destination; the other address is recorded unchanged.
 ///
-/// The bounds are passed as full-width words, not as `&XdpContext`: LLVM 23
-/// promotes a context argument that is only read into the two 32-bit
-/// `data`/`data_end` words, and the callee then zero-extends them with
-/// shifts, which the verifier refuses as pointer arithmetic on `pkt_end`.
-/// Five arguments is the limit; a sixth would be passed through `r11`, which
-/// the kernel refuses too (Velstra/fabric#8).
+/// The bounds are passed as full-width words, not as `&XdpContext`. When the
+/// call still fits five registers afterwards, LLVM (22 and 23) promotes a
+/// context argument that is only read into the two 32-bit `data`/`data_end`
+/// words, and the callee then zero-extends them with shifts, which the
+/// verifier refuses as pointer arithmetic on `pkt_end`. Five arguments is
+/// the limit; a sixth would be passed through `r11`, which the kernel
+/// refuses too (Velstra/fabric#8).
 #[inline(never)]
 pub(super) fn note_first_xdp(data: usize, end: usize, src_proto: u64, dst: u32, new_ip: u32) {
     if data + O_IP_ID + 4 > end {
