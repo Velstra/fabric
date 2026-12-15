@@ -320,6 +320,10 @@ pub struct Port {
     /// no ceiling — which is what a port nobody has given one has, and what the
     /// data plane reads an absent map entry as.
     pub rate_limit_mbit: Option<u32>,
+    /// The EVPN Ethernet Segment this port attaches to (multihoming, RFC 7432
+    /// §8): a host or appliance bonded to several fabric hosts, each of which
+    /// carries one port with the same ESI. `None` for a single-homed port.
+    pub esi: Option<[u8; 10]>,
 }
 
 impl Port {
@@ -1118,6 +1122,8 @@ impl Topology {
             // every caller of `add_port` would make every one of them state a
             // policy it has no opinion about.
             rate_limit_mbit: None,
+            // Set afterwards by `attach_port_to_segment`, for the same reason.
+            esi: None,
         };
         self.ports.push(port.clone());
         Ok(port)
@@ -1142,6 +1148,37 @@ impl Topology {
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
         port.rate_limit_mbit = mbit.filter(|m| *m > 0);
+        Ok(port.clone())
+    }
+
+    /// Attach a port to an EVPN Ethernet Segment, or detach it with `None`.
+    ///
+    /// The datapath filters overlay BUM traffic on a segment by its source VTEP,
+    /// which only the VXLAN/Geneve overlay carries, so a port on an SRv6 host is
+    /// refused here rather than accepted and silently unfiltered.
+    pub fn attach_port_to_segment(&mut self, id: &str, esi: Option<[u8; 10]>) -> Result<Port> {
+        let port = self
+            .ports
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
+        if esi.is_some()
+            && self
+                .hosts
+                .get(&port.host)
+                .is_some_and(|h| h.encap.is_srv6())
+        {
+            bail!(
+                "port {id:?}: an Ethernet Segment needs a VXLAN or Geneve host, and {:?} runs SRv6",
+                port.host
+            );
+        }
+        let port = self
+            .ports
+            .iter_mut()
+            .find(|p| p.id == id)
+            .expect("found above");
+        port.esi = esi;
         Ok(port.clone())
     }
 
@@ -1879,6 +1916,9 @@ impl Topology {
                     // Created by the hypervisor when a guest is plugged in;
                     // nothing holds a tenant tap down for the agent.
                     activate: false,
+                    // The segment itself, with its DF and split-horizon state,
+                    // is added by whoever knows the EVPN state (the controller).
+                    esi: port.esi.map(|e| velstra_config::fmt_esi(&e)),
                 });
             } else if local_vnis.contains(&port.vni) {
                 // Skip a remote port whose host is absent (corrupted/partial
@@ -2304,6 +2344,10 @@ pub struct PortRec {
     /// fabric's IPAM with it.
     #[serde(default)]
     pub rate_limit_mbit: Option<u32>,
+    /// The port's Ethernet Segment. `#[serde(default)]` so an older snapshot
+    /// restores every port single-homed, which is what it was.
+    #[serde(default)]
+    pub esi: Option<[u8; 10]>,
 }
 
 impl Topology {
@@ -2348,6 +2392,7 @@ impl Topology {
                     mac: p.mac,
                     tap: p.tap.clone(),
                     rate_limit_mbit: p.rate_limit_mbit,
+                    esi: p.esi,
                 })
                 .collect(),
             security_groups: self
@@ -2508,6 +2553,7 @@ impl Topology {
                 mac: p.mac,
                 tap: p.tap.clone(),
                 rate_limit_mbit: p.rate_limit_mbit,
+                esi: p.esi,
             });
         }
         for g in &snap.security_groups {
@@ -2721,6 +2767,53 @@ mod tests {
         );
         // And the network is unchanged: a refused restatement changes nothing.
         assert_eq!(t.networks.get(&100).unwrap().subnet.octets, [10, 1, 0, 0]);
+    }
+
+    /// A port on an Ethernet Segment carries its ESI into the derived
+    /// interface and through a snapshot; an SRv6 host's port is refused one.
+    #[test]
+    fn a_segment_port_derives_its_esi_and_survives_a_snapshot() {
+        let esi = [3, 2, 0, 0x5e, 0, 0, 1, 0, 0, 1];
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.0.0.1", 1)).unwrap();
+        t.add_host(srv6_host("h6", "10.0.0.6", 6)).unwrap();
+        t.add_network(network(100, "blue", "192.168.50.0/24"))
+            .unwrap();
+        let bond = t.create_port(100, "h1", "bond0", None, None, None).unwrap();
+        let tap = t.create_port(100, "h1", "tap0", None, None, None).unwrap();
+        let v6 = t.create_port(100, "h6", "bond0", None, None, None).unwrap();
+        assert_eq!(
+            t.attach_port_to_segment(&bond.id, Some(esi)).unwrap().esi,
+            Some(esi)
+        );
+        let refused = t.attach_port_to_segment(&v6.id, Some(esi)).unwrap_err();
+        assert!(format!("{refused:#}").contains("SRv6"), "{refused:#}");
+        assert!(t.attach_port_to_segment("port-nope", Some(esi)).is_err());
+
+        let cfg = t.derive("h1").unwrap();
+        let esi_of = |name: &str| {
+            cfg.interfaces
+                .iter()
+                .find(|i| i.name == name)
+                .unwrap()
+                .esi
+                .clone()
+        };
+        assert_eq!(
+            esi_of("bond0").as_deref(),
+            Some("03:02:00:5e:00:00:01:00:00:01")
+        );
+        assert_eq!(esi_of("tap0"), None, "{} is single-homed", tap.id);
+
+        let back = Topology::from_snapshot(&t.to_snapshot());
+        let port = back.ports().iter().find(|p| p.id == bond.id).unwrap();
+        assert_eq!(port.esi, Some(esi));
+        assert!(
+            t.attach_port_to_segment(&bond.id, None)
+                .unwrap()
+                .esi
+                .is_none()
+        );
     }
 
     fn network(vni: u32, name: &str, subnet: &str) -> Network {
@@ -4574,6 +4667,7 @@ mod tests {
             mac: [0x02, 0, 0xc0, 0xa8, 0x32, 0x63],
             tap: "tap7".to_string(),
             rate_limit_mbit: None,
+            esi: None,
         });
         let broken = Topology::from_snapshot(&snap);
 

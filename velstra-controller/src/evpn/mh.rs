@@ -361,6 +361,60 @@ impl MhLearned {
         }
     }
 
+    /// The DF Wren elected for `(esi, vni)`. Wren reports it only for a segment
+    /// it is attached to itself.
+    pub fn df(&self, esi: &Esi, vni: u32) -> Option<LearnedDf> {
+        self.dfs.get(&(*esi, vni)).copied()
+    }
+
+    /// Every PE the feed currently places on `esi`: Ethernet Segment peers,
+    /// PEs with a per-ES A-D route, and PEs in any of its alias sets. A PE that
+    /// was mass-withdrawn and is in no alias set is not among them.
+    pub fn segment_pes(&self, esi: &Esi) -> BTreeSet<IpAddr> {
+        let peers = self
+            .peers
+            .range((*esi, IpAddr::from([0u8; 4]))..)
+            .take_while(|(e, _)| e == esi)
+            .map(|(_, pe)| *pe);
+        let ads = self
+            .ads
+            .range((*esi, IpAddr::from([0u8; 4]))..)
+            .take_while(|((e, _), _)| e == esi)
+            .map(|((_, pe), _)| *pe);
+        let aliases = self
+            .aliases
+            .range((*esi, 0)..)
+            .take_while(|((e, _), _)| e == esi)
+            .flat_map(|(_, a)| a.vteps.iter().copied());
+        peers.chain(ads).chain(aliases).collect()
+    }
+
+    /// Whether the PE `me` must keep BUM traffic from the overlay off `esi` in
+    /// `vni` because another PE is its designated forwarder.
+    ///
+    /// Wren's own result wins when it reported one: every PE on a segment
+    /// elects the same DF, so the `pe` of a `df` line answers for all of them.
+    /// Otherwise — the Wren this controller follows is not on the segment — the
+    /// same RFC 7432 §8.5 modulus Wren runs is applied to the PEs the feed places
+    /// on the segment plus `me`, which is the candidate list `me`'s own Wren
+    /// elects from. With nothing learned that leaves `me` alone, and `me` the DF:
+    /// a PE that knows of no other keeps forwarding, as Wren does until a peer's
+    /// route arrives. Duplicates are the failure mode, never a black hole.
+    pub fn is_non_df(&self, esi: &Esi, vni: u32, me: IpAddr) -> bool {
+        let df = match self.df(esi, vni) {
+            Some(df) => df.pe,
+            None => {
+                let mut candidates = self.segment_pes(esi);
+                candidates.insert(me);
+                match df_modulus(&candidates, vni) {
+                    Some(df) => df,
+                    None => return false,
+                }
+            }
+        };
+        df != me
+    }
+
     /// Identities of every entry, for the reconnect stale hold.
     pub(super) fn keys(&self) -> impl Iterator<Item = MhKey> + '_ {
         let local = self.local.keys().map(|e| MhKey::Local(*e));
@@ -437,6 +491,18 @@ impl MhLearned {
     }
 }
 
+/// RFC 7432 §8.5 service carving exactly as Wren runs it: the candidates in
+/// ascending address order, the DF is the one at ordinal `vni mod N`.
+pub fn df_modulus(candidates: &BTreeSet<IpAddr>, vni: u32) -> Option<IpAddr> {
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .nth(vni as usize % candidates.len())
+        .copied()
+}
+
 /// The identity of one multihoming entry: what its withdrawal names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MhKey {
@@ -488,6 +554,7 @@ mod tests {
     use super::*;
 
     const ESI: &str = "03:02:00:5e:00:00:01:00:00:01";
+    const OTHER: &str = "03:02:00:5e:00:00:01:00:00:02";
 
     fn esi(s: &str) -> Esi {
         parse_esi(s).unwrap()
@@ -512,6 +579,7 @@ mod tests {
 
     #[test]
     fn esi_round_trips_and_rejects_malformed_forms() {
+        assert_eq!(velstra_config::fmt_esi(&esi(ESI)), ESI);
         assert_eq!(esi("FF:ff:00:00:00:00:00:00:00:0a")[0], 0xff);
         for bad in [
             "",
@@ -716,6 +784,78 @@ mod tests {
             vni: 10100
         }));
         assert_eq!(mh, MhLearned::default());
+    }
+
+    #[test]
+    fn segment_pes_unite_peers_ad_routes_and_alias_sets_per_segment() {
+        let mh = learned(&[
+            &format!("+ evpn es {ESI} peer 10.0.0.2"),
+            &format!("+ evpn ad {ESI} pe 10.0.0.3 mode all-active label 0"),
+            &format!("+ evpn alias {ESI} vni 10100 vteps 10.0.0.3,10.0.0.4 mode all-active"),
+            // Another segment, sorting right after this one: none of its PEs leak.
+            &format!("+ evpn es {OTHER} peer 10.0.0.9"),
+            &format!("+ evpn ad {OTHER} pe 10.0.0.8 mode all-active label 0"),
+            &format!("+ evpn alias {OTHER} vni 1 vteps 10.0.0.7 mode all-active"),
+        ]);
+        let pes: Vec<IpAddr> = mh.segment_pes(&esi(ESI)).into_iter().collect();
+        assert_eq!(pes, ["10.0.0.2", "10.0.0.3", "10.0.0.4"].map(ip));
+        assert_eq!(mh.segment_pes(&esi(OTHER)).len(), 3);
+    }
+
+    #[test]
+    fn modulus_orders_candidates_like_wren() {
+        let set: BTreeSet<IpAddr> = ["10.0.0.2", "10.0.0.1"].map(ip).into_iter().collect();
+        assert_eq!(df_modulus(&set, 10100), Some(ip("10.0.0.1")));
+        assert_eq!(df_modulus(&set, 10101), Some(ip("10.0.0.2")));
+        assert_eq!(df_modulus(&BTreeSet::new(), 10100), None);
+    }
+
+    /// Wren's own result names the DF for every PE on the segment.
+    #[test]
+    fn a_reported_df_decides_for_every_pe() {
+        let mh = learned(&[&format!(
+            "+ evpn df {ESI} vni 10100 pe 10.0.0.2 role non-df"
+        )]);
+        assert!(mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.1")));
+        assert!(!mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.2")));
+    }
+
+    /// Without a `df` line, the PEs the feed places on the segment plus the
+    /// host asked about elect by the modulus, as that host's Wren would.
+    #[test]
+    fn without_a_df_line_the_modulus_over_learned_pes_decides() {
+        let mh = learned(&[
+            &format!("+ evpn ad {ESI} pe 10.0.0.1 mode all-active label 0"),
+            &format!("+ evpn ad {ESI} pe 10.0.0.2 mode all-active label 0"),
+        ]);
+        // {10.0.0.1, 10.0.0.2}: even VNIs → .1, odd → .2, from either side.
+        assert!(!mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.1")));
+        assert!(mh.is_non_df(&esi(ESI), 10101, ip("10.0.0.1")));
+        assert!(mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.2")));
+        assert!(!mh.is_non_df(&esi(ESI), 10101, ip("10.0.0.2")));
+    }
+
+    /// A PE whose own routes are not in the feed yet still counts itself, as its
+    /// Wren does; the one already known counts both. While the views differ both
+    /// may forward (duplicates), but neither leaves the segment without a DF.
+    #[test]
+    fn a_pe_not_yet_in_the_feed_counts_itself() {
+        let mh = learned(&[&format!(
+            "+ evpn ad {ESI} pe 10.0.0.2 mode all-active label 0"
+        )]);
+        assert!(!mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.1")));
+        assert!(mh.is_non_df(&esi(ESI), 10101, ip("10.0.0.1")));
+        assert!(!mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.2")));
+        assert!(!mh.is_non_df(&esi(ESI), 10101, ip("10.0.0.2")));
+    }
+
+    /// Knowing nobody else on the segment, a PE stays the DF: duplicates, not a
+    /// black hole.
+    #[test]
+    fn a_pe_alone_on_a_segment_is_its_df() {
+        let mh = MhLearned::default();
+        assert!(!mh.is_non_df(&esi(ESI), 10100, ip("10.0.0.1")));
+        assert!(!mh.is_non_df(&esi(ESI), 10101, ip("10.0.0.1")));
     }
 
     #[test]

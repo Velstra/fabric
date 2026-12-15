@@ -27,7 +27,7 @@
 //! ```
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
 };
@@ -36,9 +36,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use velstra_common::{parse_cidr_v4, parse_cidr_v6, parse_mac, srv6::locator_src_from_service_sid};
 use velstra_config::{
-    ActionName, EncapName, FileConfig, FloodVtepCfg, IrbRouteCfg, MacRouteCfg, Nd6Cfg, NeighborCfg,
-    PortRule, ProtoName, Srv6FloodCfg, Srv6IrbRouteCfg, Srv6LocalSidCfg, Srv6RouteCfg, TunnelCfg,
-    file_config_to_proto,
+    ActionName, EncapName, EthernetSegmentCfg, FileConfig, FloodVtepCfg, IrbRouteCfg, MacRouteCfg,
+    Nd6Cfg, NeighborCfg, PortRule, ProtoName, Srv6FloodCfg, Srv6IrbRouteCfg, Srv6LocalSidCfg,
+    Srv6RouteCfg, TunnelCfg, file_config_to_proto,
 };
 use velstra_orchestrator::{
     AllocRange, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet, SubnetCidr,
@@ -246,6 +246,10 @@ struct PortFile {
     /// workload whose address was fixed elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
+    /// The EVPN Ethernet Segment the port attaches to (multihoming): the same
+    /// ESI on ports of several hosts makes them one multihomed attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    esi: Option<String>,
 }
 
 /// Resolve a `[[load_balancer]]` block against the ports already built.
@@ -397,6 +401,11 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
         if let Some(group) = &p.security_group {
             topo.set_port_security_group(&created.id, Some(group))?;
         }
+        if let Some(esi) = &p.esi {
+            let esi = velstra_config::parse_esi(esi)
+                .with_context(|| format!("port {}/{}", p.host, p.tap))?;
+            topo.attach_port_to_segment(&created.id, Some(esi))?;
+        }
     }
     // Load balancers last: a member names a port, so every port must exist.
     for lb in &tf.load_balancers {
@@ -473,11 +482,93 @@ pub fn derive_configs(
         if let Some(evpn) = evpn {
             append_evpn_entries(&mut file, host, topo, evpn);
         }
+        append_es_entries(&mut file, host, topo, evpn.map(EvpnLearned::mh));
         file.resolve()
             .with_context(|| format!("derived config for host {:?} is invalid", host.id))?;
         out.insert(host.id.clone(), file_config_to_proto(&file, 0));
     }
     Ok(out)
+}
+
+/// Declare an `[[ethernet_segment]]` for every segment one of `host`'s ports
+/// attaches to, with the split-horizon peers and designated-forwarder role the
+/// datapath enforces on it.
+///
+/// Peers are the segment's other PEs: the fabric hosts with a port on it plus
+/// every PE Wren's feed places there (`es … peer`, `ad`, `alias`), so a PE
+/// outside this topology — a Sentinel, a third-party leaf — is covered too. The
+/// DF role comes from the feed alone ([`MhLearned::is_non_df`]): topology
+/// membership says a host *should* be on a segment, not that it is up, and
+/// electing a dead PE would black-hole the segment. Without a feed every host
+/// is the DF, which duplicates BUM traffic onto the segment rather than losing
+/// it.
+fn append_es_entries(
+    file: &mut FileConfig,
+    host: &Host,
+    topo: &Topology,
+    mh: Option<&crate::evpn::mh::MhLearned>,
+) {
+    let segments: BTreeSet<[u8; 10]> = topo
+        .ports()
+        .iter()
+        .filter(|p| p.host == host.id)
+        .filter_map(|p| p.esi)
+        .collect();
+    if segments.is_empty() {
+        return;
+    }
+    if host.encap.is_srv6() {
+        // `attach_port_to_segment` refuses this; a snapshot from elsewhere is
+        // the only way here. Declaring the segment would fail this host's
+        // resolve and, with it, every host's derive.
+        log::warn!(
+            "host {}: ethernet segments need a VXLAN or Geneve overlay; not enforced",
+            host.id
+        );
+        return;
+    }
+    let me = IpAddr::V4(host.vtep_ip);
+    for esi in segments {
+        let mut pes: BTreeSet<IpAddr> = mh.map(|m| m.segment_pes(&esi)).unwrap_or_default();
+        pes.extend(
+            topo.ports()
+                .iter()
+                .filter(|p| p.esi == Some(esi))
+                .filter_map(|p| topo.hosts().find(|h| h.id == p.host))
+                .map(|h| IpAddr::V4(h.vtep_ip)),
+        );
+        pes.remove(&me);
+        let mut peers: Vec<String> = pes
+            .iter()
+            .filter(|pe| pe.is_ipv4())
+            .map(IpAddr::to_string)
+            .collect();
+        if peers.len() > velstra_common::MAX_ES_PEERS {
+            log::warn!(
+                "host {}: ethernet segment {} has {} other PEs, split horizon covers the first {}",
+                host.id,
+                velstra_config::fmt_esi(&esi),
+                peers.len(),
+                velstra_common::MAX_ES_PEERS
+            );
+            peers.truncate(velstra_common::MAX_ES_PEERS);
+        }
+        let vnis: BTreeSet<u32> = topo
+            .ports()
+            .iter()
+            .filter(|p| p.host == host.id && p.esi == Some(esi))
+            .map(|p| p.vni)
+            .collect();
+        let non_df_vnis = vnis
+            .into_iter()
+            .filter(|vni| mh.is_some_and(|m| m.is_non_df(&esi, *vni, me)))
+            .collect();
+        file.ethernet_segments.push(EthernetSegmentCfg {
+            esi: velstra_config::fmt_esi(&esi),
+            peers,
+            non_df_vnis,
+        });
+    }
 }
 
 /// The `End.DT2U` (unicast) service SID this fabric *would* derive for `remote`'s
@@ -1148,6 +1239,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
                     p.policy
                 },
                 security_group,
+                esi: p.esi.map(|e| velstra_config::fmt_esi(&e)),
             }
         })
         .collect();
@@ -1320,6 +1412,126 @@ mod tests {
         let a = derive_configs(&original, None).unwrap();
         let b = derive_configs(&reloaded, None).unwrap();
         assert_eq!(a, b);
+    }
+
+    /// Two fabric hosts sharing an Ethernet Segment, plus a third PE on it that
+    /// only Wren's feed knows about.
+    const ES_TOPOLOGY: &str = r#"
+        [[host]]
+        id = "h1"
+        vtep = "10.10.0.1"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:11"
+        [[host]]
+        id = "h2"
+        vtep = "10.10.0.2"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:22"
+        [[network]]
+        vni = 5000
+        name = "blue"
+        subnet = "192.168.100.0/24"
+        [[network]]
+        vni = 5001
+        name = "green"
+        subnet = "192.168.101.0/24"
+        [[port]]
+        network = 5000
+        host = "h1"
+        tap = "bond0"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5001
+        host = "h1"
+        tap = "bond1"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5000
+        host = "h2"
+        tap = "bond0"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5001
+        host = "h2"
+        tap = "bond1"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5000
+        host = "h1"
+        tap = "tapA"
+    "#;
+
+    fn segment_of(cfg: &NodeConfig) -> &velstra_proto::EthernetSegment {
+        assert_eq!(cfg.ethernet_segments.len(), 1, "one segment per host");
+        &cfg.ethernet_segments[0]
+    }
+
+    #[test]
+    fn a_shared_segment_without_a_feed_names_its_peers_and_stays_df() {
+        let topo = build(&toml::from_str(ES_TOPOLOGY).unwrap()).unwrap();
+        let cfg = derive_configs(&topo, None).unwrap();
+        for (me, other) in [("h1", "10.10.0.2"), ("h2", "10.10.0.1")] {
+            let seg = segment_of(&cfg[me]);
+            assert_eq!(seg.esi, "03:02:00:5e:00:00:01:00:00:01");
+            assert_eq!(seg.peers, vec![other.to_string()], "{me}");
+            assert!(seg.non_df_vnis.is_empty(), "{me}: no feed, no election");
+            let esi_ports: Vec<_> = cfg[me]
+                .interfaces
+                .iter()
+                .filter(|i| i.esi.is_some())
+                .map(|i| i.name.as_str())
+                .collect();
+            assert_eq!(esi_ports, ["bond0", "bond1"], "{me}");
+        }
+        // The file round-trips the attachment.
+        let saved = toml::to_string(&to_file(&topo)).unwrap();
+        assert!(saved.contains("esi = \"03:02:00:5e:00:00:01:00:00:01\""));
+    }
+
+    #[test]
+    fn the_feed_decides_the_df_and_adds_pes_outside_the_topology() {
+        use crate::evpn::{EvpnLearned, parse_evpn_event};
+
+        let topo = build(&toml::from_str(ES_TOPOLOGY).unwrap()).unwrap();
+        let mut learned = EvpnLearned::default();
+        for line in [
+            // h2's Wren is the DF for 5000; h1 for 5001.
+            "+ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 5000 pe 10.10.0.2 role non-df",
+            "+ evpn df 03:02:00:5e:00:00:01:00:00:01 vni 5001 pe 10.10.0.1 role df",
+            // A PE outside the fabric on the same segment, and one on another.
+            "+ evpn ad 03:02:00:5e:00:00:01:00:00:01 pe 10.10.0.9 mode all-active label 0",
+            "+ evpn ad 03:02:00:5e:00:00:01:00:00:02 pe 10.10.0.8 mode all-active label 0",
+        ] {
+            assert!(
+                learned.apply(&parse_evpn_event(line).expect(line)),
+                "{line}"
+            );
+        }
+        let cfg = derive_configs(&topo, Some(&learned)).unwrap();
+
+        let h1 = segment_of(&cfg["h1"]);
+        assert_eq!(h1.peers, ["10.10.0.2", "10.10.0.9"]);
+        assert_eq!(h1.non_df_vnis, [5000]);
+        let h2 = segment_of(&cfg["h2"]);
+        assert_eq!(h2.peers, ["10.10.0.1", "10.10.0.9"]);
+        assert_eq!(h2.non_df_vnis, [5001]);
+
+        // And the agent accepts what it is sent.
+        let rt = velstra_config::runtime_from_proto(&cfg["h1"]).unwrap();
+        let bond0 = rt.es_ports.iter().find(|p| p.iface == "bond0").unwrap();
+        assert!(bond0.non_df);
+        assert_eq!(bond0.peers, [[10, 10, 0, 2], [10, 10, 0, 9]]);
+    }
+
+    #[test]
+    fn a_port_with_a_malformed_esi_is_refused() {
+        let bad = ES_TOPOLOGY.replace(
+            "03:02:00:5e:00:00:01:00:00:01\"\n        [[port]]\n        network = 5001\n        host = \"h1\"",
+            "00:00:00:00:00:00:00:00:00:00\"\n        [[port]]\n        network = 5001\n        host = \"h1\"",
+        );
+        assert_ne!(bad, ES_TOPOLOGY);
+        let e = build(&toml::from_str(&bad).unwrap()).unwrap_err();
+        assert!(format!("{e:#}").contains("reserved"), "{e:#}");
     }
 
     #[test]

@@ -219,6 +219,7 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 snat_address: i.snat_address.clone(),
                 cgnat_base_port: u32::from(i.cgnat_base_port),
                 cgnat_block_size: u32::from(i.cgnat_block_size),
+                esi: i.esi.clone(),
             })
             .collect(),
         routes: cfg
@@ -325,6 +326,15 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 remote_vtep: fv.remote_vtep.clone(),
                 via_mac: fv.via_mac.clone(),
                 out_iface: fv.out_iface.clone(),
+            })
+            .collect(),
+        ethernet_segments: cfg
+            .ethernet_segments
+            .iter()
+            .map(|es| proto::EthernetSegment {
+                esi: es.esi.clone(),
+                peers: es.peers.clone(),
+                non_df_vnis: es.non_df_vnis.clone(),
             })
             .collect(),
         srv6: cfg.srv6.as_ref().map(|s| proto::Srv6 {
@@ -467,6 +477,7 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 cgnat_block_size: i.cgnat_block_size as u16,
                 // Not carried: nothing holds a controller's ports down.
                 activate: false,
+                esi: i.esi.clone(),
             })
             .collect(),
         routes: cfg
@@ -600,6 +611,15 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 remote_vtep: fv.remote_vtep.clone(),
                 via_mac: fv.via_mac.clone(),
                 out_iface: fv.out_iface.clone(),
+            })
+            .collect(),
+        ethernet_segments: cfg
+            .ethernet_segments
+            .iter()
+            .map(|es| crate::EthernetSegmentCfg {
+                esi: es.esi.clone(),
+                peers: es.peers.clone(),
+                non_df_vnis: es.non_df_vnis.clone(),
             })
             .collect(),
         // NPTv6 is a file-config-only (appliance) feature; the gRPC NodeConfig has
@@ -977,6 +997,7 @@ mod every_field_survives {
             cgnat_base_port: 20000,
             cgnat_block_size: 512,
             activate: false,
+            esi: Some("03:02:00:5e:00:00:01:00:00:01".into()),
         }
     }
 
@@ -1011,7 +1032,12 @@ mod every_field_survives {
             // A file-mode setting (an appliance's held links); a controller's
             // ports are created by whoever plugs a guest in, nothing holds them.
             activate: _,
+            esi,
         } = after;
+        assert_eq!(
+            *esi, before.esi,
+            "esi — the port is single-homed, BUM loops"
+        );
         assert_eq!(*name, before.name, "name");
         assert_eq!(*policy, before.policy, "policy");
         assert_eq!(*dhcp_client, before.dhcp_client, "local DHCP client");
@@ -1258,5 +1284,40 @@ mod every_field_survives {
         assert_eq!(rt.srv6_floods.len(), 1);
         assert_eq!(rt.srv6_irb_routes.len(), 1);
         assert_eq!(rt.srv6_local_sids.len(), 2);
+    }
+
+    /// An Ethernet Segment reaches a controller-driven agent whole, and the
+    /// agent resolves it into the attachment the datapath enforces.
+    #[test]
+    fn an_ethernet_segment_survives_the_wire_and_resolves() {
+        let toml = r#"
+            [overlay]
+            local_vtep = "10.0.0.1"
+            underlay_iface = "eth0"
+            [[interface]]
+            name = "bond0"
+            policy = 0
+            vni = 101
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            [[ethernet_segment]]
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            peers = ["10.0.0.2"]
+            non_df_vnis = [101]
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        let back = file_config_from_proto(&file_config_to_proto(&file, 0));
+        let crate::EthernetSegmentCfg {
+            esi,
+            peers,
+            non_df_vnis,
+        } = &back.ethernet_segments[0];
+        assert_eq!(*esi, file.ethernet_segments[0].esi);
+        assert_eq!(*peers, file.ethernet_segments[0].peers);
+        assert_eq!(*non_df_vnis, file.ethernet_segments[0].non_df_vnis);
+        let rt = runtime_from_proto(&file_config_to_proto(&file, 0)).unwrap();
+        assert_eq!(rt.es_ports.len(), 1);
+        assert_eq!(rt.es_ports[0].iface, "bond0");
+        assert!(rt.es_ports[0].non_df);
+        assert_eq!(rt.es_ports[0].peers, vec![[10, 0, 0, 2]]);
     }
 }

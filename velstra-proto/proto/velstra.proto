@@ -592,6 +592,17 @@ message NodeConfig {
   repeated Srv6Flood srv6_floods = 24;       // per-VNI End.DT2M flood set
   repeated Srv6IrbRoute srv6_irb_routes = 25; // symmetric-IRB routed subnets
   ConntrackTimeouts conntrack = 26; // absent preserves documented defaults
+  // EVPN multihoming (RFC 7432 §8): the Ethernet Segments this host attaches
+  // to. An interface names one by `InterfaceAssignment.esi`.
+  repeated EthernetSegment ethernet_segments = 27;
+}
+
+// One EVPN Ethernet Segment this host attaches to, with the designated-forwarder
+// and split-horizon state the datapath enforces on its attachments.
+message EthernetSegment {
+  string esi = 1;                   // ten colon-separated hex octets
+  repeated string peers = 2;        // the other VTEPs on the segment (IPv4)
+  repeated uint32 non_df_vnis = 3;  // VNIs another VTEP is the DF for
 }
 
 // Encapsulation format for the overlay.
@@ -807,6 +818,9 @@ message InterfaceAssignment {
   // internal address gets. Both zero = plain hash-spread NAPT.
   uint32 cgnat_base_port = 9;
   uint32 cgnat_block_size = 10;
+  // The EVPN Ethernet Segment this interface attaches to (an ESI naming one of
+  // `NodeConfig.ethernet_segments`). Absent = single-homed.
+  optional string esi = 13;
 }
 
 message PortRule {
