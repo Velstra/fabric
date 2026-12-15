@@ -23,6 +23,10 @@
 //! `result_large_err` is allowed: the gRPC handlers return `tonic::Status`,
 //! which is a large error enum by design.
 #![allow(clippy::result_large_err)]
+// clap's derived `FromArgMatches` for the large subcommand enums builds every
+// variant's arguments on the stack in unoptimised builds; that is clap's
+// generated code, not ours, and an item-level allow does not reach it.
+#![allow(clippy::large_unopt_stack_frames)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -2309,6 +2313,10 @@ fn load_rest_server_config(
         .with_context(|| format!("parsing private key in {}", key.display()))?
         .ok_or_else(|| anyhow!("no private key found in {}", key.display()))?;
 
+    // rustls 0.23.48 deprecates the ring provider because it has no
+    // post-quantum key exchange. Moving to aws-lc-rs is a separate decision
+    // (a C toolchain in every build); until then ring stays, deliberately.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
