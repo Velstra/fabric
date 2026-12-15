@@ -7,11 +7,28 @@ Contributions are welcome — bug reports, fixes, features, docs.
 Velstra is **AGPL-3.0-or-later** (the shared ABI libraries are MIT/Apache and
 the eBPF object is GPL/MIT — see [`LICENSING.md`](LICENSING.md)).
 
-Contributions use the license of the component they modify. There is currently
-no administered Contributor License Agreement (CLA) or configured CLA-enforcement
-process. A pull request is not evidence of consent to additional commercial
-relicensing rights. Any future CLA requires a separate, explicit process and
-review of existing contributions.
+Your contribution is licensed under the license of the component it modifies:
+AGPL-3.0-or-later for the control plane and agent, MIT OR Apache-2.0 for
+`velstra-common` and `velstra-proto`, GPL-2.0-or-later OR MIT for
+`velstra-ebpf`. These are the same terms you received the code under. You keep
+the copyright in your contribution.
+
+## Developer Certificate of Origin
+
+Contributions use the [Developer Certificate of Origin](DCO) (DCO 1.1)
+instead of a CLA. By signing off a commit you certify that you wrote it, or
+otherwise have the right to submit it under the project's license. There is
+nothing else to sign.
+
+Sign off every commit with `git commit -s`. Git adds a trailer with the name
+and email of the commit author:
+
+    Signed-off-by: Your Name <you@example.org>
+
+The `DCO` check on your pull request fails if a commit lacks it. To fix the
+last commit, run `git commit --amend -s --no-edit`; to fix every commit on
+your branch, run `git rebase --signoff origin/main`. Then push with
+`git push --force-with-lease`.
 
 ## Development
 
@@ -37,7 +54,7 @@ pull requests may come from velstra[bot] ([what it does](https://github.com/Vels
 Branches under `release/` are protected and reserved for the maintainer;
 name pull request branches `fix/...`, `feat/...`, `chore/...` or `prep/...`.
 
-## Sign-off
+## Commits
 
 Please write clear commit messages and keep changes focused. New public APIs and
 non-obvious behaviour should come with tests and doc comments, matching the

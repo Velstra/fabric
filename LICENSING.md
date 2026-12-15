@@ -22,11 +22,12 @@ Full texts: [`LICENSE`](LICENSE) (AGPL-3.0), [`LICENSE-MIT`](LICENSE-MIT),
 ## Commercial / dual licensing
 
 Contact the maintainer to discuss commercial terms. Availability depends on the
-rights held for the relevant code and bundled dependencies. No project CLA is
-currently administered; do not assume that contributors have granted additional
-commercial relicensing rights. The licenses listed above remain authoritative.
+rights held for the relevant code and bundled dependencies. Contributors grant
+no relicensing rights beyond their component's license (see below). The
+licenses listed above remain authoritative.
 
 ## Contributions
 
-Contributions use their component's license. See
-[`CONTRIBUTING.md`](CONTRIBUTING.md); a documentation statement is not a signed CLA.
+Contributions are signed off under the [Developer Certificate of Origin](DCO)
+and licensed under their component's license; there is no CLA. See
+[`CONTRIBUTING.md`](CONTRIBUTING.md).

@@ -1,0 +1,59 @@
+# Developer Certificate of Origin: every commit of an outside pull request
+# carries a Signed-off-by trailer matching its author (see DCO and
+# CONTRIBUTING.md). Same-repository branches and bots' pull requests are
+# skipped.
+#
+# Runs on pull_request with a read-only token. Commit metadata is pull
+# request data: it is read from git and compared, never executed.
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: DCO
+    # Skip branches of this repository (only people with write access can
+    # push them; outside contributors come from forks), bots, and maintainers.
+    # author_association alone is not enough: private org members show up
+    # as CONTRIBUTOR in the event payload.
+    if: >-
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit is signed off by its author
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          shas=$(git rev-list --no-merges "$BASE..$HEAD")
+          missing=""
+          for sha in $shas; do
+            author=$(git log -1 --format='%an <%ae>' "$sha")
+            signoffs=$(git log -1 --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$sha")
+            if ! grep -qxF -e "$author" <<<"$signoffs"; then
+              missing+="  ${sha:0:12}  author: ${author//[[:cntrl:]]/?}"$'\n'
+            fi
+          done
+          if [ -z "$missing" ]; then
+            echo "Every commit is signed off by its author."
+            exit 0
+          fi
+          echo "::error::Commits without a Signed-off-by trailer matching their author"
+          printf 'These commits lack a matching Signed-off-by trailer:\n%s\n' "$missing"
+          printf '%s\n' \
+            'Sign off with `git commit -s` (Developer Certificate of Origin, see DCO).' \
+            'Fix the last commit:   git commit --amend -s --no-edit' \
+            'Fix all your commits:  git rebase --signoff origin/main' \
+            'Then:                  git push --force-with-lease'
+          exit 1
