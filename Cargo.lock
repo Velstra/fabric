@@ -278,7 +278,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "libc",
  "log",
- "object",
+ "object 0.39.1",
  "once_cell",
  "scopeguard",
  "thiserror 2.0.18",
@@ -391,7 +391,7 @@ source = "git+https://github.com/aya-rs/aya?rev=6f6859fbc0857b792f78fe4a128c6808
 dependencies = [
  "bytes",
  "log",
- "object",
+ "object 0.39.1",
  "thiserror 2.0.18",
 ]
 
@@ -1470,6 +1470,15 @@ dependencies = [
  "crc32fast",
  "hashbrown 0.17.1",
  "indexmap 2.14.0",
+ "memchr",
+]
+
+[[package]]
+name = "object"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
+dependencies = [
  "memchr",
 ]
 
@@ -2818,7 +2827,7 @@ dependencies = [
  "env_logger",
  "libc",
  "log",
- "object",
+ "object 0.41.1",
  "ring",
  "serde",
  "serde_json",
