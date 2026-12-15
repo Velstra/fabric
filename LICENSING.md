@@ -19,15 +19,9 @@ Copyright © 2026 Maximilian Brandt and contributors.
 Full texts: [`LICENSE`](LICENSE) (AGPL-3.0), [`LICENSE-MIT`](LICENSE-MIT),
 [`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-GPL2`](LICENSE-GPL2).
 
-## Commercial / dual licensing
-
-Contact the maintainer to discuss commercial terms. Availability depends on the
-rights held for the relevant code and bundled dependencies. Contributors grant
-no relicensing rights beyond their component's license (see below). The
-licenses listed above remain authoritative.
-
 ## Contributions
 
 Contributions are signed off under the [Developer Certificate of Origin](DCO)
-and licensed under their component's license; there is no CLA. See
+and licensed under their component's license; there is no CLA, and
+contributions grant no relicensing rights. See
 [`CONTRIBUTING.md`](CONTRIBUTING.md).
