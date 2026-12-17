@@ -463,11 +463,15 @@ pub enum Counter {
     /// EVPN multihoming: overlay BUM traffic delivered onto an Ethernet Segment
     /// attachment, this PE being its designated forwarder.
     EsBumDelivered = 58,
+    /// EVPN aliasing: known unicast toward a multihomed MAC was encapsulated
+    /// toward the PE its flow hashed to in the MAC's alias set, rather than
+    /// toward the advertising PE alone. A subset of [`Counter::OverlayEncap`].
+    OverlayAliased = 59,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 59;
+    pub const COUNT: u32 = 60;
 
     /// The array index of this counter.
     #[inline]
@@ -532,6 +536,7 @@ impl Counter {
             56 => Counter::EsDfFiltered,
             57 => Counter::EsSplitHorizon,
             58 => Counter::EsBumDelivered,
+            59 => Counter::OverlayAliased,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -607,6 +612,7 @@ impl Counter {
             Counter::EsDfFiltered => "es_df_filtered",
             Counter::EsSplitHorizon => "es_split_horizon",
             Counter::EsBumDelivered => "es_bum_delivered",
+            Counter::OverlayAliased => "overlay_aliased",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1371,7 +1377,9 @@ mod tests {
         assert_eq!(Counter::EsDfFiltered.index(), 56);
         assert_eq!(Counter::EsSplitHorizon.label(), "es_split_horizon");
         assert_eq!(Counter::EsBumDelivered.index(), 58);
-        assert_eq!(Counter::COUNT, 59);
+        assert_eq!(Counter::OverlayAliased.index(), 59);
+        assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
+        assert_eq!(Counter::COUNT, 60);
     }
 
     #[test]

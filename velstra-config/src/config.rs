@@ -1038,6 +1038,10 @@ pub struct FileConfig {
     /// `[[ethernet_segment]]`. See [`crate::EthernetSegmentCfg`].
     #[serde(default, rename = "ethernet_segment")]
     pub ethernet_segments: Vec<crate::EthernetSegmentCfg>,
+    /// EVPN aliasing: MACs whose unicast is shared across the PEs of an
+    /// all-active segment. Spelled `[[mac_alias]]`. See [`crate::MacAliasCfg`].
+    #[serde(default, rename = "mac_alias")]
+    pub mac_aliases: Vec<crate::MacAliasCfg>,
     /// C16 NPTv6 (RFC 6296) stateless prefix translations. Spelled `[[npt66]]`.
     #[serde(default, rename = "npt66")]
     pub npt66: Vec<Npt66Cfg>,
@@ -1801,6 +1805,11 @@ pub struct RuntimeConfig {
     /// EVPN multihoming attachments for the `ES_PORTS` map: one per interface
     /// that names an `[[ethernet_segment]]`.
     pub es_ports: Vec<crate::ResolvedEsPort>,
+    /// MACs pinned to a segment attachment (`[[ethernet_segment.mac]]`), for
+    /// the `LOCAL_PORTS` map.
+    pub es_pins: Vec<crate::ResolvedEsPin>,
+    /// Aliased MACs for the `MAC_ALIAS` map (`[[mac_alias]]`).
+    pub mac_aliases: Vec<crate::ResolvedMacAlias>,
     /// NPTv6 (RFC 6296) prefix translations for the `NPTV6` map (C16).
     pub npt66: Vec<ResolvedNpt66>,
     /// C9 stateful-HA conntrack sync, or `None` if this node is not in an HA pair.
@@ -1962,6 +1971,8 @@ impl RuntimeConfig {
             nd_neighbors: Vec::new(),
             flood_vteps: Vec::new(),
             es_ports: Vec::new(),
+            es_pins: Vec::new(),
+            mac_aliases: Vec::new(),
             npt66: Vec::new(),
             ha: None,
             conntrack_sync: None,
@@ -2829,6 +2840,12 @@ impl FileConfig {
                 .collect::<Vec<_>>(),
             overlay.as_ref().map(|o| o.local_vtep_ip),
         )?;
+        let es_pins = crate::segment::resolve_pins(&self.ethernet_segments, &es_ports)?;
+        let mac_aliases = crate::alias::resolve_mac_aliases(
+            &self.mac_aliases,
+            &mac_routes,
+            overlay.as_ref().map(|o| o.local_vtep_ip),
+        )?;
 
         // Phase 4 (B9): SRv6 endpoint + forwarding entries. SRv6 and VXLAN/Geneve
         // are mutually exclusive per host (one overlay wire format at a time).
@@ -3005,6 +3022,8 @@ impl FileConfig {
             nd_neighbors,
             flood_vteps,
             es_ports,
+            es_pins,
+            mac_aliases,
             npt66,
             ha: self.ha.clone(),
             conntrack_sync: self
@@ -3355,6 +3374,43 @@ impl fmt::Display for RuntimeConfig {
                     crate::fmt_esi(&p.esi),
                     if p.non_df { "non-df" } else { "df" },
                     peers.join(", "),
+                )?;
+            }
+        }
+        if !self.es_pins.is_empty() {
+            writeln!(
+                f,
+                "es_pins        : {} (macs delivered to their segment attachment)",
+                self.es_pins.len()
+            )?;
+            for p in &self.es_pins {
+                let [a, b, c, d, e, ff] = p.mac;
+                writeln!(
+                    f,
+                    "  - vni {} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{ff:02x} -> {}",
+                    p.vni, p.iface,
+                )?;
+            }
+        }
+        if !self.mac_aliases.is_empty() {
+            writeln!(
+                f,
+                "mac_aliases    : {} (evpn aliasing, unicast shared per flow)",
+                self.mac_aliases.len()
+            )?;
+            for m in &self.mac_aliases {
+                let [a, b, c, d, e, ff] = m.mac;
+                let vteps: Vec<String> = m
+                    .peers
+                    .iter()
+                    .map(|p| std::net::Ipv4Addr::from(p.remote_vtep_ip).to_string())
+                    .collect();
+                writeln!(
+                    f,
+                    "  - vni {} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{ff:02x} -> vteps [{}] dev {}",
+                    m.vni,
+                    vteps.join(", "),
+                    m.out_iface,
                 )?;
             }
         }

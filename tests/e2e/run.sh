@@ -1060,12 +1060,331 @@ scenario_evpn_multihoming() {
   kill -TERM "$pid1" 2>/dev/null || true  # stop PE1 (the EXIT trap also reaps it)
 }
 
+# EVPN aliasing (fabric#81): an ingress VTEP shares unicast toward a MAC behind
+# an all-active Ethernet Segment across both of the segment's PEs, one PE per
+# inner flow, and each PE delivers it to its own attachment.
+#
+#   eat (client) ti0c -- ti0 eai (ingress VTEP 10.30.0.8) uplink0 --+
+#   ea1 (PE1 10.30.0.1) uplink0 -------------------------------------+-- eau (underlay)
+#   ea2 (PE2 10.30.0.2) uplink0 -------------------------------------+
+#   ea1 es0 -- ce1 (eac, the CE) ce2 -- es0 ea2
+#
+# The CE's two links share one MAC, as a bond's do. Each PE bridges its
+# underlay port with its attachment, so a PE's bridge learns the CE's MAC on
+# its underlay port as soon as the CE's flooded traffic arrives from the other
+# PE: a frame aliased to that PE and left to the bridge would go back out the
+# port it came in on and be dropped. The `[[ethernet_segment.mac]]` pin
+# delivers it to the attachment instead; phase 3 takes the pin away to show it.
+scenario_evpn_aliasing() {
+  section "EVPN aliasing — unicast shared across an all-active segment"
+  if ! have python3; then
+    skip "python3 missing; skipping"
+    return
+  fi
+  local esi="03:02:00:5e:00:00:01:00:00:02" cemac="02:00:00:00:00:c1" k=32 n=10
+  local ns
+  for ns in eau ea1 ea2 eai eac eat; do ns_add "$ns"; done
+  nse eau ip link add sw0 type bridge
+  nse eau ip link set sw0 up
+  veth_pair ea1 uplink0 - eau sw1 -
+  veth_pair ea2 uplink0 - eau sw2 -
+  veth_pair eai uplink0 - eau sw8 -
+  local p
+  for p in sw1 sw2 sw8; do nse eau ip link set "$p" master sw0; done
+  veth_pair ea1 es0 - eac ce1 192.168.60.12/24
+  veth_pair ea2 es0 - eac ce2 -
+  for p in ce1 ce2; do
+    nse eac ip link set "$p" down
+    nse eac ip link set "$p" address "$cemac"
+    nse eac ip link set "$p" up
+  done
+  veth_pair eai ti0 - eat ti0c 192.168.60.30/24
+  local pe
+  for pe in ea1 ea2; do
+    nse "$pe" ip link add br0 type bridge
+    nse "$pe" ip link set uplink0 master br0
+    nse "$pe" ip link set es0 master br0
+    nse "$pe" ip link set br0 up
+  done
+  for ns in eau ea1 ea2 eai eac eat; do
+    nse "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+  done
+  local m1 m2 m8 cmac
+  m1="$(nse ea1 cat /sys/class/net/uplink0/address)"
+  m2="$(nse ea2 cat /sys/class/net/uplink0/address)"
+  m8="$(nse eai cat /sys/class/net/uplink0/address)"
+  cmac="$(nse eat cat /sys/class/net/ti0c/address)"
+  # Static neighbours: only the traffic each phase sends crosses the overlay.
+  nse eat ip neigh replace 192.168.60.12 lladdr "$cemac" dev ti0c
+  nse eac ip neigh replace 192.168.60.30 lladdr "$cmac" dev ce1
+
+  # ea_pe_config <n> <other n> <other mac> <pin: yes|no>
+  ea_pe_config() {
+    cat <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.30.0.$1"
+	underlay_iface = "uplink0"
+	[[interface]]
+	name = "es0"
+	policy = 0
+	vni = 5000
+	esi = "$esi"
+	[[ethernet_segment]]
+	esi = "$esi"
+	peers = ["10.30.0.$2"]
+	EOF
+    if [ "$4" = yes ]; then
+      cat <<-EOF
+	[[ethernet_segment.mac]]
+	vni = 5000
+	mac = "$cemac"
+	EOF
+    fi
+    cat <<-EOF
+	[[flood_vtep]]
+	vni = 5000
+	remote_vtep = "10.30.0.$2"
+	via_mac = "$3"
+	out_iface = "uplink0"
+	[[mac_route]]
+	vni = 5000
+	mac = "$cmac"
+	remote_vtep = "10.30.0.8"
+	via_mac = "$m8"
+	out_iface = "uplink0"
+	EOF
+  }
+  # ea_ingress_config <alias: yes|no>
+  ea_ingress_config() {
+    cat <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.30.0.8"
+	underlay_iface = "uplink0"
+	[[interface]]
+	name = "ti0"
+	policy = 0
+	vni = 5000
+	[[mac_route]]
+	vni = 5000
+	mac = "$cemac"
+	remote_vtep = "10.30.0.1"
+	via_mac = "$m1"
+	out_iface = "uplink0"
+	EOF
+    if [ "$1" = yes ]; then
+      cat <<-EOF
+	[[mac_alias]]
+	vni = 5000
+	mac = "$cemac"
+	out_iface = "uplink0"
+	peers = [
+	  { remote_vtep = "10.30.0.1", via_mac = "$m1" },
+	  { remote_vtep = "10.30.0.2", via_mac = "$m2" },
+	]
+	EOF
+    fi
+  }
+  ea_pe_config 1 2 "$m2" yes >"$WORKDIR/ea-pe1.toml"
+  ea_pe_config 2 1 "$m1" yes >"$WORKDIR/ea-pe2.toml"
+  ea_ingress_config yes >"$WORKDIR/ea-in.toml"
+
+  cat >"$WORKDIR/ea-reload.py" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+    control.settimeout(10)
+    control.connect(sys.argv[1])
+    control.sendall(b"reload\n")
+    print(control.recv(256).decode().strip())
+PY
+  # flows <first source port> <flows> <packets each>: UDP to the CE, each flow
+  # from its own source port, so each is one inner 5-tuple.
+  cat >"$WORKDIR/ea-flows.py" <<'PY'
+import socket
+import sys
+import time
+
+first, flows, packets = (int(a) for a in sys.argv[1:4])
+for port in range(first, first + flows):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("192.168.60.30", port))
+        for _ in range(packets):
+            s.sendto(b"aliasing", ("192.168.60.12", 9000))
+            time.sleep(0.01)
+PY
+  # big <source port>: one 3000-byte UDP datagram, which the client's
+  # 1400-byte MTU splits into three fragments.
+  cat >"$WORKDIR/ea-big.py" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.IPPROTO_IP, 10, 0)  # IP_MTU_DISCOVER = IP_PMTUDISC_DONT
+    s.bind(("192.168.60.30", int(sys.argv[1])))
+    s.sendto(b"f" * 3000, ("192.168.60.12", 9000))
+PY
+  # The CE drains the flows, so it answers nothing (no ICMP port unreachable).
+  cat >"$WORKDIR/ea-sink.py" <<'PY'
+import socket
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", 9000))
+while True:
+    s.recv(2048)
+PY
+  nse eac python3 -B "$WORKDIR/ea-sink.py" >/dev/null 2>&1 &
+  _AGENTS+=("$!")
+
+  agent_start ea1 -- --iface es0 --iface uplink0 --config "$WORKDIR/ea-pe1.toml" \
+    || { bad "PE1 agent start"; return; }
+  local log1="$LAST_LOG" pid1="$LAST_PID"
+  agent_start ea2 -- --iface es0 --iface uplink0 --config "$WORKDIR/ea-pe2.toml" \
+    --query-socket "$WORKDIR/ea-pe2.sock" \
+    || { bad "PE2 agent start"; kill -TERM "$pid1" 2>/dev/null; return; }
+  local log2="$LAST_LOG" pid2="$LAST_PID"
+  agent_start eai -- --iface ti0 --iface uplink0 --config "$WORKDIR/ea-in.toml" \
+    --query-socket "$WORKDIR/ea-in.sock" \
+    || { bad "ingress agent start"; kill -TERM "$pid1" "$pid2" 2>/dev/null; return; }
+  local logi="$LAST_LOG"
+  settle
+
+  # The CE floods from its PE1 link: PE2's bridge learns the CE's MAC on its
+  # underlay port, the precondition for the black hole the pin prevents.
+  ea_ce_flood() {
+    nse eac timeout 4 arping -c 2 -I ce1 192.168.60.99 >/dev/null 2>&1 \
+      || nse eac ping -c 2 -W1 -I ce1 192.168.60.99 >/dev/null 2>&1 || true
+  }
+  ea_ce_flood
+  if nse ea2 bridge fdb show br br0 2>/dev/null | grep -qi "^$cemac dev uplink0"; then
+    ok "PE2's bridge has the CE's MAC on its underlay port"
+  else
+    bad "PE2's bridge did not learn the CE's MAC on uplink0 [$(nse ea2 bridge fdb show br br0 2>/dev/null | grep -i "$cemac" | tr '\n' ' ')]"
+  fi
+
+  local s1 s2 si r1 r2 d1 d2
+  # 1. K flows, one packet each: every one is aliased, both PEs get some, and
+  #    the CE receives all of them.
+  s1="$(snapshot "$log1")"; s2="$(snapshot "$log2")"; si="$(snapshot "$logi")"
+  r1="$(rx_packets eac ce1)"; r2="$(rx_packets eac ce2)"
+  nse eat python3 -B "$WORKDIR/ea-flows.py" 41000 "$k" 1
+  settle
+  assert_rose "$logi" "$si" overlay_aliased "$k" "every flow to the CE is aliased" exact
+  assert_rose "$log1" "$s1" overlay_decap 1 "PE1 decapsulates a share of the flows"
+  assert_rose "$log2" "$s2" overlay_decap 1 "PE2 decapsulates a share of the flows"
+  assert_grew "the CE receives every flow" \
+    "$(($(rx_packets eac ce1) + $(rx_packets eac ce2)))" "$((r1 + r2))" "$k"
+  assert_grew "PE2 delivers its share past its bridge (the pin)" "$(rx_packets eac ce2)" "$r2" 1
+
+  # 2. One flow, N packets: all of them through the same PE.
+  s1="$(snapshot "$log1")"; s2="$(snapshot "$log2")"
+  nse eat python3 -B "$WORKDIR/ea-flows.py" 42000 1 "$n"
+  settle
+  d1=$(($(counter "$log1" overlay_decap) - $(counter "$s1" overlay_decap)))
+  d2=$(($(counter "$log2" overlay_decap) - $(counter "$s2" overlay_decap)))
+  if { [ "$d1" -eq "$n" ] && [ "$d2" -eq 0 ]; } || { [ "$d1" -eq 0 ] && [ "$d2" -eq "$n" ]; }; then
+    ok "one flow sticks to one PE [PE1 +$d1, PE2 +$d2]"
+  else
+    bad "one flow spread over both PEs [PE1 +$d1, PE2 +$d2, expected $n on one]"
+  fi
+
+  # 3. Fragments: only the first carries the ports, yet every fragment of a
+  #    datagram must take the same PE. Each datagram is three frames on one
+  #    of the CE's links and none on the other.
+  nse eat ip link set ti0c mtu 1400
+  local sport c1 c2 whole=0 split=""
+  for sport in $(seq 45000 45007); do
+    c1="$(rx_packets eac ce1)"; c2="$(rx_packets eac ce2)"
+    nse eat python3 -B "$WORKDIR/ea-big.py" "$sport"
+    sleep 0.5
+    c1=$(($(rx_packets eac ce1) - c1)); c2=$(($(rx_packets eac ce2) - c2))
+    if { [ "$c1" -eq 3 ] && [ "$c2" -eq 0 ]; } || { [ "$c1" -eq 0 ] && [ "$c2" -eq 3 ]; }; then
+      whole=$((whole + 1))
+    else
+      split="$split $sport:$c1/$c2"
+    fi
+  done
+  nse eat ip link set ti0c mtu 1500
+  if [ "$whole" -eq 8 ]; then
+    ok "every fragment of a datagram takes one PE [8 datagrams]"
+  else
+    bad "fragments of a datagram took two PEs or were lost [ce1/ce2 frames:$split]"
+  fi
+
+  # 4. PE2's attachment goes away and comes back with a new ifindex: the pin
+  #    waits for it (and says so), then follows it.
+  nse ea2 ip link del es0
+  sleep 3
+  if grep -q "interface es0 not present yet; traffic aliased" "$log2"; then
+    ok "PE2 warns that its pin waits for es0"
+  else
+    bad "PE2 did not warn about the missing pin interface"
+  fi
+  veth_pair ea2 es0 - eac ce2 -
+  nse eac ip link set ce2 down
+  nse eac ip link set ce2 address "$cemac"
+  nse eac ip link set ce2 up
+  nse ea2 ip link set es0 master br0
+  sleep 4
+  ea_ce_flood
+  r2="$(rx_packets eac ce2)"
+  s2="$(snapshot "$log2")"
+  nse eat python3 -B "$WORKDIR/ea-flows.py" 46000 "$k" 1
+  settle
+  assert_rose "$log2" "$s2" overlay_decap 1 "PE2 receives its share again"
+  assert_grew "the recreated attachment gets PE2's share (the pin followed it)" \
+    "$(rx_packets eac ce2)" "$r2" 1
+
+  # 5. Without its pin, PE2 hands its share to the bridge, which has the CE's
+  #    MAC on the underlay port: the frames are lost. This is the black hole
+  #    the pin closes.
+  ea_pe_config 2 1 "$m1" no >"$WORKDIR/ea-pe2.toml"
+  local reply
+  reply="$(python3 -B "$WORKDIR/ea-reload.py" "$WORKDIR/ea-pe2.sock" 2>&1)"
+  if [ "$reply" = "ok" ]; then ok "PE2 reloaded without its pin"; else bad "PE2 reload [reply: $reply]"; fi
+  ea_ce_flood
+  settle 1
+  s2="$(snapshot "$log2")"
+  r2="$(rx_packets eac ce2)"
+  nse eat python3 -B "$WORKDIR/ea-flows.py" 43000 "$k" 1
+  settle
+  assert_rose "$log2" "$s2" overlay_decap 1 "PE2 still receives its share"
+  local lost=$(($(rx_packets eac ce2) - r2))
+  if [ "$lost" -eq 0 ]; then
+    ok "without the pin none of PE2's share reaches the CE [+0]"
+  else
+    bad "without the pin PE2 still delivered [+$lost, expected +0]"
+  fi
+
+  # 6. The ingress VTEP drops the alias (PE2 withdrawn): everything goes to
+  #    PE1 by the MAC route, none to PE2, and the CE receives all of it.
+  ea_ingress_config no >"$WORKDIR/ea-in.toml"
+  reply="$(python3 -B "$WORKDIR/ea-reload.py" "$WORKDIR/ea-in.sock" 2>&1)"
+  if [ "$reply" = "ok" ]; then ok "ingress reloaded without the alias"; else bad "ingress reload [reply: $reply]"; fi
+  settle 1
+  s1="$(snapshot "$log1")"; s2="$(snapshot "$log2")"; si="$(snapshot "$logi")"
+  r1="$(rx_packets eac ce1)"
+  nse eat python3 -B "$WORKDIR/ea-flows.py" 44000 "$k" 1
+  settle
+  assert_rose "$logi" "$si" overlay_aliased 0 "nothing is aliased any more" exact
+  assert_rose "$log2" "$s2" overlay_decap 0 "the withdrawn PE gets none of it" exact
+  assert_rose "$log1" "$s1" overlay_decap "$k" "PE1 gets every flow"
+  assert_grew "the CE receives every flow through PE1" "$(rx_packets eac ce1)" "$r1" "$k"
+
+  agent_stop                                      # the ingress agent (LAST_PID)
+  kill -TERM "$pid1" "$pid2" 2>/dev/null || true  # the PEs (the EXIT trap reaps them)
+}
+
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming
+  evpn_multihoming evpn_aliasing
 )
 
 main() {

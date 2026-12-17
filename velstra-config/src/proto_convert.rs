@@ -335,6 +335,31 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 esi: es.esi.clone(),
                 peers: es.peers.clone(),
                 non_df_vnis: es.non_df_vnis.clone(),
+                macs: es
+                    .macs
+                    .iter()
+                    .map(|m| proto::EsMac {
+                        vni: m.vni,
+                        mac: m.mac.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        mac_aliases: cfg
+            .mac_aliases
+            .iter()
+            .map(|a| proto::MacAlias {
+                vni: a.vni,
+                mac: a.mac.clone(),
+                out_iface: a.out_iface.clone(),
+                peers: a
+                    .peers
+                    .iter()
+                    .map(|p| proto::AliasPeer {
+                        remote_vtep: p.remote_vtep.clone(),
+                        via_mac: p.via_mac.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         srv6: cfg.srv6.as_ref().map(|s| proto::Srv6 {
@@ -620,6 +645,31 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 esi: es.esi.clone(),
                 peers: es.peers.clone(),
                 non_df_vnis: es.non_df_vnis.clone(),
+                macs: es
+                    .macs
+                    .iter()
+                    .map(|m| crate::EsMacCfg {
+                        vni: m.vni,
+                        mac: m.mac.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        mac_aliases: cfg
+            .mac_aliases
+            .iter()
+            .map(|a| crate::MacAliasCfg {
+                vni: a.vni,
+                mac: a.mac.clone(),
+                out_iface: a.out_iface.clone(),
+                peers: a
+                    .peers
+                    .iter()
+                    .map(|p| crate::AliasPeerCfg {
+                        remote_vtep: p.remote_vtep.clone(),
+                        via_mac: p.via_mac.clone(),
+                    })
+                    .collect(),
             })
             .collect(),
         // NPTv6 is a file-config-only (appliance) feature; the gRPC NodeConfig has
@@ -1310,7 +1360,9 @@ mod every_field_survives {
             esi,
             peers,
             non_df_vnis,
+            macs,
         } = &back.ethernet_segments[0];
+        assert!(macs.is_empty());
         assert_eq!(*esi, file.ethernet_segments[0].esi);
         assert_eq!(*peers, file.ethernet_segments[0].peers);
         assert_eq!(*non_df_vnis, file.ethernet_segments[0].non_df_vnis);
@@ -1319,5 +1371,80 @@ mod every_field_survives {
         assert_eq!(rt.es_ports[0].iface, "bond0");
         assert!(rt.es_ports[0].non_df);
         assert_eq!(rt.es_ports[0].peers, vec![[10, 0, 0, 2]]);
+    }
+
+    /// EVPN aliasing and its receiver pin survive the gRPC round trip and
+    /// resolve, so the controller can push what Wren's feed implies.
+    #[test]
+    fn a_mac_alias_and_a_segment_pin_survive_the_wire_and_resolve() {
+        let toml = r#"
+            [overlay]
+            local_vtep = "10.30.0.8"
+            underlay_iface = "uplink0"
+            [[interface]]
+            name = "bond0"
+            policy = 0
+            vni = 5000
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            [[ethernet_segment]]
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            peers = ["10.30.0.2"]
+            [[ethernet_segment.mac]]
+            vni = 5000
+            mac = "02:00:00:00:00:0d"
+            [[mac_route]]
+            vni = 5000
+            mac = "02:00:00:00:00:0c"
+            remote_vtep = "10.30.0.1"
+            via_mac = "02:00:00:00:01:01"
+            out_iface = "uplink0"
+            [[mac_alias]]
+            vni = 5000
+            mac = "02:00:00:00:00:0c"
+            out_iface = "uplink0"
+            peers = [
+              { remote_vtep = "10.30.0.1", via_mac = "02:00:00:00:01:01" },
+              { remote_vtep = "10.30.0.2", via_mac = "02:00:00:00:01:02" },
+            ]
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        let wire = file_config_to_proto(&file, 3);
+        let back = file_config_from_proto(&wire);
+        assert_eq!(back.mac_aliases, file.mac_aliases);
+        assert_eq!(back.ethernet_segments, file.ethernet_segments);
+        let rt = runtime_from_proto(&wire).unwrap();
+        assert_eq!(rt.mac_aliases.len(), 1);
+        assert_eq!(rt.mac_aliases[0].peers.len(), 2);
+        assert_eq!(rt.mac_aliases[0].peers[1].outer_dst_mac, [2, 0, 0, 0, 1, 2]);
+        assert_eq!(rt.es_pins.len(), 1);
+        assert_eq!(rt.es_pins[0].iface, "bond0");
+        assert_eq!(rt.es_pins[0].mac, [2, 0, 0, 0, 0, 0x0d]);
+    }
+
+    /// A snapshot or a controller from before aliasing sends neither field,
+    /// which protobuf decodes as empty lists: it loads with a segment
+    /// attachment, but no aliasing and no pins.
+    #[test]
+    fn a_config_without_aliasing_fields_loads_without_aliasing() {
+        let toml = r#"
+            [overlay]
+            local_vtep = "10.30.0.8"
+            underlay_iface = "uplink0"
+            [[interface]]
+            name = "bond0"
+            policy = 0
+            vni = 5000
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            [[ethernet_segment]]
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+        "#;
+        let file: FileConfig = toml::from_str(toml).unwrap();
+        assert!(file.mac_aliases.is_empty() && file.ethernet_segments[0].macs.is_empty());
+        let wire = file_config_to_proto(&file, 1);
+        assert!(wire.mac_aliases.is_empty() && wire.ethernet_segments[0].macs.is_empty());
+        let rt = runtime_from_proto(&wire).unwrap();
+        assert_eq!(rt.es_ports.len(), 1);
+        assert!(rt.mac_aliases.is_empty());
+        assert!(rt.es_pins.is_empty());
     }
 }

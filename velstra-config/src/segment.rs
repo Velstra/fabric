@@ -46,6 +46,34 @@ pub struct EthernetSegmentCfg {
     /// segment by this host. Every other VNI on it, this host forwards.
     #[serde(default)]
     pub non_df_vnis: Vec<u32>,
+    /// MACs behind this segment that are delivered straight to the
+    /// attachment (`[[ethernet_segment.mac]]`). On an all-active segment a
+    /// remote host may send a MAC's unicast to any PE of the alias set, not
+    /// only the one that advertised it. A PE that only bridged it would have
+    /// learned the MAC on its underlay port from the CE's own flooded traffic
+    /// and drop the frame there. The pin delivers it to the CE instead.
+    #[serde(default, rename = "mac")]
+    pub macs: Vec<EsMacCfg>,
+}
+
+/// One MAC pinned to an Ethernet Segment's attachment (`[[ethernet_segment.mac]]`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EsMacCfg {
+    /// The VNI the MAC lives in; an attachment of the segment must carry it.
+    pub vni: u32,
+    /// The CE-side unicast MAC.
+    pub mac: String,
+}
+
+/// A pinned MAC as the agent programs it: `LOCAL_PORTS[(vni, mac)]` is the
+/// attachment's ifindex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEsPin {
+    /// The attachment the MAC is delivered to.
+    pub iface: String,
+    pub vni: u32,
+    pub mac: [u8; 6],
 }
 
 /// One segment attachment as the datapath enforces it (`ES_PORTS`).
@@ -195,6 +223,59 @@ pub(crate) fn resolve_segments(
     Ok(ports)
 }
 
+/// Resolve every segment's `[[ethernet_segment.mac]]` pins against the
+/// attachments [`resolve_segments`] produced: each names a VNI exactly one
+/// attachment of its segment carries, and a `(vni, mac)` is pinned once.
+pub(crate) fn resolve_pins(
+    segments: &[EthernetSegmentCfg],
+    ports: &[ResolvedEsPort],
+) -> Result<Vec<ResolvedEsPin>> {
+    let mut pins: Vec<ResolvedEsPin> = Vec::new();
+    for seg in segments {
+        if seg.macs.is_empty() {
+            continue;
+        }
+        let esi = parse_esi(&seg.esi).context("[[ethernet_segment]]")?;
+        for pin in &seg.macs {
+            let mac = velstra_common::parse_mac(&pin.mac).map_err(|e| {
+                anyhow::anyhow!("ethernet segment {}: mac {:?}: {e}", seg.esi, pin.mac)
+            })?;
+            ensure!(
+                mac[0] & 1 == 0 && mac != [0; 6],
+                "ethernet segment {}: mac {} is not a unicast address",
+                seg.esi,
+                pin.mac
+            );
+            let carriers: Vec<&ResolvedEsPort> = ports
+                .iter()
+                .filter(|p| p.esi == esi && p.vni == pin.vni)
+                .collect();
+            let [port] = carriers.as_slice() else {
+                bail!(
+                    "ethernet segment {}: mac {} in vni {} needs exactly one attached interface \
+                     carrying that vni, found {}",
+                    seg.esi,
+                    pin.mac,
+                    pin.vni,
+                    carriers.len()
+                );
+            };
+            ensure!(
+                !pins.iter().any(|p| p.vni == pin.vni && p.mac == mac),
+                "mac {} in vni {} is pinned twice",
+                pin.mac,
+                pin.vni
+            );
+            pins.push(ResolvedEsPin {
+                iface: port.iface.clone(),
+                vni: pin.vni,
+                mac,
+            });
+        }
+    }
+    Ok(pins)
+}
+
 fn resolve_peers(seg: &EthernetSegmentCfg, local_vtep: [u8; 4]) -> Result<Vec<[u8; 4]>> {
     ensure!(
         seg.peers.len() <= MAX_ES_PEERS,
@@ -242,7 +323,101 @@ mod tests {
             esi: ESI.into(),
             peers: peers.iter().map(|p| p.to_string()).collect(),
             non_df_vnis: non_df_vnis.to_vec(),
+            macs: Vec::new(),
         }
+    }
+
+    fn pinned(pins: &[(u32, &str)]) -> EthernetSegmentCfg {
+        EthernetSegmentCfg {
+            macs: pins
+                .iter()
+                .map(|(vni, mac)| EsMacCfg {
+                    vni: *vni,
+                    mac: mac.to_string(),
+                })
+                .collect(),
+            ..seg(&["10.0.0.2"], &[])
+        }
+    }
+
+    fn pins_for(segment: EthernetSegmentCfg) -> Result<Vec<ResolvedEsPin>> {
+        let segments = [segment];
+        let ports = resolve_segments(
+            &segments,
+            &[port("bond0", 100, Some(ESI)), port("bond1", 101, Some(ESI))],
+            Some(VTEP),
+        )?;
+        resolve_pins(&segments, &ports)
+    }
+
+    #[test]
+    fn pins_a_mac_to_the_attachment_carrying_its_vni() {
+        let pins = pins_for(pinned(&[(101, "02:00:00:00:00:0c")])).unwrap();
+        assert_eq!(
+            pins,
+            vec![ResolvedEsPin {
+                iface: "bond1".into(),
+                vni: 101,
+                mac: [2, 0, 0, 0, 0, 0x0c],
+            }]
+        );
+        assert!(pins_for(pinned(&[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_a_pin_without_one_carrier_or_twice() {
+        for (pins, want) in [
+            (vec![(102, "02:00:00:00:00:0c")], "found 0"),
+            (vec![(100, "01:00:5e:00:00:01")], "unicast"),
+            (vec![(100, "00:00:00:00:00:00")], "unicast"),
+            (vec![(100, "nope")], "mac"),
+            (
+                vec![(100, "02:00:00:00:00:0c"), (100, "02:00:00:00:00:0c")],
+                "pinned twice",
+            ),
+        ] {
+            let e = format!("{:#}", pins_for(pinned(&pins)).expect_err("refused"));
+            assert!(e.contains(want), "{pins:?}: {e}");
+        }
+        let segments = [pinned(&[(100, "02:00:00:00:00:0c")])];
+        let ports = resolve_segments(
+            &segments,
+            &[port("bond0", 100, Some(ESI)), port("bond2", 100, Some(ESI))],
+            Some(VTEP),
+        )
+        .unwrap();
+        let e = format!(
+            "{:#}",
+            resolve_pins(&segments, &ports).expect_err("ambiguous")
+        );
+        assert!(e.contains("found 2"), "{e}");
+    }
+
+    #[test]
+    fn a_pin_parses_from_toml() {
+        let seg: EthernetSegmentCfg = toml::from_str(
+            r#"
+            esi = "03:02:00:5e:00:00:01:00:00:01"
+            [[mac]]
+            vni = 100
+            mac = "02:00:00:00:00:0c"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(seg.macs.len(), 1);
+        assert!(
+            toml::from_str::<EthernetSegmentCfg>(
+                r#"
+                esi = "03:02:00:5e:00:00:01:00:00:01"
+                [[mac]]
+                vni = 100
+                mac = "02:00:00:00:00:0c"
+                port = "bond0"
+                "#
+            )
+            .is_err(),
+            "unknown pin field"
+        );
     }
 
     fn port<'a>(name: &'a str, vni: u32, esi: Option<&'a str>) -> Attachment<'a> {

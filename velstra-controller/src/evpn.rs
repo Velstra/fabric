@@ -58,6 +58,7 @@
 //! as everything else; `topology::derive_configs` turns them into each attached
 //! host's designated-forwarder and split-horizon state.
 
+pub mod aliasing;
 pub mod mh;
 
 use std::{

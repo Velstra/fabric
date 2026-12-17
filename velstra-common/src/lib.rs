@@ -30,6 +30,7 @@
 //!   control-plane crate turns this on; the eBPF crate does not need it.
 #![cfg_attr(not(test), no_std)]
 
+mod alias;
 mod cgnat;
 mod cidr;
 mod config;
@@ -63,6 +64,10 @@ mod tcp_packet;
 mod tcp_state;
 mod telemetry;
 
+pub use alias::{
+    AliasSet, MAC_ALIAS_ENTRIES, MAX_ALIAS_PES, NO_ALIAS, alias_flow, alias_index, alias_pick,
+    mix32,
+};
 pub use cgnat::CgnatLayout;
 pub use cidr::{Cidr4, Cidr6, CidrError, mask_v4, mask_v6, parse_cidr_v4, parse_cidr_v6};
 pub use config::{ConfigFlags, GlobalConfig, SourceValidation};

@@ -595,6 +595,7 @@ message NodeConfig {
   // EVPN multihoming (RFC 7432 §8): the Ethernet Segments this host attaches
   // to. An interface names one by `InterfaceAssignment.esi`.
   repeated EthernetSegment ethernet_segments = 27;
+  repeated MacAlias mac_aliases = 28; // EVPN aliasing: unicast load sharing
 }
 
 // One EVPN Ethernet Segment this host attaches to, with the designated-forwarder
@@ -603,6 +604,32 @@ message EthernetSegment {
   string esi = 1;                   // ten colon-separated hex octets
   repeated string peers = 2;        // the other VTEPs on the segment (IPv4)
   repeated uint32 non_df_vnis = 3;  // VNIs another VTEP is the DF for
+  // MACs behind this segment that are delivered to the local attachment of
+  // their VNI, whatever the kernel bridge has learned (EVPN aliasing).
+  repeated EsMac macs = 4;
+}
+
+// A MAC pinned to an Ethernet Segment's local attachment.
+message EsMac {
+  uint32 vni = 1;
+  string mac = 2;
+}
+
+// EVPN aliasing: the PEs of an all-active Ethernet Segment that a remote MAC
+// is reachable through. Known unicast toward it is shared across them per
+// flow; the MacRoute with the same (vni, mac) stays the fallback and must name
+// one of the peers.
+message MacAlias {
+  uint32 vni = 1;
+  string mac = 2;
+  repeated AliasPeer peers = 3; // 2 to 4 PEs
+  string out_iface = 4;         // underlay egress interface
+}
+
+// One PE of a MacAlias.
+message AliasPeer {
+  string remote_vtep = 1; // the PE's VTEP underlay IPv4 (outer destination)
+  string via_mac = 2;     // next-hop MAC on the underlay toward it
 }
 
 // Encapsulation format for the overlay.
