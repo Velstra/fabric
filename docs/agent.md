@@ -51,6 +51,8 @@ The agent logs how many state entries it judged and how many connections it ende
 
 To import Wren routes, configure `--wren-socket PATH --wren-routes`. Static routes take precedence. Unresolved gateways are retried; on-link and IPv6 learned routes use the kernel.
 
+A route forwards in XDP only when its out-interface has nothing to do on the way out. An XDP redirect hands the frame to the out-interface's driver, so that interface's TC egress hook never sees it. If the out-interface carries the hook, the route is left to the kernel's routing table instead, and the packet goes through the hook. That covers masquerade or SNAT, an MSS clamp, outbound rules, a stateful zone, `egress_default_drop`, NPTv6 and `--egress`. Such a route still takes its prefix from any less specific XDP route, so the kernel needs a route of its own for it. A connected subnet, or a route Wren installed with its kernel backend, is enough. The agent logs which out-interfaces it leaves to the kernel.
+
 ## Controller connection
 
 Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints and configure `--tls-ca`, `--tls-cert` and `--tls-key`. The agent retains the last-applied config while reconnecting.
