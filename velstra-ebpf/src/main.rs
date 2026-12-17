@@ -4568,7 +4568,8 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
             s.proto,
             s.has_port_forward != 0,
         )? {
-            SynProxyStep::Done(action) => return Ok(action),
+            SynProxyStep::Answered => return Ok(xdp_action::XDP_TX),
+            SynProxyStep::Dropped => return Ok(xdp_action::XDP_DROP),
             SynProxyStep::Opened => {
                 ttl = unsafe { *ptr_at::<u8>(ctx, O_IP_TTL)? };
                 ip_checksum = u16::from_be_bytes(unsafe { *ptr_at::<[u8; 2]>(ctx, O_IP_CSUM)? });
@@ -6958,6 +6959,14 @@ fn write_tcp_u32(ctx: &XdpContext, offset: usize, old: u32, new: u32) -> Result<
 }
 
 /// What [`try_synproxy`] did with a segment.
+///
+/// Every variant is a bare tag, so `Result<SynProxyStep, ()>` is one word that
+/// each return path writes whole. It used to carry the XDP action in
+/// `Done(u32)`: a tag plus a payload register only the `Done` paths wrote,
+/// which LLVM was free to copy before testing the tag. The verifier refuses
+/// any read of a register no path has written ("R3 !read_ok"), and
+/// `velstra_forward` built with the nightly-2025-06-15 frontend and LLVM 21's
+/// bpf-linker did exactly that.
 enum SynProxyStep {
     /// Forward it through the ordinary path: not a proxied segment, or one
     /// whose TCP sequence fields were translated in place.
@@ -6967,8 +6976,10 @@ enum SynProxyStep {
     /// length and checksum — so the stages after the proxy must read it from
     /// the packet, not from the copy taken before.
     Opened,
-    /// Answered or dropped here.
-    Done(u32),
+    /// Answered here: the reply leaves through the ingress port (`XDP_TX`).
+    Answered,
+    /// Dropped here.
+    Dropped,
 }
 
 /// C15 **SYN proxy**. See [`SynProxyStep`] for the outcomes.
@@ -7107,7 +7118,7 @@ fn synproxy_client(
         let plan = plan_syn_ack(src_addr, dst_addr, src_port, dst_port, seq, cookie, cfg.mss);
         write_synth(ctx, plan, dst_addr, src_addr, dst_port, src_port, true)?;
         bump(Counter::SynproxyChallenged);
-        return Ok(SynProxyStep::Done(xdp_action::XDP_TX));
+        return Ok(SynProxyStep::Answered);
     }
 
     let key = syn_flow_key(src_addr, src_port, service_port);
@@ -7116,7 +7127,7 @@ fn synproxy_client(
             // The server has not answered yet, so there is no sequence space to
             // translate into. Dropping is right: TCP retransmits, and by then
             // the splice is done. Forwarding untranslated would corrupt it.
-            return Ok(SynProxyStep::Done(xdp_action::XDP_DROP));
+            return Ok(SynProxyStep::Dropped);
         }
         let translated = translate_to_server(ack, flow.delta);
         write_tcp_u32(ctx, O_TCP_ACK, ack, translated)?;
@@ -7126,14 +7137,14 @@ fn synproxy_client(
     // No state: this must be the ACK that completes the handshake we faked.
     if flags & tcp_flags::ACK == 0 || flags & tcp_flags::SYN != 0 {
         bump(Counter::SynproxyRejected);
-        return Ok(SynProxyStep::Done(xdp_action::XDP_DROP));
+        return Ok(SynProxyStep::Dropped);
     }
     let cookie = ack.wrapping_sub(1);
     let Some(mss) = check_cookie(
         secret, src_addr, dst_addr, src_port, dst_port, epoch, cookie,
     ) else {
         bump(Counter::SynproxyRejected);
-        return Ok(SynProxyStep::Done(xdp_action::XDP_DROP));
+        return Ok(SynProxyStep::Dropped);
     };
 
     // The client is real. Open the connection to the server by turning this very
@@ -7158,7 +7169,7 @@ fn synproxy_client(
         // another packet may already own; transactional recovery is separate.
         bump(Counter::FirewallStateWriteFailed);
         bump(Counter::SynproxyRejected);
-        return Ok(SynProxyStep::Done(xdp_action::XDP_DROP));
+        return Ok(SynProxyStep::Dropped);
     }
     let plan = plan_server_syn(src_addr, dst_addr, src_port, dst_port, client_isn, mss);
     write_synth(ctx, plan, src_addr, dst_addr, src_port, dst_port, false)?;
@@ -7215,11 +7226,11 @@ fn synproxy_server(
         .failed()
         {
             bump(Counter::FirewallStateWriteFailed);
-            return Ok(SynProxyStep::Done(xdp_action::XDP_DROP));
+            return Ok(SynProxyStep::Dropped);
         }
         let plan = plan_server_ack(src_addr, dst_addr, src_port, dst_port, seq, flow.client_isn);
         write_synth(ctx, plan, dst_addr, src_addr, dst_port, src_port, true)?;
-        return Ok(SynProxyStep::Done(xdp_action::XDP_TX));
+        return Ok(SynProxyStep::Answered);
     }
 
     if flow.is_spliced() {

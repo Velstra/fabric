@@ -4,6 +4,20 @@
 
 ### Fixed
 
+- **`velstra_forward` loads again when built with Velstra Sentinel's
+  toolchain.** Since the ICMP Fragmentation Needed change (#31), the object
+  that Sentinel compiles (its nightly-2025-06-15 frontend and LLVM 21
+  bpf-linker) was refused by the kernel verifier on 6.12 and 6.18 with
+  "R3 !read_ok". The SYN proxy's outcome carried the XDP action as the
+  payload of `SynProxyStep::Done(u32)`. Only the paths that returned `Done`
+  wrote that payload register, and LLVM copied it before testing the tag.
+  The verifier refuses any read of a register no path has written. The
+  outcome is now a bare tag (`Answered` and `Dropped` replace `Done`), so
+  every path writes all of it. This repository's own toolchain allocated the
+  registers differently, so its load check passed. A new CI job,
+  `appliance-verifier` (`tests/appliance-verifier.sh`), runs Sentinel's
+  verifier check on this tree in a 6.12 VM.
+
 - **A reload ends the established connections the new policy no longer admits
   (#79).** A stateful zone judges a connection by its rules only on the
   opening packet; later packets pass on the tracked state. A `reload` that took
