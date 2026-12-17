@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-17
+
 ### Fixed
 
 - **`velstra_forward` loads again when built with Velstra Sentinel's
