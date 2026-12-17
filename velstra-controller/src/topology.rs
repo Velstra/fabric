@@ -46,7 +46,7 @@ use velstra_orchestrator::{
 };
 use velstra_proto::NodeConfig;
 
-use crate::evpn::EvpnLearned;
+use crate::evpn::{EvpnLearned, aliasing};
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -571,10 +571,14 @@ fn append_es_entries(
             .into_iter()
             .filter(|vni| mh.is_some_and(|m| m.is_non_df(&esi, *vni, me)))
             .collect();
+        let macs = mh
+            .map(|m| aliasing::segment_pins(host, topo, m, &esi))
+            .unwrap_or_default();
         file.ethernet_segments.push(EthernetSegmentCfg {
             esi: velstra_config::fmt_esi(&esi),
             peers,
             non_df_vnis,
+            macs,
         });
     }
 }
@@ -930,6 +934,10 @@ fn append_evpn_entries(file: &mut FileConfig, host: &Host, topo: &Topology, evpn
                     fmt_mac(mac),
                 ),
             }
+        } else if aliasing::pinned_here(host, topo, evpn.mh(), vni, mac) {
+            // EVPN aliasing: this host is one of the PEs of the MAC's
+            // all-active segment and delivers it to its own attachment
+            // (`append_es_entries` pins it there), not to the advertising PE.
         } else {
             file.mac_routes.push(MacRouteCfg {
                 vni,
@@ -938,6 +946,19 @@ fn append_evpn_entries(file: &mut FileConfig, host: &Host, topo: &Topology, evpn
                 via_mac: fmt_mac(remote.underlay_mac),
                 out_iface: host.underlay_iface.clone(),
             });
+            // EVPN aliasing: share the MAC's unicast across every PE of its
+            // all-active segment; the route above stays the fallback.
+            if let Some(alias) = aliasing::alias_for(host, topo, evpn.mh(), vni, mac, vtep) {
+                if file.mac_aliases.len() < velstra_common::MAC_ALIAS_ENTRIES as usize {
+                    file.mac_aliases.push(alias);
+                } else if file.mac_aliases.len() == velstra_common::MAC_ALIAS_ENTRIES as usize {
+                    log::warn!(
+                        "host {}: more than {} aliased MACs; the rest go to their advertising PE",
+                        host.id,
+                        velstra_common::MAC_ALIAS_ENTRIES
+                    );
+                }
+            }
         }
         // A bound IP additionally gets neighbour suppression. A v4 IP also gets
         // L3 `OVERLAY_FDB` forwarding; a v6 IP is programmable as an `ND_TABLE`
@@ -1531,6 +1552,260 @@ mod tests {
         let bond0 = rt.es_ports.iter().find(|p| p.iface == "bond0").unwrap();
         assert!(bond0.non_df);
         assert_eq!(bond0.peers, [[10, 10, 0, 2], [10, 10, 0, 9]]);
+    }
+
+    /// h1 and h2 attach a CE to one segment in vni 5000; h3 is a host with
+    /// an ordinary port; h4 to h6 are fabric hosts without ports.
+    const ALIAS_TOPOLOGY: &str = r#"
+        [[host]]
+        id = "h1"
+        vtep = "10.10.0.1"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:11"
+        [[host]]
+        id = "h2"
+        vtep = "10.10.0.2"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:22"
+        [[host]]
+        id = "h3"
+        vtep = "10.10.0.3"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:33"
+        [[host]]
+        id = "h4"
+        vtep = "10.10.0.4"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:44"
+        [[host]]
+        id = "h5"
+        vtep = "10.10.0.5"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:55"
+        [[host]]
+        id = "h6"
+        vtep = "10.10.0.6"
+        underlay_iface = "eth0"
+        underlay_mac = "02:00:00:00:00:66"
+        [[network]]
+        vni = 5000
+        name = "blue"
+        subnet = "192.168.100.0/24"
+        [[port]]
+        network = 5000
+        host = "h1"
+        tap = "bond0"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5000
+        host = "h2"
+        tap = "bond0"
+        esi = "03:02:00:5e:00:00:01:00:00:01"
+        [[port]]
+        network = 5000
+        host = "h3"
+        tap = "tapA"
+    "#;
+    const CE_MAC: &str = "02:00:00:00:00:0c";
+    const ALIAS_ESI: &str = "03:02:00:5e:00:00:01:00:00:01";
+
+    /// Derive every host from [`ALIAS_TOPOLOGY`] with the CE's MAC advertised
+    /// by `routed`, bound to the segment, and the segment's alias set given by
+    /// `alias` (`vteps mode`), then check the agent accepts each result.
+    fn derive_aliased(alias: &str, routed: &str) -> HashMap<String, NodeConfig> {
+        derive_aliased_with("", alias, routed)
+    }
+
+    /// [`derive_aliased`] with `extra` appended to [`ALIAS_TOPOLOGY`].
+    fn derive_aliased_with(extra: &str, alias: &str, routed: &str) -> HashMap<String, NodeConfig> {
+        use crate::evpn::{EvpnLearned, parse_evpn_event};
+
+        let topo_text = format!("{ALIAS_TOPOLOGY}\n{extra}");
+        let topo = build(&toml::from_str(&topo_text).unwrap()).unwrap();
+        let mut learned = EvpnLearned::default();
+        for line in [
+            format!("+ evpn vni 5000 mac {CE_MAC} vtep {routed}"),
+            format!("+ evpn mac-es vni 5000 mac {CE_MAC} esi {ALIAS_ESI}"),
+            format!("+ evpn alias {ALIAS_ESI} vni 5000 vteps {alias}"),
+        ] {
+            learned.apply(&parse_evpn_event(&line).expect(&line));
+        }
+        let cfg = derive_configs(&topo, Some(&learned)).expect("derive never fails on the feed");
+        for (host, node) in &cfg {
+            velstra_config::runtime_from_proto(node)
+                .unwrap_or_else(|e| panic!("{host}: the agent refuses it: {e:#}"));
+        }
+        cfg
+    }
+
+    fn alias_vteps(cfg: &NodeConfig) -> Option<Vec<String>> {
+        assert!(cfg.mac_aliases.len() <= 1);
+        cfg.mac_aliases
+            .first()
+            .map(|a| a.peers.iter().map(|p| p.remote_vtep.clone()).collect())
+    }
+
+    fn routes_to(cfg: &NodeConfig) -> Vec<String> {
+        cfg.mac_routes
+            .iter()
+            .filter(|r| r.mac == CE_MAC)
+            .map(|r| r.remote_vtep.clone())
+            .collect()
+    }
+
+    fn pins(cfg: &NodeConfig) -> Vec<(u32, String)> {
+        cfg.ethernet_segments
+            .iter()
+            .flat_map(|s| s.macs.iter().map(|m| (m.vni, m.mac.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn an_all_active_set_aliases_remote_hosts_and_pins_its_own_pes() {
+        let cfg = derive_aliased("10.10.0.1,10.10.0.2 mode all-active", "10.10.0.1");
+        // A host off the segment keeps the route and shares across both PEs.
+        assert_eq!(routes_to(&cfg["h3"]), ["10.10.0.1"]);
+        assert_eq!(alias_vteps(&cfg["h3"]).unwrap(), ["10.10.0.1", "10.10.0.2"]);
+        let alias = &cfg["h3"].mac_aliases[0];
+        assert_eq!(alias.peers[1].via_mac, "02:00:00:00:00:22");
+        assert_eq!(alias.out_iface, "eth0");
+        // Both PEs deliver the MAC to their attachment, not over the overlay.
+        for pe in ["h1", "h2"] {
+            assert!(routes_to(&cfg[pe]).is_empty(), "{pe}");
+            assert_eq!(alias_vteps(&cfg[pe]), None, "{pe}");
+            assert_eq!(pins(&cfg[pe]), [(5000, CE_MAC.to_string())], "{pe}");
+        }
+        assert!(pins(&cfg["h3"]).is_empty());
+    }
+
+    #[test]
+    fn a_single_active_set_is_not_shared_or_pinned() {
+        let cfg = derive_aliased("10.10.0.1,10.10.0.2 mode single-active", "10.10.0.1");
+        assert_eq!(routes_to(&cfg["h3"]), ["10.10.0.1"]);
+        assert_eq!(alias_vteps(&cfg["h3"]), None);
+        assert_eq!(routes_to(&cfg["h2"]), ["10.10.0.1"]);
+        assert!(pins(&cfg["h2"]).is_empty());
+    }
+
+    #[test]
+    fn a_route_to_a_pe_outside_the_set_keeps_that_pe() {
+        let cfg = derive_aliased("10.10.0.1,10.10.0.2 mode all-active", "10.10.0.4");
+        assert_eq!(routes_to(&cfg["h3"]), ["10.10.0.4"]);
+        assert_eq!(alias_vteps(&cfg["h3"]), None, "the feed is between updates");
+    }
+
+    #[test]
+    fn only_known_ipv4_fabric_hosts_are_shared_to() {
+        // 10.10.0.9 is outside the fabric (no next-hop MAC), fd00::9 is IPv6:
+        // one PE is left, which is nothing to share.
+        let cfg = derive_aliased("10.10.0.1,10.10.0.9,fd00::9 mode all-active", "10.10.0.1");
+        assert_eq!(routes_to(&cfg["h3"]), ["10.10.0.1"]);
+        assert_eq!(alias_vteps(&cfg["h3"]), None);
+        let cfg = derive_aliased(
+            "10.10.0.1,10.10.0.2,10.10.0.9,fd00::9 mode all-active",
+            "10.10.0.2",
+        );
+        assert_eq!(alias_vteps(&cfg["h3"]).unwrap(), ["10.10.0.1", "10.10.0.2"]);
+    }
+
+    /// A `bond0` port of `host` on the segment in VNI 5000.
+    fn segment_port(host: &str) -> String {
+        format!(
+            "[[port]]\nnetwork = 5000\nhost = \"{host}\"\ntap = \"bond0\"\nesi = \"{ALIAS_ESI}\"\n"
+        )
+    }
+
+    #[test]
+    fn a_wide_set_is_cut_to_four_keeping_the_routed_pe() {
+        let extra: String = ["h4", "h5", "h6"].map(segment_port).concat();
+        let cfg = derive_aliased_with(
+            &extra,
+            "10.10.0.1,10.10.0.2,10.10.0.4,10.10.0.5,10.10.0.6 mode all-active",
+            "10.10.0.6",
+        );
+        assert_eq!(
+            alias_vteps(&cfg["h3"]).unwrap(),
+            ["10.10.0.1", "10.10.0.2", "10.10.0.4", "10.10.0.6"]
+        );
+    }
+
+    #[test]
+    fn a_pe_in_the_set_without_an_attachment_shares_across_the_others() {
+        // h4 is in the set (a PE outside this topology's ports, say), but has
+        // no attachment to pin to: it shares across the other PEs instead.
+        let cfg = derive_aliased("10.10.0.1,10.10.0.2,10.10.0.4 mode all-active", "10.10.0.1");
+        assert_eq!(routes_to(&cfg["h4"]), ["10.10.0.1"]);
+        assert_eq!(alias_vteps(&cfg["h4"]).unwrap(), ["10.10.0.1", "10.10.0.2"]);
+        assert!(pins(&cfg["h4"]).is_empty());
+        // Nor does anyone share to h4: it could not deliver what it got.
+        assert_eq!(alias_vteps(&cfg["h3"]).unwrap(), ["10.10.0.1", "10.10.0.2"]);
+    }
+
+    #[test]
+    fn a_pe_that_cannot_pin_is_shared_to_only_as_the_advertising_pe() {
+        // h1 attaches twice in vni 5000, so it gets no pin and its bridge
+        // decides where an aliased frame goes: possibly back to the underlay.
+        // The advertising PE gets the MAC's traffic without aliasing anyway.
+        let second = "[[port]]\nnetwork = 5000\nhost = \"h1\"\ntap = \"bond1\"\nesi = \"03:02:00:5e:00:00:01:00:00:01\"\n";
+        let set = "10.10.0.1,10.10.0.2 mode all-active";
+        let cfg = derive_aliased_with(second, set, "10.10.0.2");
+        assert!(pins(&cfg["h1"]).is_empty());
+        assert_eq!(routes_to(&cfg["h3"]), ["10.10.0.2"]);
+        assert_eq!(alias_vteps(&cfg["h3"]), None, "h1 is left out, h2 alone");
+        let cfg = derive_aliased_with(second, set, "10.10.0.1");
+        assert_eq!(
+            alias_vteps(&cfg["h3"]).unwrap(),
+            ["10.10.0.1", "10.10.0.2"],
+            "h1 advertises the MAC, so it stays"
+        );
+    }
+
+    #[test]
+    fn a_set_down_to_one_remote_pe_is_not_shared() {
+        // From h2's view only h1 is left once h2 itself is excluded; h2 pins.
+        // From h3's view the set is h1 alone after h2 left it.
+        let cfg = derive_aliased("10.10.0.1 mode all-active", "10.10.0.1");
+        assert_eq!(alias_vteps(&cfg["h3"]), None);
+        assert_eq!(routes_to(&cfg["h2"]), ["10.10.0.1"], "h2 is not in the set");
+        assert!(pins(&cfg["h2"]).is_empty());
+    }
+
+    #[test]
+    fn a_hostile_feed_never_fails_the_derive() {
+        use crate::evpn::{EvpnLearned, parse_evpn_event};
+
+        // h1 attaches twice in vni 5000 to the segment, so a pin would be
+        // ambiguous; the feed binds a multicast MAC to the segment and names
+        // PEs the agent could not reach (an unknown one, an IPv6 one). The
+        // parser already refuses unusable addresses.
+        let topo_text = format!(
+            "{ALIAS_TOPOLOGY}\n[[port]]\nnetwork = 5000\nhost = \"h1\"\ntap = \"bond1\"\nesi = \"{ALIAS_ESI}\"\n"
+        );
+        let topo = build(&toml::from_str(&topo_text).unwrap()).unwrap();
+        let mut learned = EvpnLearned::default();
+        for line in [
+            format!("+ evpn vni 5000 mac {CE_MAC} vtep 10.10.0.2"),
+            format!("+ evpn mac-es vni 5000 mac {CE_MAC} esi {ALIAS_ESI}"),
+            "+ evpn vni 5000 mac 01:00:5e:00:00:01 vtep 10.10.0.2".to_string(),
+            format!("+ evpn mac-es vni 5000 mac 01:00:5e:00:00:01 esi {ALIAS_ESI}"),
+            format!(
+                "+ evpn alias {ALIAS_ESI} vni 5000 vteps 10.10.0.1,10.10.0.2,10.10.0.9,fd00::9 mode all-active"
+            ),
+        ] {
+            learned.apply(&parse_evpn_event(&line).expect(&line));
+        }
+        let cfg = derive_configs(&topo, Some(&learned)).expect("derive never fails on the feed");
+        for (host, node) in &cfg {
+            velstra_config::runtime_from_proto(node)
+                .unwrap_or_else(|e| panic!("{host}: the agent refuses it: {e:#}"));
+        }
+        assert!(pins(&cfg["h1"]).is_empty(), "two attachments: no pin");
+        assert_eq!(routes_to(&cfg["h1"]), ["10.10.0.2"]);
+        assert_eq!(alias_vteps(&cfg["h3"]), None, "h1 cannot pin, h2 is alone");
+        assert!(
+            cfg["h3"].mac_aliases.iter().all(|a| a.mac == CE_MAC),
+            "no alias for a multicast MAC"
+        );
     }
 
     #[test]

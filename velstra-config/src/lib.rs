@@ -6,10 +6,12 @@
 //! of the agent binary lets the controller load and serve the *same* config
 //! format without duplicating the schema or the validation rules.
 
+mod alias;
 mod config;
 mod proto_convert;
 mod segment;
 
+pub use alias::{AliasPeerCfg, MacAliasCfg, ResolvedAliasPeer, ResolvedMacAlias};
 pub use config::{
     ActionName, BackendCfg, ConntrackConfig, EncapName, FileConfig, FloodVtepCfg, ForwardMode,
     HaConfig, InterfaceFile, IrbRouteCfg, MacRouteCfg, Nd6Cfg, NeighborCfg, Npt66Cfg, OverlayCfg,
@@ -23,4 +25,6 @@ pub use config::{
     TunnelCfg, load_file,
 };
 pub use proto_convert::{file_config_from_proto, file_config_to_proto, runtime_from_proto};
-pub use segment::{EthernetSegmentCfg, ResolvedEsPort, fmt_esi, parse_esi};
+pub use segment::{
+    EsMacCfg, EthernetSegmentCfg, ResolvedEsPin, ResolvedEsPort, fmt_esi, parse_esi,
+};

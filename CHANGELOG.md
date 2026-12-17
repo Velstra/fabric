@@ -98,9 +98,22 @@
   (`es_df_filtered`); the DF's deliveries count in `es_bum_delivered`. Local
   traffic and unicast are never filtered. Decapsulation hands the source VTEP
   to the filter through XDP metadata and the packet mark, so the underlay
-  interface and the attachment must share a kernel bridge. SRv6 hosts and
-  unicast load sharing (aliasing) are not supported yet; see
-  [EVPN multihoming](docs/overlay.md#evpn-multihoming).
+  interface and the attachment must share a kernel bridge. SRv6 hosts are
+  not supported yet; see [EVPN multihoming](docs/overlay.md#evpn-multihoming).
+  Unicast load sharing follows in the aliasing entry below.
+
+- **EVPN aliasing: unicast load sharing across an all-active segment (#81).**
+  The controller combines Wren's `mac-es` and `alias` lines. A host outside
+  the segment gets a `[[mac_alias]]` next to the MAC's `[[mac_route]]`: two to
+  four PEs that reach the MAC. The datapath sends each inner flow to one of
+  them by rendezvous hashing (`MAC_ALIAS`, counted in `overlay_aliased`), so a
+  withdrawn PE moves only its own flows, and every fragment of a datagram
+  takes the same PE. Each PE in the set pins the MAC to
+  its own attachment (`[[ethernet_segment.mac]]`, programmed into
+  `LOCAL_PORTS`). Otherwise its bridge, which learned the MAC on the underlay
+  port from the CE's flooded traffic, would send the aliased frames back to
+  the underlay. SRv6 hosts take no part; see
+  [Aliasing](docs/overlay.md#aliasing).
 
 ### Changed
 

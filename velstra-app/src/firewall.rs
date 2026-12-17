@@ -26,22 +26,22 @@ use clap::ValueEnum;
 use log::warn;
 use tokio::sync::Mutex;
 use velstra_common::{
-    Action, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, CgnatLayout,
-    Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet, FlowKey,
-    FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS, MacFdbKey, NdKey,
-    Npt66, OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
-    PortalClientKey, PortalGate, PortalSeenKey, RateBucket, RouteEntry, ScopedAddr, ScopedAddr6,
-    ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
-    ScopedSrcPortKey6, ServiceKey, ServiceValue, Srv6Config, Srv6Endpoint, Srv6FloodSet,
-    Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey, TunnelEndpoint,
-    TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
+    Action, AliasSet, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING,
+    CgnatLayout, Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet,
+    FlowKey, FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS,
+    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6,
+    PortBinding, PortFwd, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, RouteEntry,
+    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
+    ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, Srv6Config, Srv6Endpoint,
+    Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey,
+    TunnelEndpoint, TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
 };
 use velstra_config::{
-    PolicyConfig, PortIdentity, ResolvedEsPort, ResolvedFloodVtep, ResolvedInterface,
-    ResolvedIrbRoute, ResolvedMacRoute, ResolvedNd6, ResolvedNeighbor, ResolvedNpt66,
-    ResolvedPortForward, ResolvedRoute, ResolvedService, ResolvedSrv6, ResolvedSrv6Flood,
-    ResolvedSrv6IrbRoute, ResolvedSrv6LocalSid, ResolvedSrv6Route, ResolvedSynProxy,
-    ResolvedTunnel, RuntimeConfig,
+    PolicyConfig, PortIdentity, ResolvedEsPin, ResolvedEsPort, ResolvedFloodVtep,
+    ResolvedInterface, ResolvedIrbRoute, ResolvedMacAlias, ResolvedMacRoute, ResolvedNd6,
+    ResolvedNeighbor, ResolvedNpt66, ResolvedPortForward, ResolvedRoute, ResolvedService,
+    ResolvedSrv6, ResolvedSrv6Flood, ResolvedSrv6IrbRoute, ResolvedSrv6LocalSid, ResolvedSrv6Route,
+    ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
 };
 
 mod segment;
@@ -3754,6 +3754,11 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
         for mr in &old.mac_routes {
             let _ = peers.remove(&mr.remote_vtep_ip);
         }
+        for alias in &old.mac_aliases {
+            for peer in &alias.peers {
+                let _ = peers.remove(&peer.remote_vtep_ip);
+            }
+        }
         for r in &old.irb_routes {
             let _ = peers.remove(&r.remote_vtep_ip);
         }
@@ -3928,6 +3933,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
                 o.underlay_mtu,
             )
             .with_es_tagging(!cfg.es_ports.is_empty())
+            .with_aliasing(!cfg.mac_aliases.is_empty())
         }
         None => OverlayConfig::DISABLED,
     };
@@ -4151,7 +4157,7 @@ fn apply_config_quiesced(
     )?;
     program_masquerade(ebpf, &cfg.interfaces, &prepared.ipv4)?;
     program_mss_clamp(ebpf, &cfg.interfaces)?;
-    program_port_bindings(ebpf, &cfg.interfaces)?;
+    program_port_bindings(ebpf, &cfg.interfaces, &cfg.es_pins)?;
     program_port_limits(ebpf, &cfg.interfaces)?;
     program_es_ports(ebpf, &cfg.es_ports)?;
     program_mac_rules(ebpf, &cfg.policies)?;
@@ -4162,6 +4168,7 @@ fn apply_config_quiesced(
         prepared.overlay,
         &cfg.tunnels,
         &cfg.mac_routes,
+        &cfg.mac_aliases,
         &cfg.irb_routes,
         &cfg.neighbors,
         &cfg.nd_neighbors,
@@ -5148,10 +5155,30 @@ where
 /// skipped with a warning rather than failing the whole apply: the rest of the
 /// policy is still worth installing, and a port that does not exist cannot be
 /// spoofed from.
-fn program_port_bindings(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+/// `LOCAL_PORTS` contents: the port bindings, then every EVPN segment pin
+/// (`[[ethernet_segment.mac]]`) whose `(vni, mac)` no binding claims. A
+/// controller-bound port is the more specific statement, so it wins.
+fn merge_local_destinations(
+    bindings: Vec<(LocalMacKey, u32)>,
+    pins: Vec<(LocalMacKey, u32)>,
+) -> Vec<(LocalMacKey, u32)> {
+    let mut local = bindings;
+    for (key, index) in pins {
+        if !local.iter().any(|(bound, _)| *bound == key) {
+            local.push((key, index));
+        }
+    }
+    local
+}
+
+fn program_port_bindings(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    es_pins: &[ResolvedEsPin],
+) -> Result<()> {
     // Program known local destinations independently of traffic learning. An
     // idle guest must remain reachable after this agent replaces its maps.
-    let local: Vec<_> = interfaces
+    let bindings: Vec<(LocalMacKey, u32)> = interfaces
         .iter()
         .filter_map(|interface| {
             let mac = interface.binding.as_ref()?.mac?;
@@ -5162,6 +5189,28 @@ fn program_port_bindings(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> R
             Some((LocalMacKey::new(interface.vni, mac), index))
         })
         .collect();
+    // A pin's interface is an `[[interface]]` on the segment. While it is
+    // absent the pin waits: the config-interface reconcile (every 2 s) attaches
+    // the interface when it appears and re-runs this. Meanwhile the CE is not
+    // reachable through this PE at all, and the frames other hosts alias here
+    // for it are lost, which is why it is a warning.
+    let pins: Vec<(LocalMacKey, u32)> = es_pins
+        .iter()
+        .filter_map(|pin| match if_nametoindex(&pin.iface) {
+            Ok(index) => Some((LocalMacKey::new(pin.vni, pin.mac), index)),
+            Err(_) => {
+                warn!(
+                    "ethernet_segment pin vni {} mac {}: interface {} not present yet; \
+                     traffic aliased to this PE for it is lost until it appears",
+                    pin.vni,
+                    pin.mac.map(|b| format!("{b:02x}")).join(":"),
+                    pin.iface
+                );
+                None
+            }
+        })
+        .collect();
+    let local = merge_local_destinations(bindings, pins);
     {
         let mut ports: HashMap<_, LocalMacKey, u32> = HashMap::try_from(
             ebpf.map_mut("LOCAL_PORTS")
@@ -5606,6 +5655,36 @@ fn pool_reply_policy(
     agreed.unwrap_or(0)
 }
 
+/// The `MAC_ALIAS` entries for `aliases`: one [`AliasSet`] per aliased MAC,
+/// its PEs in configured order. An alias whose egress interface is not present
+/// yet is deferred, like a MAC route's; traffic then goes to the MAC route.
+fn prepare_mac_aliases(aliases: &[ResolvedMacAlias]) -> Vec<(MacFdbKey, AliasSet)> {
+    aliases
+        .iter()
+        .filter_map(|a| {
+            let Ok(ifindex) = if_nametoindex(&a.out_iface) else {
+                log::debug!(
+                    "mac_alias egress {} not present yet; deferring its alias set",
+                    a.out_iface
+                );
+                return None;
+            };
+            alias_entry(a, ifindex)
+        })
+        .collect()
+}
+
+/// One aliased MAC as `MAC_ALIAS` holds it, out of `ifindex`.
+fn alias_entry(alias: &ResolvedMacAlias, ifindex: u32) -> Option<(MacFdbKey, AliasSet)> {
+    let eps: Vec<TunnelEndpoint> = alias
+        .peers
+        .iter()
+        .map(|p| TunnelEndpoint::new(ifindex, p.remote_vtep_ip, p.outer_dst_mac))
+        .collect();
+    let set = AliasSet::new(&eps)?;
+    Some((MacFdbKey::new(alias.vni, alias.mac), set))
+}
+
 /// Program the Phase 4 overlay maps: `OVERLAY_CONFIG` (this host's VTEP, a single
 /// entry), `OVERLAY_FDB` (`(vni, inner dst)` → remote endpoint), the B1
 /// `MAC_FDB` (`(vni, inner dst MAC)` → remote endpoint, consulted first for L2
@@ -5624,6 +5703,7 @@ fn program_overlay(
     config: OverlayConfig,
     tunnels: &[ResolvedTunnel],
     mac_routes: &[ResolvedMacRoute],
+    mac_aliases: &[ResolvedMacAlias],
     irb_routes: &[ResolvedIrbRoute],
     neighbors: &[ResolvedNeighbor],
     nd_neighbors: &[ResolvedNd6],
@@ -5662,6 +5742,23 @@ fn program_overlay(
             nd.insert(NdKey::new(n.vni, n.ip), ArpEntry::new(n.mac), 0)
                 .context("inserting ND neighbour")?;
         }
+    }
+
+    // EVPN aliasing: drop the sets no longer listed before MAC_FDB is written,
+    // and write the current ones after it (below). A hash-map update replaces
+    // a set whole, so the data plane sees the old set or the new one, and a
+    // miss falls back to the MAC_FDB entry. Dropped even when nothing else is
+    // left to program, so the last alias of a reconfigure does not linger.
+    let prepared_alias = prepare_mac_aliases(mac_aliases);
+    {
+        let mut alias_map: HashMap<_, MacFdbKey, AliasSet> = HashMap::try_from(
+            ebpf.map_mut("MAC_ALIAS")
+                .ok_or_else(|| anyhow!("MAC_ALIAS map missing"))?,
+        )?;
+        drop_unlisted(
+            &mut alias_map,
+            &prepared_alias.iter().map(|(key, _)| *key).collect(),
+        )?;
     }
 
     if tunnels.is_empty()
@@ -5874,6 +5971,14 @@ fn program_overlay(
                 .insert(m.remote_vtep_ip, 1, 0)
                 .context("inserting trusted VTEP peer (mac route)")?;
         }
+        // Aliasing sends to every PE of the set, and each answers.
+        for alias in mac_aliases {
+            for peer in &alias.peers {
+                peers
+                    .insert(peer.remote_vtep_ip, 1, 0)
+                    .context("inserting trusted VTEP peer (mac alias)")?;
+            }
+        }
         // B7: an IRB route's remote VTEP is where the routed reply comes back
         // from, so it must be an authorized decap source as well.
         for r in irb_routes {
@@ -5904,6 +6009,13 @@ fn program_overlay(
             .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
             .context("registering overlay redirect device (mac route)")?;
     }
+    for (_, set) in &prepared_alias {
+        for endpoint in &set.eps[..set.count as usize] {
+            tx_ports
+                .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+                .context("registering overlay redirect device (mac alias)")?;
+        }
+    }
     for (_, endpoint) in &prepared_irb {
         tx_ports
             .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
@@ -5917,6 +6029,19 @@ fn program_overlay(
                 .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
                 .context("registering overlay redirect device (flood vtep)")?;
         }
+    }
+
+    // EVPN aliasing last: after the MAC_FDB entries it falls back to, and after
+    // its PEs are trusted (VTEP_PEERS) and its egress is in TX_PORTS, so no live
+    // set ever names a peer or device the data plane cannot use yet.
+    let mut alias_map: HashMap<_, MacFdbKey, AliasSet> = HashMap::try_from(
+        ebpf.map_mut("MAC_ALIAS")
+            .ok_or_else(|| anyhow!("MAC_ALIAS map missing"))?,
+    )?;
+    for (key, set) in &prepared_alias {
+        alias_map
+            .insert(key, set, 0)
+            .context("inserting MAC_ALIAS entry")?;
     }
 
     Ok(())
@@ -7025,6 +7150,49 @@ mod tests {
             HashSet::from([SynProxyKey::tcp(7, 443), SynProxyKey::server_side(443)])
         );
         assert!(entries.iter().all(|(_, v)| v.mss == 1400));
+    }
+
+    fn resolved_alias(vteps: &[[u8; 4]]) -> ResolvedMacAlias {
+        ResolvedMacAlias {
+            vni: 5000,
+            mac: [2, 0, 0, 0, 0, 0x0c],
+            out_iface: "uplink0".into(),
+            peers: vteps
+                .iter()
+                .map(|v| velstra_config::ResolvedAliasPeer {
+                    remote_vtep_ip: *v,
+                    outer_dst_mac: [2, 0, 0, 0, 1, v[3]],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_alias_becomes_one_set_keyed_like_its_mac_route() {
+        let (key, set) =
+            alias_entry(&resolved_alias(&[[10, 30, 0, 1], [10, 30, 0, 2]]), 9).unwrap();
+        assert_eq!(key, MacFdbKey::new(5000, [2, 0, 0, 0, 0, 0x0c]));
+        assert_eq!(set.count, 2);
+        assert_eq!(
+            set.eps[1],
+            TunnelEndpoint::new(9, [10, 30, 0, 2], [2, 0, 0, 0, 1, 2])
+        );
+        assert_eq!(set.eps[2], TunnelEndpoint::new(0, [0; 4], [0; 6]));
+        // One PE is no set; the resolver refuses it, and so does this.
+        assert!(alias_entry(&resolved_alias(&[[10, 30, 0, 1]]), 9).is_none());
+    }
+
+    #[test]
+    fn a_port_binding_wins_over_a_segment_pin_for_the_same_mac() {
+        let mac = [2, 0, 0, 0, 0, 0x0c];
+        let bound = LocalMacKey::new(5000, mac);
+        let pinned_only = LocalMacKey::new(5000, [2, 0, 0, 0, 0, 0x0d]);
+        let local = merge_local_destinations(vec![(bound, 3)], vec![(bound, 7), (pinned_only, 7)]);
+        assert_eq!(local, vec![(bound, 3), (pinned_only, 7)]);
+        assert_eq!(
+            merge_local_destinations(Vec::new(), vec![(bound, 7)]),
+            vec![(bound, 7)]
+        );
     }
 
     #[test]

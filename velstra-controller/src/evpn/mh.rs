@@ -404,6 +404,20 @@ impl MhLearned {
         peers.chain(ads).chain(aliases).collect()
     }
 
+    /// Every `(vni, mac)` the feed binds to a segment, with that segment.
+    pub fn mac_segments(&self) -> impl Iterator<Item = (u32, [u8; 6], Esi)> + '_ {
+        self.mac_es.iter().map(|((vni, mac), esi)| (*vni, *mac, *esi))
+    }
+
+    /// The segment a MAC lives behind and that segment's alias set in the
+    /// MAC's VNI, when the feed has both: the PEs a remote host may share the
+    /// MAC's unicast across (RFC 7432 §8.4). `None` for a single-homed MAC.
+    pub fn mac_alias(&self, vni: u32, mac: [u8; 6]) -> Option<(Esi, &LearnedAlias)> {
+        let esi = *self.mac_es.get(&(vni, mac))?;
+        let alias = self.aliases.get(&(esi, vni))?;
+        Some((esi, alias))
+    }
+
     /// Whether the PE `me` must keep BUM traffic from the overlay off `esi` in
     /// `vni` because another PE is its designated forwarder.
     ///
@@ -720,6 +734,28 @@ mod tests {
                 vni: 10100
             }
         );
+    }
+
+    #[test]
+    fn a_mac_has_an_alias_set_only_with_its_segment_and_the_set_in_its_vni() {
+        let mac = [2, 0, 0x5e, 0, 1, 1];
+        let mut mh = learned(&[&format!(
+            "+ evpn alias {ESI} vni 10100 vteps 10.0.0.2,10.0.0.1 mode all-active"
+        )]);
+        assert_eq!(mh.mac_alias(10100, mac), None, "no mac-es binding yet");
+        mh.apply(
+            &parse(&format!(
+                "+ evpn mac-es vni 10100 mac 02:00:5e:00:01:01 esi {ESI}"
+            ))
+            .unwrap(),
+        );
+        let (seg, alias) = mh.mac_alias(10100, mac).expect("bound and aliased");
+        assert_eq!(seg, esi(ESI));
+        assert_eq!(alias.vteps, vec![ip("10.0.0.1"), ip("10.0.0.2")]);
+        assert!(!alias.single_active);
+        assert_eq!(mh.mac_alias(10101, mac), None, "another VNI");
+        mh.apply(&parse(&format!("- evpn alias {ESI} vni 10100")).unwrap());
+        assert_eq!(mh.mac_alias(10100, mac), None, "the set is gone");
     }
 
     #[test]

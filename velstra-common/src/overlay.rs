@@ -133,6 +133,12 @@ impl OverlayConfig {
         self.enabled & Self::ACTIVE != 0
     }
 
+    /// The `enabled` bit set when this host holds EVPN alias sets
+    /// (`MAC_ALIAS`): known unicast toward a multihomed MAC is then shared
+    /// across the PEs of its segment (see [`crate::alias_pick`]). Off, the
+    /// map is never read.
+    pub const ALIAS: u8 = 4;
+
     /// Whether decapsulated frames carry their source VTEP ([`Self::TAG_ES`]).
     #[inline]
     pub const fn tags_es(&self) -> bool {
@@ -146,6 +152,23 @@ impl OverlayConfig {
             self.enabled | Self::TAG_ES
         } else {
             self.enabled & !Self::TAG_ES
+        };
+        Self { enabled, ..self }
+    }
+
+    /// Whether known unicast is shared across alias sets ([`Self::ALIAS`]).
+    #[inline]
+    pub const fn aliases(&self) -> bool {
+        self.enabled & Self::ALIAS != 0
+    }
+
+    /// This config with alias load sharing switched on or off.
+    #[inline]
+    pub const fn with_aliasing(self, on: bool) -> Self {
+        let enabled = if on {
+            self.enabled | Self::ALIAS
+        } else {
+            self.enabled & !Self::ALIAS
         };
         Self { enabled, ..self }
     }
@@ -956,6 +979,21 @@ pub fn plan_na_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_alias_bit_is_independent_of_the_others() {
+        let on = OverlayConfig::new([10, 0, 0, 1], [2, 0, 0, 0, 0, 1], 4789, 0, 1500)
+            .with_es_tagging(true)
+            .with_aliasing(true);
+        assert!(on.is_enabled() && on.tags_es() && on.aliases());
+        assert_eq!(
+            on.enabled,
+            OverlayConfig::ACTIVE | OverlayConfig::TAG_ES | OverlayConfig::ALIAS
+        );
+        let off = on.with_aliasing(false);
+        assert!(off.is_enabled() && off.tags_es() && !off.aliases());
+        assert!(!OverlayConfig::DISABLED.aliases());
+    }
     use crate::ip_proto;
 
     const LOCAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];

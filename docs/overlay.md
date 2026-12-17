@@ -154,7 +154,7 @@ Limits:
 - The packet mark of decapsulated frames is set on hosts with segments, which matters only to other mark users on such a host. A non-DF drop also requires the mark to be a configured VTEP, so a mark set by something else cannot drop local traffic.
 - A driver without XDP metadata support leaves frames untagged; they are delivered.
 - The hooks are not pinned. While the agent is down, the segment receives duplicates.
-- Unicast load sharing across the PEs of a segment (aliasing, RFC 7432 §8.4) is not implemented: unicast to a host behind a segment goes to the PE it was learned behind.
+- Unicast is shared across the PEs of a segment only as [aliasing](#aliasing) describes; elsewhere it goes to the PE the MAC was learned behind.
 
 ```sh
 sudo ./tests/e2e/run.sh evpn_multihoming
@@ -168,3 +168,69 @@ The scenario connects two PEs to one CE, a single-homed host to the non-DF, and 
 | The CE floods into the non-DF | the non-DF replicates every frame (`bum_replicated`), the remote receives them, the DF counts them in `es_split_horizon` and delivers none |
 | The CE floods into the DF | the DF replicates every frame, the non-DF counts them in `es_split_horizon`, not `es_df_filtered` |
 | The single-homed host floods | the CE receives the frames through the non-DF, which filters none of them; the DF refuses the overlay copy |
+
+### Aliasing
+
+A MAC behind an all-active segment can be reached through any of the segment's PEs. Aliasing (RFC 7432 §8.4) shares the unicast traffic to it across them, one PE per inner flow, instead of sending all of it to the PE the MAC was learned behind.
+
+The controller derives it from Wren's `monitor evpn` feed: `mac-es` places a MAC behind a segment, `alias` names the PEs that reach the segment in the MAC's VNI. For such a MAC:
+
+- A PE in the set with exactly one port on the segment in that VNI gets no route for the MAC. It pins the MAC to that port with an `[[ethernet_segment.mac]]` instead, so traffic aliased to it is delivered to its own attachment.
+- Any other host keeps its `[[mac_route]]` to the advertising PE and gets a `[[mac_alias]]` next to it, listing up to four PEs: the advertising one and the pinning PEs with the lowest addresses. Only IPv4 VXLAN or Geneve fabric hosts qualify, since a next hop needs a known underlay MAC. Fewer than two leave nothing to share, and no alias is derived. A single-active set is never shared.
+
+The pin matters because each PE bridges its underlay port with its attachment. The CE's flooded traffic arrives at every other PE through the overlay, so their bridges learn the CE's MAC on the underlay port. A frame aliased to such a PE and left to its bridge would go back out the port it arrived on and be lost. The pin puts the MAC in `LOCAL_PORTS`, where decapsulation delivers it straight to the attachment. A controller-bound port with the same MAC and VNI takes precedence over a pin.
+
+A node configuration can state both directly:
+
+```toml
+# On a host that sends to the CE:
+[[mac_route]]
+vni = 5000
+mac = "02:00:00:00:00:c1"
+remote_vtep = "10.10.0.1"
+via_mac = "02:00:00:00:01:01"
+out_iface = "uplink0"
+
+[[mac_alias]]
+vni = 5000
+mac = "02:00:00:00:00:c1"   # needs a [[mac_route]] for the same VNI and MAC
+out_iface = "uplink0"        # the [[mac_route]]'s out_iface
+peers = [                   # 2 to 4 PEs; one of them is the route's remote_vtep, with its via_mac
+  { remote_vtep = "10.10.0.1", via_mac = "02:00:00:00:01:01" },
+  { remote_vtep = "10.10.0.2", via_mac = "02:00:00:00:01:02" },
+]
+
+# On each PE of the segment:
+[[ethernet_segment]]
+esi = "03:02:00:5e:00:00:01:00:00:01"
+peers = ["10.10.0.2"]
+
+[[ethernet_segment.mac]]
+vni = 5000                  # exactly one interface on this segment carries the VNI
+mac = "02:00:00:00:00:c1"
+```
+
+The agent writes each alias as one `MAC_ALIAS` entry, keyed like `MAC_FDB` and only after the `MAC_FDB` entry it falls back to. On encapsulation, a `MAC_FDB` hit whose key is also in `MAC_ALIAS` picks one of the set's PEs by rendezvous hashing over the inner flow (addresses, protocol and ports), weighted per PE, highest weight wins. Every packet of a flow goes to the same PE. Only the first fragment of a datagram carries the ports, so a fragment is hashed by its addresses and protocol alone: every fragment of a datagram takes the same PE. Removing a PE moves only that PE's flows; the others keep theirs. Each aliased packet counts in `overlay_aliased`. A set of fewer than two or more than four entries, or a missing alias, uses the `MAC_FDB` entry. The aliasing bit in `OVERLAY_CONFIG` is set only when the configuration has aliases, so a host without any never looks the map up.
+
+Limits:
+
+- SRv6 hosts take no part. Aliasing works only between IPv4 VTEPs.
+- Only inner IPv4 traffic, which XDP encapsulates per flow, is shared. Other frames to the MAC are not.
+- Wren withdraws a failed PE from `alias`, and the next derive drops it from the set. Until that update arrives, flows hashed to that PE are lost, as unicast to a failed advertising PE is without aliasing.
+- A PE that attaches to a segment through more than one port in the same VNI, or is not a fabric host, cannot pin the MAC. Traffic is shared to it only when it is the advertising PE.
+- A pin waits for its interface. While the attachment is absent, the agent logs a warning, and traffic aliased to that PE for the MAC is lost. The interface reconcile, every 2 s, picks the attachment up when it appears, at its new ifindex. The CE is not reachable through that PE during the gap anyway.
+
+```sh
+sudo ./tests/e2e/run.sh evpn_aliasing
+```
+
+The scenario connects an ingress VTEP with one client, two PEs and one CE whose two links share a MAC, as a bond's do. The PEs bridge their underlay port with their attachment. Before the phases, the CE floods through PE1, so PE2's bridge learns the CE's MAC on its underlay port:
+
+| Phase | Must hold |
+|---|---|
+| 32 UDP flows, one packet each | `overlay_aliased` rises by exactly 32 on the ingress, both PEs decapsulate some, and the CE receives all 32, including PE2's share |
+| One flow, 10 packets | all 10 are decapsulated by one PE, none by the other |
+| 8 datagrams of 3000 bytes, each in 3 fragments | each datagram's 3 frames reach the CE on one link and none on the other |
+| PE2's attachment is deleted and recreated | PE2 warns that its pin waits; afterwards PE2's share reaches the CE on the new attachment |
+| PE2 reloads without its pin | PE2 still receives its share, and none of it reaches the CE |
+| The ingress reloads without the alias | `overlay_aliased` stays unchanged, PE2 gets nothing, PE1 gets all 32 and the CE receives them |

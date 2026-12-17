@@ -90,30 +90,31 @@ use telemetry::{
     port_rule_present, port_rule_winner,
 };
 use velstra_common::{
-    ARP_REPLY, ARP_REQUEST, Action, ArpEntry, ArpKey, Backend, CgnatLayout, ConfigFlags, Counter,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, FirewallKey, FirewallState, FloodSet, FlowKey,
-    FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_PREPEND,
+    ARP_REPLY, ARP_REQUEST, Action, AliasSet, ArpEntry, ArpKey, Backend, CgnatLayout, ConfigFlags,
+    Counter, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, FirewallKey, FirewallState, FloodSet,
+    FlowKey, FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_PREPEND,
     ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE, ICMPV6_NEIGHBOR_SOLICIT, IrbEndpoint, IrbRewrite,
-    LocalMac, LocalMacKey, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS, MacFdbKey,
-    ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig, PORT_ENFORCE_MAC,
-    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY,
-    PORT_RULE_V6_ONLY, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
-    PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry, SRV6_L2_OUTER_LEN,
-    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation, Srv6Config,
-    Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts, SynFlow,
-    SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict,
-    admit_established_egress_reply, blocklist_refuses_egress, blocklist_refuses_ingress,
-    build_encap, build_srv6_encap, check_cookie, csum_replace_u32, decide, decide_egress,
-    decode_vni, epoch_of, ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp,
-    icmp_checksum, icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused,
-    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, legacy_napt_seed, lpm_key_addr,
-    make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches, napt_claim,
-    napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
-    plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply, plan_nat, plan_server_ack,
-    plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst, select_backend, session_hash,
-    stateful_verdict, tcp_flags, translate_to_client, translate_to_server,
-    unaddressed_uplink_drops, v6_source_is_v4_mapped, write_encap, write_srv6_encap,
+    LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS,
+    MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig,
+    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY,
+    PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding,
+    PortFwd, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry,
+    SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac,
+    ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation,
+    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts,
+    SynFlow, SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS,
+    Verdict, admit_established_egress_reply, alias_flow, alias_index, blocklist_refuses_egress,
+    blocklist_refuses_ingress, build_encap, build_srv6_encap, check_cookie, csum_replace_u32,
+    decide, decide_egress, decode_vni, epoch_of, ethertype_passes_unfiltered,
+    gate_admits_unauthenticated, icmp, icmp_checksum, icmp_type_probe, icmpv6_link_control,
+    ip_proto, ipv4_options_refused, ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport,
+    legacy_napt_seed, lpm_key_addr, make_cookie, masquerade_commit, mss_clamp_csum_operands,
+    napt_binding_matches, napt_claim, napt_find_existing, napt_port, napt_seed, napt_slot,
+    nat_lifetime, plan_arp_reply, plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply,
+    plan_nat, plan_server_ack, plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst,
+    select_backend, session_hash, stateful_verdict, tcp_flags, translate_to_client,
+    translate_to_server, unaddressed_uplink_drops, v6_source_is_v4_mapped, write_encap,
+    write_srv6_encap,
 };
 
 /// Absolute CLOCK_BOOTTIME deadline, shared with the persistent TC guard. Zero
@@ -991,6 +992,14 @@ static OVERLAY_FDB: LpmTrie<TunnelKey, TunnelEndpoint> = LpmTrie::with_max_entri
 /// overlay bridges by destination MAC; a miss falls through to the L3 path.
 #[map]
 static MAC_FDB: HashMap<MacFdbKey, TunnelEndpoint> = HashMap::with_max_entries(8192, 0);
+
+/// EVPN aliasing: the PEs a `(vni, MAC)` behind an all-active Ethernet Segment
+/// is reachable through ([`AliasSet`]), next to its `MAC_FDB` entry toward the
+/// PE that advertised it. A `MAC_FDB` hit with an entry here goes to the PE
+/// [`alias_index`] picks for the inner flow; a miss keeps the `MAC_FDB` one.
+/// Only read when the overlay config has [`OverlayConfig::aliases`].
+#[map]
+static MAC_ALIAS: HashMap<MacFdbKey, AliasSet> = HashMap::with_max_entries(MAC_ALIAS_ENTRIES, 0);
 
 /// B7 **symmetric IRB** routing table: an LPM trie keyed by the *ingress* segment
 /// plus an inner-destination prefix → the [`IrbEndpoint`] that says which remote
@@ -6215,7 +6224,22 @@ fn try_encap(
         None => {
             // B1: a true L2 overlay bridges by the inner destination MAC. Try the
             // MAC FDB first; on a miss fall through to the L3 (inner-IP) FDB.
-            let ep = match unsafe { MAC_FDB.get(&MacFdbKey::new(vni, inner_dst_mac)) } {
+            let fdb_key = MacFdbKey::new(vni, inner_dst_mac);
+            let ep = match unsafe { MAC_FDB.get(&fdb_key) } {
+                Some(ep) if ocfg.aliases() => {
+                    // A fragment hashes without its ports (`alias_flow`), so
+                    // every fragment of a datagram takes the same PE.
+                    let fragment = unsafe { *ptr_at::<[u8; 2]>(ctx, O_IP_FRAG)? };
+                    let flow = alias_flow(
+                        src_addr,
+                        dst_addr,
+                        src_port,
+                        dst_port,
+                        proto,
+                        u16::from_be_bytes(fragment),
+                    );
+                    aliased_endpoint(&fdb_key, *ep, flow)
+                }
                 Some(ep) => *ep,
                 None => {
                     // Longest-prefix match on `(vni, inner dst)`: one entry can
@@ -6329,6 +6353,29 @@ fn try_encap(
     // Redirect onto the underlay; an absent devmap entry aborts (the control
     // plane mirrors every overlay egress ifindex into `TX_PORTS`).
     Ok(Some(ha_redirect(out_ifindex)))
+}
+
+/// EVPN aliasing: the endpoint for a `MAC_FDB` hit on a host with aliasing
+/// on. With a [`MAC_ALIAS`] set for `key`, the PE [`alias_index`] picks for
+/// `flow` ([`alias_flow`]); otherwise `fdb`, the PE that advertised the MAC.
+///
+/// The flow includes the inner destination, so a CE that routes for many
+/// destinations spreads by destination too. Every path yields a whole
+/// endpoint: no `Option` payload is left unwritten.
+#[inline(always)]
+fn aliased_endpoint(key: &MacFdbKey, fdb: TunnelEndpoint, flow: u32) -> TunnelEndpoint {
+    let Some(set) = (unsafe { MAC_ALIAS.get(key) }) else {
+        return fdb;
+    };
+    let ep = match alias_index(set, flow) {
+        0 => set.eps[0],
+        1 => set.eps[1],
+        2 => set.eps[2],
+        3 => set.eps[3],
+        _ => return fdb,
+    };
+    bump(Counter::OverlayAliased);
+    ep
 }
 
 /// Phase 3 load balancer. Looks the packet's `(dst, dport, proto)` up in
