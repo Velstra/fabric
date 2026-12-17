@@ -6224,8 +6224,7 @@ fn try_encap(
         None => {
             // B1: a true L2 overlay bridges by the inner destination MAC. Try the
             // MAC FDB first; on a miss fall through to the L3 (inner-IP) FDB.
-            let fdb_key = MacFdbKey::new(vni, inner_dst_mac);
-            let ep = match unsafe { MAC_FDB.get(&fdb_key) } {
+            let ep = match unsafe { MAC_FDB.get(&MacFdbKey::new(vni, inner_dst_mac)) } {
                 Some(ep) if ocfg.aliases() => {
                     // A fragment hashes without its ports (`alias_flow`), so
                     // every fragment of a datagram takes the same PE.
@@ -6238,7 +6237,7 @@ fn try_encap(
                         proto,
                         u16::from_be_bytes(fragment),
                     );
-                    aliased_endpoint(&fdb_key, *ep, flow)
+                    *aliased_endpoint(vni, inner_dst_mac, ep, flow)
                 }
                 Some(ep) => *ep,
                 None => {
@@ -6356,22 +6355,28 @@ fn try_encap(
 }
 
 /// EVPN aliasing: the endpoint for a `MAC_FDB` hit on a host with aliasing
-/// on. With a [`MAC_ALIAS`] set for `key`, the PE [`alias_index`] picks for
+/// on. With a [`MAC_ALIAS`] set for `(vni, mac)`, the PE [`alias_index`] picks for
 /// `flow` ([`alias_flow`]); otherwise `fdb`, the PE that advertised the MAC.
 ///
 /// The flow includes the inner destination, so a CE that routes for many
-/// destinations spreads by destination too. Every path yields a whole
-/// endpoint: no `Option` payload is left unwritten.
+/// destinations spreads by destination too. Every path yields an endpoint: no
+/// `Option` payload is left unwritten. It returns a reference into the map
+/// value rather than a copy: `encap_phase`'s frame sits on the
+/// `velstra_forward` -> `encap_phase` -> `ha_redirect` chain, which must stay
+/// within the verifier's 512-byte combined stack, and a second endpoint copy
+/// pushed it over with Sentinel's toolchain.
 #[inline(always)]
-fn aliased_endpoint(key: &MacFdbKey, fdb: TunnelEndpoint, flow: u32) -> TunnelEndpoint {
-    let Some(set) = (unsafe { MAC_ALIAS.get(key) }) else {
+fn aliased_endpoint(vni: u32, mac: [u8; 6], fdb: &TunnelEndpoint, flow: u32) -> &TunnelEndpoint {
+    // A key of its own rather than the MAC_FDB lookup's: keeping that one
+    // alive across both lookups cost `encap_phase` stack it does not have.
+    let Some(set) = (unsafe { MAC_ALIAS.get(&MacFdbKey::new(vni, mac)) }) else {
         return fdb;
     };
     let ep = match alias_index(set, flow) {
-        0 => set.eps[0],
-        1 => set.eps[1],
-        2 => set.eps[2],
-        3 => set.eps[3],
+        0 => &set.eps[0],
+        1 => &set.eps[1],
+        2 => &set.eps[2],
+        3 => &set.eps[3],
         _ => return fdb,
     };
     bump(Counter::OverlayAliased);

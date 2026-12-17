@@ -406,7 +406,9 @@ impl MhLearned {
 
     /// Every `(vni, mac)` the feed binds to a segment, with that segment.
     pub fn mac_segments(&self) -> impl Iterator<Item = (u32, [u8; 6], Esi)> + '_ {
-        self.mac_es.iter().map(|((vni, mac), esi)| (*vni, *mac, *esi))
+        self.mac_es
+            .iter()
+            .map(|((vni, mac), esi)| (*vni, *mac, *esi))
     }
 
     /// The segment a MAC lives behind and that segment's alias set in the
