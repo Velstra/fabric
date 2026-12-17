@@ -6,6 +6,7 @@ Choose the check that answers your question. Use a disposable Linux host for pri
 |---|---|---|
 | Does the node config parse? | `./target/release/velstra validate examples/rules.toml` | Resolved policy printed, exit 0; no interfaces touched. |
 | Will this kernel accept the object? | `sudo ./tests/e2e/loadcheck.sh` | The real eBPF verifier accepts the programs. |
+| Will the object load as Velstra Sentinel builds it? | `./tests/appliance-verifier.sh 6-12` | Sentinel's own verifier check accepts this tree, compiled with Sentinel's toolchain, in a 6.12 VM (Nix with flakes and `/dev/kvm`; `6-18` builds the appliance kernel). |
 | Does a policy affect traffic? | `sudo ./tests/e2e/run.sh fw_pass fw_icmp` | The namespace cases compare allowed traffic and the expected ICMP drop. |
 | Did both overlay endpoints process a frame? | `sudo ./tests/e2e/run.sh srv6_roundtrip` | Sender encapsulation and receiver decapsulation counters advance. |
 | Does the CNI create a controller-managed port? | `sudo ./tests/e2e/cni-controller.sh` | CNI, the controller and the node agent agree on the allocated port and interface. |

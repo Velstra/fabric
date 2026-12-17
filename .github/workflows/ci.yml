@@ -238,6 +238,40 @@ jobs:
       - name: IPv4 handoff faults and stateful packet regression (root)
         run: sudo env "PATH=$PATH" python3 -B tests/v4_state_handoff_probe.py --binary ./target/release/velstra
 
+  # The same verifier, over the object as Velstra Sentinel builds it. Sentinel
+  # compiles this source with its own pinned toolchain (an older nightly
+  # frontend, its nixpkgs bpf-linker, another LLVM), and the verifier judges
+  # registers, which the two toolchains allocate differently: a222fa3 loaded
+  # here and was refused there ("R3 !read_ok" in velstra_forward) until
+  # Sentinel's pin moved. tests/appliance-verifier.sh runs Sentinel's own
+  # ebpf-verifier check with this tree as its fabric input, in a VM. 6.12 only:
+  # 6.18 is the appliance's own kernel, which no public cache holds, and it is
+  # the toolchain that differs here, not the kernel.
+  appliance-verifier:
+    name: ebpf verifier, Sentinel's build (6.12 VM)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          enable_kvm: true
+      - name: Require real KVM access
+        run: test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
+      - name: Sentinel's ebpf-verifier-6-12 over this tree
+        env:
+          VERIFIER_OUT: ${{ runner.temp }}/appliance-verifier
+        run: ./tests/appliance-verifier.sh 6-12
+      - name: Keep the receipt and the verifier log
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: appliance-verifier-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/appliance-verifier
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Build the three container images from the binaries the `build` job produced
   # and push them to GHCR. A main-branch integration is NOT a release. Only a
   # deliberate version tag may publish, after every verification lane succeeds.
