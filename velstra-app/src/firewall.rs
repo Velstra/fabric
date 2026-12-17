@@ -1041,6 +1041,7 @@ impl Firewall {
             &ReaderQuiescence::Unattached,
             &plan,
             &mut tries,
+            &egress_interfaces(cfg, ifaces, egress),
         )?;
 
         // Verify every program this start loads before any of them is used, on
@@ -2368,6 +2369,7 @@ impl Firewall {
         let mut host_still_current = true;
         let update = (|| -> Result<HashSet<MappingKey>> {
             self.sync_egress_attachments(&merged)?;
+            let egress_hooked = egress_interfaces(&merged, &self.egress_candidates(&merged), true);
             apply_config_quiesced(
                 &mut self.ebpf,
                 &merged,
@@ -2377,6 +2379,7 @@ impl Firewall {
                 &quiesced,
                 &plan,
                 &mut self.tries,
+                &egress_hooked,
             )?;
             let retained = self.reapply_runtime_mappings(&merged, &prepared.ipv4)?;
             // Other map writers also resolve Linux names. If a link/address
@@ -2393,6 +2396,8 @@ impl Firewall {
                 let rollback = (|| -> Result<()> {
                     self.sync_egress_attachments(&previous)?;
                     let previous_plan = PolicyPlan::new(&self.ebpf, &previous, &previous_host)?;
+                    let egress_hooked =
+                        egress_interfaces(&previous, &self.egress_candidates(&previous), true);
                     apply_config_quiesced(
                         &mut self.ebpf,
                         &previous,
@@ -2402,6 +2407,7 @@ impl Firewall {
                         &quiesced,
                         &previous_plan,
                         &mut self.tries,
+                        &egress_hooked,
                     )?;
                     self.restore_port_forward_snapshot(&forwards)?;
                     let blocks: Vec<String> = self
@@ -4040,7 +4046,9 @@ impl ReaderQuiescence {
 /// `old` is the configuration whose entries are to be removed, with the host
 /// facts it was written with: its `dst-local` rules were written as one
 /// entry per address that host held then, and only those exact entries can be
-/// found again to remove.
+/// found again to remove. `egress_hooked` names the interfaces carrying the
+/// TC egress hook; a route out one of them is left to the kernel
+/// ([`route_flags`]).
 #[allow(clippy::too_many_arguments)]
 fn apply_config_quiesced(
     ebpf: &mut Ebpf,
@@ -4051,6 +4059,7 @@ fn apply_config_quiesced(
     quiesced: &ReaderQuiescence,
     plan: &PolicyPlan,
     written: &mut crate::policy_tries::PolicyTries,
+    egress_hooked: &[String],
 ) -> Result<()> {
     let _timing = timing::Span::start(timing::Phase::MapApply);
     // The writers below see only concrete rules; the symbolic configuration
@@ -4132,7 +4141,7 @@ fn apply_config_quiesced(
 
     program_policies(ebpf, &cfg.policies, plan, written)?;
     program_interfaces(ebpf, &cfg.interfaces)?;
-    program_routes(ebpf, &cfg.routes)?;
+    program_routes(ebpf, &cfg.routes, egress_hooked)?;
     program_services(ebpf, &cfg.services, &cfg.interfaces, &prepared.ipv4)?;
     program_port_forwards(ebpf, &cfg.port_forwards, &cfg.interfaces, &prepared.ipv4)?;
     let policy_ids: Vec<PolicyId> = cfg.policies.iter().map(|p| p.id).collect();
@@ -6133,8 +6142,13 @@ struct PreparedRoute {
 
 /// Program the Phase 2 forwarding maps: `ROUTES` (the FIB) and `TX_PORTS` (the
 /// redirect devmap). No-op when there are no routes, so a firewall-only
-/// deployment never pays for it.
-fn program_routes(ebpf: &mut Ebpf, routes: &[ResolvedRoute]) -> Result<()> {
+/// deployment never pays for it. A route out one of `egress_hooked` is left
+/// to the kernel ([`route_flags`]).
+fn program_routes(
+    ebpf: &mut Ebpf,
+    routes: &[ResolvedRoute],
+    egress_hooked: &[String],
+) -> Result<()> {
     if routes.is_empty() {
         return Ok(());
     }
@@ -6148,7 +6162,7 @@ fn program_routes(ebpf: &mut Ebpf, routes: &[ResolvedRoute]) -> Result<()> {
     // reconcile re-runs once the interface appears.
     let prepared: Vec<PreparedRoute> = routes
         .iter()
-        .filter_map(|r| match prepare_route(r) {
+        .filter_map(|r| match prepare_route(r, egress_hooked) {
             Ok(p) => Some(p),
             Err(e) => {
                 log::debug!(
@@ -6161,6 +6175,21 @@ fn program_routes(ebpf: &mut Ebpf, routes: &[ResolvedRoute]) -> Result<()> {
         .collect();
     if prepared.is_empty() {
         return Ok(());
+    }
+    let mut to_kernel: Vec<&str> = routes
+        .iter()
+        .filter(|r| route_flags(r, egress_hooked) & RouteEntry::KERNEL != 0)
+        .map(|r| r.out_iface.as_str())
+        .collect();
+    to_kernel.sort_unstable();
+    to_kernel.dedup();
+    if !to_kernel.is_empty() {
+        log::info!(
+            "routes out {} are left to the kernel's routing table: those interfaces carry \
+             the egress hook (rules, connection state, NAT, MSS clamp), which an XDP \
+             redirect would skip",
+            to_kernel.join(", ")
+        );
     }
 
     {
@@ -6185,7 +6214,7 @@ fn program_routes(ebpf: &mut Ebpf, routes: &[ResolvedRoute]) -> Result<()> {
         ebpf.map_mut("TX_PORTS")
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
-    for route in &prepared {
+    for route in prepared.iter().filter(|r| !r.entry.left_to_kernel()) {
         // Index the devmap by ifindex so the data plane can redirect with the
         // ifindex it already has from the route entry.
         tx_ports
@@ -6196,9 +6225,26 @@ fn program_routes(ebpf: &mut Ebpf, routes: &[ResolvedRoute]) -> Result<()> {
     Ok(())
 }
 
+/// The [`RouteEntry`] flags a route is programmed with.
+///
+/// A route out an interface that carries the TC egress hook (`egress_hooked`,
+/// see [`egress_interfaces`]) is marked [`RouteEntry::KERNEL`]: an XDP redirect
+/// would hand the frame to that interface's driver and the hook would never
+/// see it, which skips its egress rules, the stateful record a reply needs,
+/// masquerade/SNAT and the MSS clamp. The kernel routes such a packet instead,
+/// through the hook. Interfaces with nothing to do on the way out keep the
+/// fast path.
+fn route_flags(route: &ResolvedRoute, egress_hooked: &[String]) -> u16 {
+    if egress_hooked.contains(&route.out_iface) {
+        route.flags | RouteEntry::KERNEL
+    } else {
+        route.flags
+    }
+}
+
 /// Resolve a [`ResolvedRoute`]'s egress interface to an ifindex (and, if needed,
 /// its MAC) and build the kernel [`RouteEntry`].
-fn prepare_route(route: &ResolvedRoute) -> Result<PreparedRoute> {
+fn prepare_route(route: &ResolvedRoute, egress_hooked: &[String]) -> Result<PreparedRoute> {
     let ifindex = if_nametoindex(&route.out_iface)?;
     let src_mac = match route.src_mac {
         Some(mac) => mac,
@@ -6209,7 +6255,12 @@ fn prepare_route(route: &ResolvedRoute) -> Result<PreparedRoute> {
         policy: route.policy,
         prefix,
         data,
-        entry: RouteEntry::new(ifindex, src_mac, route.dst_mac, route.flags),
+        entry: RouteEntry::new(
+            ifindex,
+            src_mac,
+            route.dst_mac,
+            route_flags(route, egress_hooked),
+        ),
     })
 }
 
@@ -7839,6 +7890,48 @@ mod tests {
         let replacement = parity(&interfaces);
         assert_ne!(replacement["lan0"].ifindex, initial["lan0"].ifindex);
         assert!(replacement["lan0"].prefixes.is_empty());
+    }
+
+    #[test]
+    fn a_route_out_an_interface_with_egress_work_is_left_to_the_kernel() {
+        // An XDP redirect never reaches the out-interface's TC egress hook, so a
+        // route onto such an interface must not take it: here a masquerade
+        // uplink, a stateful zone, an interface named by `--egress`, and one
+        // with nothing to do on the way out, which keeps the fast path.
+        let route = |out: &str, mode: &str| {
+            serde_json::json!({"dest": "10.9.0.0/16", "out_iface": out,
+                               "via_mac": "02:00:00:00:00:01", "mode": mode})
+        };
+        let cfg = serde_json::from_value::<velstra_config::FileConfig>(serde_json::json!({
+            "policy": [{"id": 1, "default_action": "pass", "stateful": true}],
+            "interface": [
+                {"name": "wan0", "policy": 0, "masquerade": true},
+                {"name": "dmz0", "policy": 1},
+                {"name": "lan0", "policy": 0}
+            ],
+            "route": [route("wan0", "route"), route("dmz0", "switch"),
+                      route("lan0", "route"), route("tap0", "route"),
+                      route("lan1", "switch")]
+        }))
+        .unwrap()
+        .resolve()
+        .unwrap();
+        let hooked = egress_interfaces(&cfg, &["tap0".to_string()], true);
+        let flags: Vec<(&str, u16)> = cfg
+            .routes
+            .iter()
+            .map(|r| (r.out_iface.as_str(), route_flags(r, &hooked)))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("wan0", RouteEntry::DECREMENT_TTL | RouteEntry::KERNEL),
+                ("dmz0", RouteEntry::KERNEL),
+                ("lan0", RouteEntry::DECREMENT_TTL),
+                ("tap0", RouteEntry::DECREMENT_TTL | RouteEntry::KERNEL),
+                ("lan1", 0),
+            ]
+        );
     }
 
     #[test]

@@ -5,6 +5,11 @@
 #       --iface eth0 --config examples/router.toml   # root
 #
 # Forwarding is opt-in: with no [[route]] blocks, Velstra is a pure firewall.
+#
+# A route forwards in XDP only when its out_iface has no egress work
+# (masquerade/SNAT, MSS clamp, outbound rules, a stateful zone, --egress).
+# Otherwise the agent leaves it to the kernel's routing table, so the packet
+# still passes the TC egress hook. The kernel then needs its own route.
 
 default_action = "pass"
 drop_icmp      = false

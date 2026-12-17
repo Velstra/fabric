@@ -41,6 +41,17 @@ impl RouteEntry {
     /// When unset, the entry is a pure L2 switch (no TTL/checksum change).
     pub const DECREMENT_TTL: u16 = 1 << 0;
 
+    /// Leave the packet to the kernel (`XDP_PASS`) instead of redirecting it.
+    ///
+    /// An XDP redirect hands the frame straight to the out-interface's driver,
+    /// so that interface's TC egress hook never runs: its egress rules, the
+    /// stateful record a reply needs, masquerade/SNAT and the MSS clamp would
+    /// all be skipped. The agent writes this flag on a route whose
+    /// out-interface carries that hook; the kernel then routes the packet
+    /// through the hook. The entry stays in the trie rather than being left
+    /// out, so that a less specific fast-path route cannot capture the prefix.
+    pub const KERNEL: u16 = 1 << 1;
+
     /// Construct a route entry.
     #[inline]
     pub const fn new(out_ifindex: u32, src_mac: [u8; 6], dst_mac: [u8; 6], flags: u16) -> Self {
@@ -57,6 +68,12 @@ impl RouteEntry {
     #[inline]
     pub const fn decrements_ttl(&self) -> bool {
         self.flags & Self::DECREMENT_TTL != 0
+    }
+
+    /// Whether this entry hands the packet to the kernel; see [`Self::KERNEL`].
+    #[inline]
+    pub const fn left_to_kernel(&self) -> bool {
+        self.flags & Self::KERNEL != 0
     }
 }
 
@@ -85,7 +102,9 @@ pub struct Rewrite {
 /// What the data plane should do with a packet that passed the firewall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardOutcome {
-    /// No route matched — hand the packet to the kernel stack (`XDP_PASS`).
+    /// No route matched, or the route is left to the kernel
+    /// ([`RouteEntry::KERNEL`]) — hand the packet to the kernel stack
+    /// (`XDP_PASS`).
     Pass,
     /// A routed packet's TTL would reach zero — drop it (`XDP_DROP`). A full
     /// router would also emit an ICMP "time exceeded"; Velstra just drops.
@@ -121,6 +140,10 @@ pub enum ForwardOutcome {
 ///
 /// // A packet about to expire is dropped, not forwarded.
 /// assert_eq!(plan_forward(1, 0, 6, Some(route)), ForwardOutcome::TtlExceeded);
+///
+/// // A route the kernel must carry (its out-interface has a TC egress hook).
+/// let kernel = RouteEntry::new(7, mac_a, mac_b, RouteEntry::KERNEL);
+/// assert_eq!(plan_forward(64, 0, 6, Some(kernel)), ForwardOutcome::Pass);
 /// ```
 #[inline]
 pub fn plan_forward(
@@ -132,6 +155,9 @@ pub fn plan_forward(
     let Some(route) = route else {
         return ForwardOutcome::Pass;
     };
+    if route.left_to_kernel() {
+        return ForwardOutcome::Pass;
+    }
 
     if !route.decrements_ttl() {
         // L2 switch: re-address and redirect, no L3 edits.
@@ -260,6 +286,27 @@ mod tests {
     #[test]
     fn no_route_passes() {
         assert_eq!(plan_forward(64, 0x1234, 6, None), ForwardOutcome::Pass);
+    }
+
+    #[test]
+    fn a_route_left_to_the_kernel_passes_whatever_its_mode() {
+        // Router or switch, with any TTL: the kernel routes it (and decrements
+        // the TTL itself), so nothing is rewritten here and nothing redirected.
+        for flags in [
+            RouteEntry::KERNEL,
+            RouteEntry::KERNEL | RouteEntry::DECREMENT_TTL,
+        ] {
+            let route = RouteEntry::new(3, MAC_A, MAC_B, flags);
+            assert!(route.left_to_kernel());
+            for ttl in [0u8, 1, 64] {
+                assert_eq!(
+                    plan_forward(ttl, 0xabcd, 6, Some(route)),
+                    ForwardOutcome::Pass,
+                    "flags {flags:#x} ttl {ttl}"
+                );
+            }
+        }
+        assert!(!RouteEntry::new(3, MAC_A, MAC_B, RouteEntry::DECREMENT_TTL).left_to_kernel());
     }
 
     #[test]

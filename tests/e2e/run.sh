@@ -810,6 +810,65 @@ scenario_routing() {
   agent_stop
 }
 
+# A route whose out-interface carries the TC egress hook must not take the XDP
+# redirect: a redirect hands the frame to that interface's driver and the hook
+# never runs. Two of the things the hook does, each one visible on the wire.
+#
+#   rec (client) vc ── vrc rer (router, agent) vrb ── vb reb (backend)
+#
+# The backend has no route back to the client's subnet, so only a masqueraded
+# echo request can be answered.
+scenario_routing_egress() {
+  section "Phase 2 — a routed packet still meets the out-interface's egress hook"
+  ns_add rec; ns_add rer; ns_add reb
+  veth_pair rec vc 10.21.0.1/24 rer vrc 10.21.0.254/24
+  veth_pair rer vrb 10.31.0.254/24 reb vb 10.31.0.2/24
+  nse rec ip route add 10.31.0.0/24 via 10.21.0.254
+  nse rer sysctl -qw net.ipv4.ip_forward=1
+  local bmac
+  bmac="$(nse reb cat /sys/class/net/vb/address)"
+
+  cat >"$WORKDIR/route-masq.toml" <<-EOF
+	default_action = "pass"
+	[[interface]]
+	name = "vrb"
+	policy = 0
+	masquerade = true
+	[[route]]
+	dest = "10.31.0.0/24"
+	out_iface = "vrb"
+	via_mac = "$bmac"
+	EOF
+  agent_start rer -- --iface vrc --iface vrb --config "$WORKDIR/route-masq.toml" \
+    || { bad "agent start"; return; }
+  nse rec ping -c2 -W1 10.31.0.2 >/dev/null 2>&1 || true
+  settle
+  assert_cmd "a routed ping out a masquerade interface is answered" \
+    -- nse rec ping -c1 -W1 10.31.0.2
+  settle
+  assert_ge   "$LAST_LOG" egress_masqueraded 1 "the routed packet was masqueraded"
+  assert_zero "$LAST_LOG" forwarded "the route was left to the kernel, not redirected"
+  agent_stop
+
+  # The egress firewall: a destination blocklist on the out-interface. The
+  # source (the client) is not listed, so ingress lets it through.
+  cat >"$WORKDIR/route-egress.toml" <<-EOF
+	default_action = "pass"
+	blocklist = ["10.31.0.2/32"]
+	[[route]]
+	dest = "10.31.0.0/24"
+	out_iface = "vrb"
+	via_mac = "$bmac"
+	EOF
+  agent_start rer -- --iface vrc --iface vrb --egress --config "$WORKDIR/route-egress.toml" \
+    || { bad "agent start"; return; }
+  nse rec ping -c3 -W1 10.31.0.2 >/dev/null 2>&1 || true
+  settle
+  assert_ge   "$LAST_LOG" egress_dropped 1 "the routed packet met the egress blocklist"
+  assert_zero "$LAST_LOG" forwarded "the route was left to the kernel, not redirected"
+  agent_stop
+}
+
 scenario_lb() {
   section "Phase 3 — load balancer DNAT"
   ns_add lbc; ns_add lbh
@@ -1004,7 +1063,7 @@ scenario_evpn_multihoming() {
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
-  egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_pmtu
+  egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming
 )

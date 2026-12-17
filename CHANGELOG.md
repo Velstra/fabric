@@ -18,6 +18,22 @@
   `appliance-verifier` (`tests/appliance-verifier.sh`), runs Sentinel's
   verifier check on this tree in a 6.12 VM.
 
+- **A routed IPv4 packet no longer skips its out-interface's egress hook.** A
+  `[[route]]` or a route learned from Wren was forwarded by XDP redirect,
+  which hands the frame straight to the out-interface's driver. That
+  interface's TC egress hook never ran, so its outbound rules and blocklist,
+  the stateful record a reply needs, masquerade and SNAT, and the MSS clamp
+  were all skipped. On a router with a masquerading uplink, routed traffic
+  left with its private source address. A route whose out-interface carries
+  the egress hook is now marked `RouteEntry::KERNEL`. The XDP program passes a
+  matching packet to the kernel, which routes it through the hook. The entry
+  stays in the trie, so a less specific route cannot take the prefix over. The
+  kernel needs a route of its own for such a prefix, which a connected subnet
+  or a route Wren installed with its kernel backend already provides. Routes
+  out interfaces without egress work keep the XDP fast path. The
+  `routing_egress` end-to-end scenario covers masquerade and an egress
+  blocklist behind a route.
+
 - **A reload ends the established connections the new policy no longer admits
   (#79).** A stateful zone judges a connection by its rules only on the
   opening packet; later packets pass on the tracked state. A `reload` that took
