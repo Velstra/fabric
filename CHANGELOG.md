@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and SPBV.** An
+  `[spb]` section makes the agent the data plane of an SPB bridge whose
+  control plane is Wren. The agent follows Wren's `monitor spb` feed into new
+  maps. It acts on the snapshot only once it is complete, keeps what is
+  programmed while Wren is away, and replaces it with the next snapshot. A TC
+  classifier on the section's ports does the forwarding. It encapsulates
+  customer frames in 802.1ah for their I-SID, forwards backbone frames by
+  (B-VID, B-DA) after the §4.2 ingress check, replicates along the trees
+  Wren computed and decapsulates where the bridge is a receiver. For SPBV it
+  maps the Base VID to the bridge's SPVID and back. It learns customer MACs
+  into a bounded LRU table and prints its counters in a new `SPB statistics`
+  table. A bridge that only bridges needs no `--iface`. Without `[spb]`
+  nothing of it is loaded, and every existing program's instructions are
+  unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
+  end-to-end check is `tests/e2e/spb.sh`.
+
 ## [0.6.0] — 2026-12-17
 
 ### Fixed
