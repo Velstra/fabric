@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use velstra_config::{ResolvedSpbService, ResolvedSpbvEdge, SpbTableSizes};
 
-use super::*;
+use super::{size::MAPS, *};
 
 fn cfg() -> ResolvedSpb {
     ResolvedSpb {
@@ -105,17 +105,32 @@ fn changes_after_the_snapshot_are_collected_into_one_pass() {
 
 #[test]
 fn an_unreadable_withdrawal_starts_over_and_other_bad_lines_are_counted() {
-    let mut feed = Feed::new();
+    let settled = || {
+        let mut feed = Feed::new();
+        assert!(feed.take("% end-of-dump").unwrap());
+        feed
+    };
+    let mut feed = settled();
     assert!(feed.take("+ spb bogus 1").is_ok());
     assert_eq!(feed.bad, 1);
     let err = feed.take("- spb bogus 1").unwrap_err();
     assert!(err.to_string().contains("fresh snapshot"), "{err}");
 
-    let mut feed = Feed::new();
+    let mut feed = settled();
     for _ in 1..MAX_BAD_LINES {
         assert!(feed.take("+ spb bogus 1").is_ok());
     }
     assert!(feed.take("+ spb bogus 1").is_err());
+
+    // Inside a snapshot one unreadable line is enough: the snapshot would
+    // replace what is programmed without the entry.
+    let mut feed = Feed::new();
+    assert!(
+        feed.take("+ spb port ab neighbor 02:00:5e:00:00:02")
+            .is_ok()
+    );
+    let err = feed.take("+ spb bogus 1").unwrap_err();
+    assert!(err.to_string().contains("fresh snapshot"), "{err}");
 
     let err = Feed::new().take("error: spb is not enabled").unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
@@ -143,4 +158,22 @@ fn a_backbone_port_too_small_for_the_encapsulation_is_named() {
         }))
         .is_empty()
     );
+}
+
+#[test]
+fn the_memory_estimate_follows_the_sizes() {
+    let (start, full) = memory_estimate(&cfg());
+    // The defaults: a few MiB when created, tens when full.
+    assert!((1 << 20..8 << 20).contains(&start), "{start}");
+    assert!((8 << 20..64 << 20).contains(&full), "{full}");
+    let mut big = cfg();
+    big.tables = SpbTableSizes {
+        unicast: 1 << 20,
+        multicast: 1 << 20,
+        learned_macs: 1 << 18,
+    };
+    let (big_start, big_full) = memory_estimate(&big);
+    assert!(big_start > start && big_full > full);
+    // Even at the ceilings it stays well under a gigabyte.
+    assert!(big_full < 1 << 30, "{big_full}");
 }

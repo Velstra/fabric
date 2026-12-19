@@ -34,14 +34,17 @@
 //! use them and withdrawals after, and a pass writes before it removes, so a
 //! batch is as safe as the lines one by one.
 //!
-//! A line the agent cannot read is skipped, but an unreadable withdrawal (or
-//! [`MAX_BAD_LINES`] unreadable lines) ends the subscription: the next one
-//! starts with a fresh snapshot, which a lost withdrawal would otherwise
-//! never be corrected by. A line longer than [`MAX_LINE`] does the same.
+//! After the snapshot a line the agent cannot read is skipped, but an
+//! unreadable withdrawal (or [`MAX_BAD_LINES`] unreadable lines) ends the
+//! subscription: the next one starts with a fresh snapshot, which a lost
+//! withdrawal would otherwise never be corrected by. Any unreadable line
+//! inside the snapshot ends it too, since the snapshot replaces what is
+//! programmed. A line longer than [`MAX_LINE`] does the same.
 
 pub mod apply;
 pub mod feed;
 pub mod program;
+mod size;
 
 use std::{
     collections::BTreeMap,
@@ -53,7 +56,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use aya::{
-    Ebpf, EbpfLoader,
+    Ebpf,
     maps::{Array, HashMap, MapData, MapError, PerCpuArray, ProgramArray},
     programs::{
         ProgramError, SchedClassifier,
@@ -64,6 +67,7 @@ use aya::{
 use feed::{Line, Store, parse_line};
 use log::{info, warn};
 use program::{Desired, Ifindexes, Tables, desired, ifindexes, with_attachments};
+pub use size::{memory_estimate, size_maps};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -84,48 +88,6 @@ pub const TAIL_PROGRAMS: [(u32, &str); 4] = [
     (2, "velstra_spbv_uni"),
     (3, "velstra_spbv_nni"),
 ];
-
-/// Every SPB map of the object.
-pub const MAPS: [&str; 14] = [
-    "SPB_CONFIG",
-    "SPB_PORTS",
-    "SPB_UNI",
-    "SPBM_UCAST",
-    "SPBM_MCAST",
-    "SPBM_LOCAL",
-    "SPBV_SPVID",
-    "SPBV_MCAST",
-    "SPBV_UCAST",
-    "SPBV_OWN",
-    "SPBV_LOCAL",
-    "SPB_CMAC",
-    "SPB_STATS",
-    "SPB_PROGS",
-];
-
-/// Size the SPB maps before the object is loaded. With `[spb]`, the FDBs and
-/// the learned-MAC table take the section's sizes. Without it nothing reads
-/// any of them, and one entry each keeps their memory — the kernel allocates
-/// a hash map's buckets, and the whole LRU, when it creates the map, however
-/// empty it stays — off the host.
-pub fn size_maps(loader: &mut EbpfLoader<'_>, spb: Option<&ResolvedSpb>) {
-    let Some(spb) = spb else {
-        for name in MAPS {
-            loader.map_max_entries(name, 1);
-        }
-        return;
-    };
-    let t = spb.tables;
-    for (name, entries) in [
-        ("SPBM_UCAST", t.unicast),
-        ("SPBV_UCAST", t.unicast),
-        ("SPBM_MCAST", t.multicast),
-        ("SPBV_MCAST", t.multicast),
-        ("SPB_CMAC", t.learned_macs),
-    ] {
-        loader.map_max_entries(name, entries);
-    }
-}
 
 /// The ifindex of `name`, if it exists. A blocking ioctl: called through
 /// [`program::ifindexes`] once per port and refresh, off the async workers.
@@ -523,7 +485,10 @@ impl Feed {
                 if self.bad <= LOGGED_BAD_LINES {
                     warn!("spb: skipping a line from wren: {why}");
                 }
-                if line.starts_with('-') || self.bad >= MAX_BAD_LINES {
+                // Before `% end-of-dump` a skipped line is an entry the
+                // snapshot would silently lack, and the snapshot replaces
+                // what is programmed: start over instead.
+                if !self.settled || line.starts_with('-') || self.bad >= MAX_BAD_LINES {
                     return Err(std::io::Error::other(format!(
                         "{} unreadable line(s) from wren, the last: {why}; \
                          starting over from a fresh snapshot",
@@ -574,12 +539,14 @@ async fn subscribe(
             }
             _ = tick.tick() => {
                 *index = lookup_ports(spb).await;
+                // The maps first: a new or recreated port is an SPB port
+                // under its new ifindex before the classifier sees a frame.
+                push(dataplane, &mut feed, spb, index, false).await;
                 if dataplane.lock().await.links_stale(spb, index) {
                     let mut fw = firewall.lock().await;
                     let mut dp = dataplane.lock().await;
                     dp.reconcile_links(fw.ebpf_mut(), spb, index);
                 }
-                push(dataplane, &mut feed, spb, index, false).await;
             }
         }
     }
@@ -712,6 +679,16 @@ pub async fn start(
     else {
         anyhow::bail!("[spb] needs wren's feed: set spb.wren_socket or --wren-socket");
     };
+    let (at_start, full) = memory_estimate(spb);
+    info!(
+        "spb: tables for {} unicast, {} multicast and {} learned MAC entries: \
+         about {} MiB of kernel memory now, up to {} MiB when full",
+        spb.tables.unicast,
+        spb.tables.multicast,
+        spb.tables.learned_macs,
+        at_start.div_ceil(1 << 20),
+        full.div_ceil(1 << 20)
+    );
     let index = lookup_ports(spb).await;
     let dataplane = {
         let mut fw = firewall.lock().await;

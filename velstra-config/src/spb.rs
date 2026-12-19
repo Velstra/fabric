@@ -42,11 +42,14 @@ use velstra_common::spb::{
     SPB_PORTS_ENTRIES, SPB_UNI_ENTRIES, SPB_UNICAST_ENTRIES, SPBM_LOCAL_ENTRIES, VID_MAX,
 };
 
-/// Bounds of the table sizes `[spb]` sets: large enough for any SPB region,
-/// small enough that a typo cannot ask the kernel for gigabytes (the learned
-/// MAC table is preallocated).
-const MAX_FDB_ENTRIES: u32 = 1 << 22;
-const MAX_LEARNED_MACS: u32 = 1 << 20;
+/// Bounds of the table sizes `[spb]` sets: large enough for any SPB region
+/// (a million trees is 5000 bridges with 200 I-SIDs each), small enough that a
+/// typo cannot ask the kernel for gigabytes. Full, a multicast table of this
+/// size takes about 150 MiB and the learned-MAC table, which the kernel
+/// allocates whole at start, about 25 MiB; all of them together stay near
+/// 500 MiB.
+const MAX_FDB_ENTRIES: u32 = 1 << 20;
+const MAX_LEARNED_MACS: u32 = 1 << 18;
 
 /// `[spb]` as written.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -461,8 +464,8 @@ mod tests {
         );
         for (key, bad) in [
             ("unicast_entries", 0u64),
-            ("multicast_entries", (1 << 22) + 1),
-            ("learned_macs", (1 << 20) + 1),
+            ("multicast_entries", (1 << 20) + 1),
+            ("learned_macs", (1 << 18) + 1),
         ] {
             let err = format!(
                 "{:#}",
