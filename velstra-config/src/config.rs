@@ -1066,6 +1066,9 @@ pub struct FileConfig {
     /// B9 SRv6 symmetric-IRB routes. Spelled `[[srv6_irb_route]]` in TOML.
     #[serde(default, rename = "srv6_irb_route")]
     pub srv6_irb_routes: Vec<Srv6IrbRouteCfg>,
+    /// Shortest Path Bridging attachments. Spelled `[spb]`. See [`crate::SpbCfg`].
+    #[serde(default)]
+    pub spb: Option<crate::SpbCfg>,
 }
 
 /// A NPTv6 (RFC 6296) prefix-translation rule: on the boundary `interface`, an
@@ -1827,6 +1830,9 @@ pub struct RuntimeConfig {
     pub srv6_floods: Vec<ResolvedSrv6Flood>,
     /// B9 SRv6 symmetric-IRB routes for the `SRV6_IRB_ROUTES` trie.
     pub srv6_irb_routes: Vec<ResolvedSrv6IrbRoute>,
+    /// Shortest Path Bridging (`[spb]`), or `None` when this host bridges
+    /// nothing. Agent-local: never carried by a controller-pushed config.
+    pub spb: Option<crate::ResolvedSpb>,
     /// Host-wide fail-closed switch for the `FAIL_CLOSED` map: drop a packet the
     /// data plane cannot parse instead of passing it. `false` (the default) keeps
     /// the historical fail-open behaviour.
@@ -1982,6 +1988,7 @@ impl RuntimeConfig {
             srv6_local_sids: Vec::new(),
             srv6_floods: Vec::new(),
             srv6_irb_routes: Vec::new(),
+            spb: None,
         }
     }
 }
@@ -3003,6 +3010,12 @@ impl FileConfig {
             });
         }
 
+        let firewall_ports: Vec<String> = self.interfaces.iter().map(|i| i.name.clone()).collect();
+        let spb = match &self.spb {
+            Some(spb) => spb.resolve(&firewall_ports)?,
+            None => None,
+        };
+
         let config = RuntimeConfig {
             virtual_addresses: resolve_virtual_addresses(&self.virtual_addresses)?,
             conntrack: self.conntrack.resolve()?,
@@ -3055,6 +3068,7 @@ impl FileConfig {
             srv6_local_sids,
             srv6_floods,
             srv6_irb_routes,
+            spb,
         };
         config.validate_firewall_capacity()?;
         Ok(config)
@@ -3271,6 +3285,29 @@ impl fmt::Display for RuntimeConfig {
                 s.peers.len(),
             )?,
             None => writeln!(f, "srv6           : disabled")?,
+        }
+        if let Some(spb) = &self.spb {
+            writeln!(
+                f,
+                "spb            : backbone {} ({} SPBM attachment(s), {} SPBV edge(s))",
+                spb.nni.join(","),
+                spb.services.len(),
+                spb.spbv.len()
+            )?;
+            for s in &spb.services {
+                writeln!(
+                    f,
+                    "  - isid {} bvid {} <- {} vid {}",
+                    s.isid, s.bvid, s.interface, s.vid
+                )?;
+            }
+            for e in &spb.spbv {
+                writeln!(
+                    f,
+                    "  - base vid {} <- {} vid {}",
+                    e.base_vid, e.interface, e.vid
+                )?;
+            }
         }
         if !self.srv6_routes.is_empty() {
             writeln!(f, "srv6_routes    : {} entry(ies)", self.srv6_routes.len())?;
