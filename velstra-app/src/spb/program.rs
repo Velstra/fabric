@@ -39,6 +39,21 @@ impl Tables {
     }
 }
 
+/// `have` with this bridge's own part — ports, attachments, the attachments'
+/// local sets — taken from `fresh` (a [`desired`] of an empty store), and
+/// wren's part left as it is: what a refresh between snapshots programs, so a
+/// port that appears while wren is away is an SPB port at once, without
+/// touching the forwarding state the last snapshot left.
+pub fn with_attachments(have: &Tables, fresh: &Tables) -> Tables {
+    Tables {
+        ports: fresh.ports.clone(),
+        uni: fresh.uni.clone(),
+        spbm_local: fresh.spbm_local.clone(),
+        spbv_local: fresh.spbv_local.clone(),
+        ..have.clone()
+    }
+}
+
 /// The tables, and what could not be put in them, each with the reason.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Desired {
@@ -605,5 +620,26 @@ mod tests {
         assert!(d.waiting.is_empty(), "{:?}", d.waiting);
         // ab, ad and the three customer ports.
         assert_eq!(calls.get(), 5);
+    }
+
+    #[test]
+    fn between_snapshots_only_the_attachments_follow_the_ports() {
+        let c = cfg();
+        let programmed = want(&store(A_SNAPSHOT), &c, ifindex).tables;
+        // cust2 has gone; wren's part must stay exactly as programmed.
+        let fresh = want(&Store::default(), &c, |n| {
+            (n != "cust2").then(|| ifindex(n)).flatten()
+        })
+        .tables;
+        let next = with_attachments(&programmed, &fresh);
+        assert_eq!(next.config, programmed.config);
+        assert_eq!(next.spbm_ucast, programmed.spbm_ucast);
+        assert_eq!(next.spbv_spvid, programmed.spbv_spvid);
+        assert!(!next.ports.contains_key(&22));
+        assert!(!next.uni.contains_key(&SpbUniKey::new(22, 30)));
+        assert_eq!(
+            next.spbm_local[&10000],
+            SpbLocalSet::new(&[SpbEgress::new(21, 0)]).unwrap()
+        );
     }
 }

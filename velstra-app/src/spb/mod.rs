@@ -63,7 +63,7 @@ use aya::{
 };
 use feed::{Line, Store, parse_line};
 use log::{info, warn};
-use program::{Desired, Ifindexes, Tables, desired, ifindexes};
+use program::{Desired, Ifindexes, Tables, desired, ifindexes, with_attachments};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -579,9 +579,7 @@ async fn subscribe(
                     let mut dp = dataplane.lock().await;
                     dp.reconcile_links(fw.ebpf_mut(), spb, index);
                 }
-                if feed.settled {
-                    push(dataplane, &mut feed, spb, index, false).await;
-                }
+                push(dataplane, &mut feed, spb, index, false).await;
             }
         }
     }
@@ -598,7 +596,17 @@ async fn push(
     snapshot: bool,
 ) {
     let mut dp = dataplane.lock().await;
-    let Desired { tables, waiting } = desired(&feed.store, spb, dp.programmed(), index);
+    let Desired { tables, waiting } = if feed.settled {
+        desired(&feed.store, spb, dp.programmed(), index)
+    } else {
+        // No snapshot on this connection yet: only the bridge's own ports
+        // and attachments follow the interfaces.
+        let fresh = desired(&Store::default(), spb, dp.programmed(), index);
+        Desired {
+            tables: with_attachments(dp.programmed(), &fresh.tables),
+            waiting: fresh.waiting,
+        }
+    };
     if waiting != feed.last_waiting {
         for why in &waiting {
             warn!("spb: not programmed: {why}");
