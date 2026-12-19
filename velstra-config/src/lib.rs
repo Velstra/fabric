@@ -30,5 +30,6 @@ pub use segment::{
     EsMacCfg, EthernetSegmentCfg, ResolvedEsPin, ResolvedEsPort, fmt_esi, parse_esi,
 };
 pub use spb::{
-    ResolvedSpb, ResolvedSpbService, ResolvedSpbvEdge, SpbCfg, SpbServiceCfg, SpbvEdgeCfg,
+    ResolvedSpb, ResolvedSpbService, ResolvedSpbvEdge, SpbCfg, SpbServiceCfg, SpbTableSizes,
+    SpbvEdgeCfg,
 };

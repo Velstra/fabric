@@ -46,10 +46,11 @@ use aya_ebpf::{
 };
 use velstra_common::spb::{
     DECAP_CHAIN_LEN, DECAP_HEAD_PAD, DECAP_POPS, ETHERTYPE_8021AD, ETHERTYPE_8021Q,
-    ETHERTYPE_PBB_ITAG, ISID_MAX, PBB_ITAG_HDR_LEN, SPB_MAX_LOCAL, SPB_MAX_OUT, SpbCmac,
-    SpbCmacKey, SpbConfig, SpbCounter, SpbLocalSet, SpbMacKey, SpbTree, SpbUni, SpbUniKey,
-    build_pbb_itag_header, decap_chain, is_group_mac, port_role, spbm_multicast_da, spbv_scope,
-    uni_kind,
+    ETHERTYPE_PBB_ITAG, ISID_MAX, PBB_ITAG_HDR_LEN, SPB_LEARNED_MACS, SPB_MAX_LOCAL, SPB_MAX_OUT,
+    SPB_MULTICAST_ENTRIES, SPB_PORTS_ENTRIES, SPB_UNI_ENTRIES, SPB_UNICAST_ENTRIES,
+    SPB_VID_ENTRIES, SPBM_LOCAL_ENTRIES, SpbCmac, SpbCmacKey, SpbConfig, SpbCounter, SpbLocalSet,
+    SpbMacKey, SpbTree, SpbUni, SpbUniKey, build_pbb_itag_header, decap_chain, is_group_mac,
+    port_role, spbm_multicast_da, spbv_scope, uni_kind,
 };
 
 /// `TC_ACT_UNSPEC`: not ours, let the next hook (or the stack) decide.
@@ -60,8 +61,10 @@ const TC_DROP: i32 = TC_ACT_SHOT as i32;
 /// than the port's MTU.
 const MTU_FRAG_NEEDED: i64 = 1;
 
-/// Hash maps the agent fills from the feed are allocated as entries arrive, so
-/// a host without `[spb]` pays for none of them.
+/// Hash map elements the agent writes are allocated as they arrive. The
+/// kernel still allocates each map's bucket array when it creates the map, so
+/// the agent sizes them from `[spb]` when it loads the object, and to one entry
+/// on a host without it.
 const NO_PREALLOC: u32 = 1; // BPF_F_NO_PREALLOC
 
 /// [`SPB_PROGS`] slots.
@@ -75,37 +78,45 @@ const SLOT_SPBV_NNI: u32 = 3;
 static SPB_CONFIG: Array<SpbConfig> = Array::with_max_entries(1, 0);
 /// ifindex → [`port_role`] of every port the classifier is attached to.
 #[map]
-static SPB_PORTS: HashMap<u32, u8> = HashMap::with_max_entries(512, NO_PREALLOC);
+static SPB_PORTS: HashMap<u32, u8> = HashMap::with_max_entries(SPB_PORTS_ENTRIES, NO_PREALLOC);
 /// Customer attachments: (port, C-VID) → I-SID or Base VID.
 #[map]
-static SPB_UNI: HashMap<SpbUniKey, SpbUni> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPB_UNI: HashMap<SpbUniKey, SpbUni> =
+    HashMap::with_max_entries(SPB_UNI_ENTRIES, NO_PREALLOC);
 /// SPBM unicast FDB: (B-VID, B-MAC) → port.
 #[map]
-static SPBM_UCAST: HashMap<SpbMacKey, u32> = HashMap::with_max_entries(16384, NO_PREALLOC);
+static SPBM_UCAST: HashMap<SpbMacKey, u32> =
+    HashMap::with_max_entries(SPB_UNICAST_ENTRIES, NO_PREALLOC);
 /// SPBM multicast FDB: (B-VID, group B-DA) → tree.
 #[map]
-static SPBM_MCAST: HashMap<SpbMacKey, SpbTree> = HashMap::with_max_entries(16384, NO_PREALLOC);
+static SPBM_MCAST: HashMap<SpbMacKey, SpbTree> =
+    HashMap::with_max_entries(SPB_MULTICAST_ENTRIES, NO_PREALLOC);
 /// I-SID → this bridge's attachments of it.
 #[map]
-static SPBM_LOCAL: HashMap<u32, SpbLocalSet> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPBM_LOCAL: HashMap<u32, SpbLocalSet> =
+    HashMap::with_max_entries(SPBM_LOCAL_ENTRIES, NO_PREALLOC);
 /// SPVID → its tree at this bridge.
 #[map]
-static SPBV_SPVID: HashMap<u32, SpbTree> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPBV_SPVID: HashMap<u32, SpbTree> = HashMap::with_max_entries(SPB_VID_ENTRIES, NO_PREALLOC);
 /// SPBV group FDB: (SPVID, group MAC) → tree.
 #[map]
-static SPBV_MCAST: HashMap<SpbMacKey, SpbTree> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPBV_MCAST: HashMap<SpbMacKey, SpbTree> =
+    HashMap::with_max_entries(SPB_MULTICAST_ENTRIES, NO_PREALLOC);
 /// SPBV unicast FDB: (Base VID, MAC) → port.
 #[map]
-static SPBV_UCAST: HashMap<SpbMacKey, u32> = HashMap::with_max_entries(16384, NO_PREALLOC);
+static SPBV_UCAST: HashMap<SpbMacKey, u32> =
+    HashMap::with_max_entries(SPB_UNICAST_ENTRIES, NO_PREALLOC);
 /// Base VID → this bridge's own SPVID for it.
 #[map]
-static SPBV_OWN: HashMap<u32, u32> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPBV_OWN: HashMap<u32, u32> = HashMap::with_max_entries(SPB_VID_ENTRIES, NO_PREALLOC);
 /// Base VID → this bridge's attachments of it.
 #[map]
-static SPBV_LOCAL: HashMap<u32, SpbLocalSet> = HashMap::with_max_entries(4096, NO_PREALLOC);
+static SPBV_LOCAL: HashMap<u32, SpbLocalSet> =
+    HashMap::with_max_entries(SPB_VID_ENTRIES, NO_PREALLOC);
 /// Learned customer MACs. LRU: bounded, and a MAC nobody sends to ages out.
 #[map]
-static SPB_CMAC: LruHashMap<SpbCmacKey, SpbCmac> = LruHashMap::with_max_entries(8192, 0);
+static SPB_CMAC: LruHashMap<SpbCmacKey, SpbCmac> =
+    LruHashMap::with_max_entries(SPB_LEARNED_MACS, 0);
 /// Per-CPU counters indexed by [`SpbCounter`].
 #[map]
 static SPB_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(SpbCounter::COUNT, 0);

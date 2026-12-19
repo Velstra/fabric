@@ -376,5 +376,18 @@ fn wren_square_fixture_parses_line_for_line() {
         for hop in hops {
             assert!(hop.port.starts_with(bridge.as_str()), "{bridge}: {hop:?}");
         }
+        // The datapath's ingress check for a group frame is the unicast path
+        // back to its B-SA: it holds only if every tree arrives on the port
+        // toward its source (802.1aq's congruent unicast and multicast).
+        let mut checked = 0;
+        for (key, tree) in &store.mcast {
+            let Some(incoming) = &tree.incoming else {
+                continue;
+            };
+            let back = &store.unicast[&(key.bvid, key.source)];
+            assert_eq!(&back.port, incoming, "{bridge}: {key:?}");
+            checked += 1;
+        }
+        assert!(checked > 0, "{bridge}");
     }
 }

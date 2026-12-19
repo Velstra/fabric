@@ -67,6 +67,23 @@ pub const SPB_MAX_OUT: usize = 16;
 /// bridge.
 pub const SPB_MAX_LOCAL: usize = 8;
 
+/// Sizes of the maps this bridge's own `[spb]` fills: its ports, its
+/// attachments, and the I-SIDs they join. The configuration is refused when
+/// it needs more.
+pub const SPB_PORTS_ENTRIES: u32 = 512;
+pub const SPB_UNI_ENTRIES: u32 = 4096;
+pub const SPBM_LOCAL_ENTRIES: u32 = 4096;
+/// Size of the maps keyed by a VID (`SPBV_SPVID`, `SPBV_OWN`, `SPBV_LOCAL`):
+/// every VID fits.
+pub const SPB_VID_ENTRIES: u32 = 4096;
+/// Defaults of the sizes `[spb]` sets: the unicast FDBs (`SPBM_UCAST`,
+/// `SPBV_UCAST`), the multicast FDBs (`SPBM_MCAST`, `SPBV_MCAST`) and the
+/// learned customer MACs (`SPB_CMAC`). The agent sets them when it loads the
+/// object; these are also what the object declares.
+pub const SPB_UNICAST_ENTRIES: u32 = 16384;
+pub const SPB_MULTICAST_ENTRIES: u32 = 16384;
+pub const SPB_LEARNED_MACS: u32 = 8192;
+
 /// The SPBM group address of the source-specific tree for (`sp_source_id`,
 /// `isid`), RFC 6329 §4.4 Figure 1: `SPSourceID[19:16] << 4 | L(1) << 1 | M(1)`,
 /// then `SPSourceID[15:0]`, then the I-SID. Wren computes the same function

@@ -20,6 +20,13 @@
 //! vid = 0                             # 0 or omitted: untagged frames of the port
 //! ```
 //!
+//! Three optional keys size the forwarding tables, read when the agent starts:
+//! `unicast_entries` (default 16384: SPBM B-MACs per B-VID plus SPBV customer
+//! MACs), `multicast_entries` (default 16384: SPBM trees, one per source
+//! bridge and I-SID, plus SPBV group trees) and `learned_macs` (default 8192:
+//! customer MACs learned at this bridge). What does not fit is not programmed
+//! and is named in the agent's log.
+//!
 //! The section is agent-local: a controller-pushed configuration never carries
 //! it, like the HA and flow-export sections.
 
@@ -30,7 +37,16 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
-use velstra_common::spb::{ISID_MAX, ISID_RESERVED, SPB_MAX_LOCAL, VID_MAX};
+use velstra_common::spb::{
+    ISID_MAX, ISID_RESERVED, SPB_LEARNED_MACS, SPB_MAX_LOCAL, SPB_MULTICAST_ENTRIES,
+    SPB_PORTS_ENTRIES, SPB_UNI_ENTRIES, SPB_UNICAST_ENTRIES, SPBM_LOCAL_ENTRIES, VID_MAX,
+};
+
+/// Bounds of the table sizes `[spb]` sets: large enough for any SPB region,
+/// small enough that a typo cannot ask the kernel for gigabytes (the learned
+/// MAC table is preallocated).
+const MAX_FDB_ENTRIES: u32 = 1 << 22;
+const MAX_LEARNED_MACS: u32 = 1 << 20;
 
 /// `[spb]` as written.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -51,10 +67,31 @@ pub struct SpbCfg {
     /// SPBV edge attachments. Spelled `[[spb.spbv]]`.
     #[serde(default)]
     pub spbv: Vec<SpbvEdgeCfg>,
+    /// Size of the unicast FDBs (`SPBM_UCAST`, `SPBV_UCAST`), each.
+    #[serde(default = "default_unicast_entries")]
+    pub unicast_entries: u32,
+    /// Size of the multicast FDBs (`SPBM_MCAST`, `SPBV_MCAST`), each.
+    #[serde(default = "default_multicast_entries")]
+    pub multicast_entries: u32,
+    /// Size of the learned customer MAC table (`SPB_CMAC`, an LRU).
+    #[serde(default = "default_learned_macs")]
+    pub learned_macs: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_unicast_entries() -> u32 {
+    SPB_UNICAST_ENTRIES
+}
+
+fn default_multicast_entries() -> u32 {
+    SPB_MULTICAST_ENTRIES
+}
+
+fn default_learned_macs() -> u32 {
+    SPB_LEARNED_MACS
 }
 
 /// `[[spb.service]]`: frames of `interface` (all of them, or those tagged
@@ -97,6 +134,25 @@ pub struct ResolvedSpb {
     pub wren_socket: Option<PathBuf>,
     pub services: Vec<ResolvedSpbService>,
     pub spbv: Vec<ResolvedSpbvEdge>,
+    pub tables: SpbTableSizes,
+}
+
+/// The sizes of the forwarding tables `[spb]` sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpbTableSizes {
+    pub unicast: u32,
+    pub multicast: u32,
+    pub learned_macs: u32,
+}
+
+impl Default for SpbTableSizes {
+    fn default() -> Self {
+        Self {
+            unicast: SPB_UNICAST_ENTRIES,
+            multicast: SPB_MULTICAST_ENTRIES,
+            learned_macs: SPB_LEARNED_MACS,
+        }
+    }
 }
 
 /// A validated `[[spb.service]]`.
@@ -265,12 +321,40 @@ impl SpbCfg {
             });
         }
 
+        for (key, value, max) in [
+            ("unicast_entries", self.unicast_entries, MAX_FDB_ENTRIES),
+            ("multicast_entries", self.multicast_entries, MAX_FDB_ENTRIES),
+            ("learned_macs", self.learned_macs, MAX_LEARNED_MACS),
+        ] {
+            ensure!(
+                (1..=max).contains(&value),
+                "spb.{key} must be 1–{max} (got {value})"
+            );
+        }
+        // The maps the section itself fills have fixed sizes. Every I-SID has
+        // an attachment, so bounding the attachments bounds SPBM_LOCAL too.
+        const _: () = assert!(SPBM_LOCAL_ENTRIES >= SPB_UNI_ENTRIES);
+        ensure!(
+            services.len() + spbv.len() <= SPB_UNI_ENTRIES as usize,
+            "[spb] has {} attachments; a bridge holds at most {SPB_UNI_ENTRIES}",
+            services.len() + spbv.len()
+        );
         let resolved = ResolvedSpb {
             nni: self.nni.clone(),
             wren_socket: self.wren_socket.clone(),
             services,
             spbv,
+            tables: SpbTableSizes {
+                unicast: self.unicast_entries,
+                multicast: self.multicast_entries,
+                learned_macs: self.learned_macs,
+            },
         };
+        let ports = resolved.all_interfaces().len();
+        ensure!(
+            ports <= SPB_PORTS_ENTRIES as usize,
+            "[spb] names {ports} ports; a bridge holds at most {SPB_PORTS_ENTRIES}"
+        );
         for name in firewall_interfaces {
             ensure!(
                 !resolved.all_interfaces().contains(name.as_str()),
@@ -347,6 +431,72 @@ mod tests {
         assert_eq!(
             spb.all_interfaces().into_iter().collect::<Vec<_>>(),
             ["eth1", "eth2", "eth3", "eth4"]
+        );
+        assert_eq!(spb.tables, SpbTableSizes::default());
+        assert_eq!(
+            spb.tables,
+            SpbTableSizes {
+                unicast: 16384,
+                multicast: 16384,
+                learned_macs: 8192
+            }
+        );
+    }
+
+    #[test]
+    fn table_sizes_are_set_and_bounded() {
+        let s = parse(
+            "[spb]\nnni = [\"e1\"]\nunicast_entries = 65536\n\
+             multicast_entries = 200000\nlearned_macs = 32768",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            s.tables,
+            SpbTableSizes {
+                unicast: 65536,
+                multicast: 200000,
+                learned_macs: 32768
+            }
+        );
+        for (key, bad) in [
+            ("unicast_entries", 0u64),
+            ("multicast_entries", (1 << 22) + 1),
+            ("learned_macs", (1 << 20) + 1),
+        ] {
+            let err = format!(
+                "{:#}",
+                parse(&format!("[spb]\nnni = [\"e1\"]\n{key} = {bad}")).unwrap_err()
+            );
+            assert!(err.contains(&format!("spb.{key} must be")), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_section_fits_the_maps_it_fills() {
+        // More ports than SPB_PORTS holds.
+        let mut text = String::from("[spb]\nnni = [");
+        let names: Vec<String> = (0..SPB_PORTS_ENTRIES)
+            .map(|i| format!("\"n{i}\""))
+            .collect();
+        text.push_str(&names.join(","));
+        text.push_str("]\n[[spb.spbv]]\nbase_vid = 5\ninterface = \"u0\"\n");
+        let err = format!("{:#}", parse(&text).unwrap_err());
+        assert!(err.contains("ports; a bridge holds at most 512"), "{err}");
+        // More attachments than SPB_UNI holds.
+        let mut text = String::from("[spb]\nnni = [\"e0\"]\n");
+        for i in 0..=SPBM_LOCAL_ENTRIES {
+            text.push_str(&format!(
+                "[[spb.service]]\nisid = {}\nbvid = 5\ninterface = \"u{}\"\nvid = {}\n",
+                1000 + i,
+                i / 4000,
+                1 + i % 4000
+            ));
+        }
+        let err = format!("{:#}", parse(&text).unwrap_err());
+        assert!(
+            err.contains("attachments; a bridge holds at most 4096"),
+            "{err}"
         );
     }
 

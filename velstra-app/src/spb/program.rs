@@ -1,6 +1,6 @@
 //! What the SPB maps should hold: the feed's [`Store`] and the `[spb]`
 //! attachments, with every port name resolved to an ifindex. Pure (the
-//! resolver is passed in), so it is tested without a kernel.
+//! ifindexes are passed in), so it is tested without a kernel.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +46,19 @@ pub struct Desired {
     pub waiting: Vec<String>,
 }
 
+/// The ifindex of every `[spb]` port that exists. Only these names can be
+/// programmed: a backbone port wren names must be in `spb.nni`, and the
+/// attachments are the section's own.
+pub type Ifindexes = BTreeMap<String, u32>;
+
+/// Look up every `[spb]` port once.
+pub fn ifindexes(cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Option<u32>) -> Ifindexes {
+    cfg.all_interfaces()
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), resolve(name)?)))
+        .collect()
+}
+
 fn mac(m: &Mac) -> String {
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -53,18 +66,23 @@ fn mac(m: &Mac) -> String {
     )
 }
 
-struct Ports<'a, R> {
+struct Ports<'a> {
     nni: BTreeSet<&'a str>,
-    resolve: R,
+    index: &'a Ifindexes,
 }
 
-impl<R: Fn(&str) -> Option<u32>> Ports<'_, R> {
+impl Ports<'_> {
+    fn resolve(&self, name: &str) -> Option<u32> {
+        self.index.get(name).copied()
+    }
+
     /// A backbone port wren names: one of `spb.nni`, and present.
     fn nni(&self, name: &str) -> Result<u32, String> {
         if !self.nni.contains(name) {
             return Err(format!("port {name} is not in spb.nni"));
         }
-        (self.resolve)(name).ok_or_else(|| format!("port {name} does not exist"))
+        self.resolve(name)
+            .ok_or_else(|| format!("port {name} does not exist"))
     }
 
     /// A tree: its ingress port (`0` at the source) and its replication set.
@@ -95,17 +113,23 @@ impl<R: Fn(&str) -> Option<u32>> Ports<'_, R> {
     }
 }
 
-/// The tables for `store` and `cfg`, resolving names with `resolve`.
+/// The tables for `store` and `cfg`, with the ports in `index`.
 ///
 /// An entry that cannot be programmed — a port outside `spb.nni`, an
-/// interface that does not exist yet, a tree wider than the map — is left out
-/// and listed in [`Desired::waiting`]. Leaving out a whole tree rather than a
-/// port of it is deliberate: a partial replication set looks like a working
-/// tree that loses frames.
-pub fn desired(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Option<u32>) -> Desired {
+/// interface that does not exist yet, a tree wider than the map, an FDB
+/// beyond the size `[spb]` gives its map — is left out and listed in
+/// [`Desired::waiting`]. Leaving out a whole tree rather than a port of it is
+/// deliberate: a partial replication set looks like a working tree that loses
+/// frames. When a map is too small, the entries `have` (what the maps hold
+/// now) already has are the ones kept.
+///
+/// With an empty store this is what a bridge holds before wren has spoken:
+/// its ports and attachments and no identity, so the datapath drops SPB data
+/// as not ready instead of handing it to the host.
+pub fn desired(store: &Store, cfg: &ResolvedSpb, have: &Tables, index: &Ifindexes) -> Desired {
     let ports = Ports {
         nni: cfg.nni.iter().map(String::as_str).collect(),
-        resolve,
+        index,
     };
     let mut d = Desired::default();
     let t = &mut d.tables;
@@ -116,7 +140,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Optio
         .map(|l| SpbConfig::new(l.system_id, l.sp_source_id));
 
     for name in &cfg.nni {
-        match (ports.resolve)(name) {
+        match ports.resolve(name) {
             Some(ifindex) => {
                 t.ports.insert(ifindex, port_role::NNI);
             }
@@ -127,7 +151,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Optio
     // Customer attachments.
     let mut spbm_local: BTreeMap<u32, Vec<SpbEgress>> = BTreeMap::new();
     for s in &cfg.services {
-        let Some(ifindex) = (ports.resolve)(&s.interface) else {
+        let Some(ifindex) = ports.resolve(&s.interface) else {
             waiting.push(format!(
                 "isid {} port {} does not exist",
                 s.isid, s.interface
@@ -151,7 +175,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Optio
     }
     let mut spbv_local: BTreeMap<u32, Vec<SpbEgress>> = BTreeMap::new();
     for e in &cfg.spbv {
-        let Some(ifindex) = (ports.resolve)(&e.interface) else {
+        let Some(ifindex) = ports.resolve(&e.interface) else {
             waiting.push(format!(
                 "base vid {} port {} does not exist",
                 e.base_vid, e.interface
@@ -258,12 +282,77 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Optio
             Err(e) => waiting.push(format!("spbv-unicast vid {vid} mac {}: {e}", mac(&m))),
         }
     }
+
+    let sizes = cfg.tables;
+    let unicast = (sizes.unicast, "unicast_entries");
+    let multicast = (sizes.multicast, "multicast_entries");
+    cap(
+        &mut t.spbm_ucast,
+        &have.spbm_ucast,
+        "SPBM_UCAST",
+        unicast,
+        waiting,
+    );
+    cap(
+        &mut t.spbv_ucast,
+        &have.spbv_ucast,
+        "SPBV_UCAST",
+        unicast,
+        waiting,
+    );
+    cap(
+        &mut t.spbm_mcast,
+        &have.spbm_mcast,
+        "SPBM_MCAST",
+        multicast,
+        waiting,
+    );
+    cap(
+        &mut t.spbv_mcast,
+        &have.spbv_mcast,
+        "SPBV_MCAST",
+        multicast,
+        waiting,
+    );
     d
+}
+
+/// Keep `table` within `max` entries (the size `[spb]` key `key` sets): the
+/// ones `have` holds first, then the rest in key order. What does not fit
+/// waits, counted under the map's name.
+fn cap<K: Ord + Clone, V>(
+    table: &mut BTreeMap<K, V>,
+    have: &BTreeMap<K, V>,
+    map: &str,
+    (max, key): (u32, &str),
+    waiting: &mut Vec<String>,
+) {
+    let max = max as usize;
+    if table.len() <= max {
+        return;
+    }
+    let over = table.len() - max;
+    let mut keep: BTreeSet<K> = table
+        .keys()
+        .filter(|k| have.contains_key(k))
+        .take(max)
+        .cloned()
+        .collect();
+    for k in table.keys() {
+        if keep.len() >= max {
+            break;
+        }
+        keep.insert(k.clone());
+    }
+    table.retain(|k, _| keep.contains(k));
+    waiting.push(format!(
+        "{map} is full ({max} entries): {over} more not programmed; raise spb.{key}"
+    ));
 }
 
 #[cfg(test)]
 mod tests {
-    use velstra_config::{ResolvedSpbService, ResolvedSpbvEdge};
+    use velstra_config::{ResolvedSpbService, ResolvedSpbvEdge, SpbTableSizes};
 
     use super::*;
     use crate::spb::feed::parse_line;
@@ -299,7 +388,13 @@ mod tests {
                 interface: "cust3".into(),
                 vid: 0,
             }],
+            tables: SpbTableSizes::default(),
         }
+    }
+
+    /// `desired` with nothing programmed yet and `resolve` for the ports.
+    fn want(store: &Store, cfg: &ResolvedSpb, resolve: impl Fn(&str) -> Option<u32>) -> Desired {
+        desired(store, cfg, &Tables::default(), &ifindexes(cfg, resolve))
     }
 
     fn ifindex(name: &str) -> Option<u32> {
@@ -330,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_becomes_the_maps_the_datapath_reads() {
-        let d = desired(&store(A_SNAPSHOT), &cfg(), ifindex);
+        let d = want(&store(A_SNAPSHOT), &cfg(), ifindex);
         assert!(d.waiting.is_empty(), "{:?}", d.waiting);
         let t = &d.tables;
         assert_eq!(t.config, Some(SpbConfig::new([2, 0, 0x5e, 0, 0, 1], 1)));
@@ -388,7 +483,7 @@ mod tests {
 
     #[test]
     fn nothing_names_this_bridge_until_the_local_line() {
-        let d = desired(&store(&A_SNAPSHOT[1..]), &cfg(), ifindex);
+        let d = want(&store(&A_SNAPSHOT[1..]), &cfg(), ifindex);
         assert_eq!(d.tables.config, None);
         // Without knowing who it is, no SPVID is this bridge's own.
         assert!(d.tables.spbv_own.is_empty());
@@ -404,7 +499,7 @@ mod tests {
         ];
         let mut c = cfg();
         c.nni.push("gone".into());
-        let d = desired(&store(&lines), &c, ifindex);
+        let d = want(&store(&lines), &c, ifindex);
         assert!(d.tables.spbm_ucast.is_empty());
         // The whole tree waits, not just the port.
         assert!(d.tables.spbm_mcast.is_empty());
@@ -423,7 +518,7 @@ mod tests {
 
     #[test]
     fn a_missing_customer_port_waits_without_hiding_the_others() {
-        let d = desired(&store(A_SNAPSHOT), &cfg(), |n| {
+        let d = want(&store(A_SNAPSHOT), &cfg(), |n| {
             (n != "cust2").then(|| ifindex(n)).flatten()
         });
         assert_eq!(d.waiting, ["isid 10000 port cust2 does not exist"]);
@@ -442,7 +537,7 @@ mod tests {
             "+ spb spvid 101 base 100 source 02:00:5e:00:00:01 in local out {}",
             names.join(",")
         );
-        let d = desired(&store(&[&line]), &c, |n| {
+        let d = want(&store(&[&line]), &c, |n| {
             n.strip_prefix('n')
                 .and_then(|i| i.parse::<u32>().ok())
                 .map(|i| i + 100)
@@ -453,5 +548,62 @@ mod tests {
             "{:?}",
             d.waiting
         );
+    }
+
+    #[test]
+    fn before_the_feed_the_ports_and_attachments_are_there_without_identity() {
+        let d = want(&Store::default(), &cfg(), ifindex);
+        let t = &d.tables;
+        assert_eq!(t.config, None);
+        assert_eq!(t.ports.len(), 5);
+        assert_eq!(t.uni.len(), 3);
+        assert_eq!(t.spbm_local.len(), 1);
+        assert_eq!(t.spbv_local.len(), 1);
+        assert_eq!(t.entries(), 0);
+        assert!(d.waiting.is_empty(), "{:?}", d.waiting);
+    }
+
+    #[test]
+    fn an_fdb_beyond_its_map_waits_and_what_is_programmed_stays() {
+        let mut c = cfg();
+        c.tables.unicast = 1;
+        let lines = [
+            "+ spb local system-id 02:00:5e:00:00:01 sp-source-id 0x00001 mt 0",
+            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03",
+            "+ spb unicast bvid 4051 mac 02:00:5e:00:00:04 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:04",
+        ];
+        let index = ifindexes(&c, ifindex);
+        let first = desired(&store(&lines[..2]), &c, &Tables::default(), &index);
+        assert_eq!(first.tables.spbm_ucast.len(), 1);
+        // A second entry does not fit; the one already programmed is kept,
+        // although the new one sorts first, and everything else is written.
+        let mut have = first.tables.clone();
+        have.spbm_ucast.clear();
+        have.spbm_ucast
+            .insert(SpbMacKey::new(4051, [2, 0, 0x5e, 0, 0, 4]), 12);
+        let d = desired(&store(&lines), &c, &have, &index);
+        assert_eq!(
+            d.tables.spbm_ucast.keys().collect::<Vec<_>>(),
+            [&SpbMacKey::new(4051, [2, 0, 0x5e, 0, 0, 4])]
+        );
+        assert_eq!(
+            d.waiting,
+            ["SPBM_UCAST is full (1 entries): 1 more not programmed; raise spb.unicast_entries"]
+        );
+        assert_eq!(d.tables.ports.len(), 5);
+        assert!(d.tables.config.is_some());
+    }
+
+    #[test]
+    fn each_port_is_looked_up_once_however_many_entries_name_it() {
+        let calls = std::cell::Cell::new(0);
+        let index = ifindexes(&cfg(), |n| {
+            calls.set(calls.get() + 1);
+            ifindex(n)
+        });
+        let d = desired(&store(A_SNAPSHOT), &cfg(), &Tables::default(), &index);
+        assert!(d.waiting.is_empty(), "{:?}", d.waiting);
+        // ab, ad and the three customer ports.
+        assert_eq!(calls.get(), 5);
     }
 }

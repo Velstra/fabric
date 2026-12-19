@@ -3289,10 +3289,14 @@ impl fmt::Display for RuntimeConfig {
         if let Some(spb) = &self.spb {
             writeln!(
                 f,
-                "spb            : backbone {} ({} SPBM attachment(s), {} SPBV edge(s))",
+                "spb            : backbone {} ({} SPBM attachment(s), {} SPBV edge(s); \
+                 tables: {} unicast, {} multicast, {} learned MACs)",
                 spb.nni.join(","),
                 spb.services.len(),
-                spb.spbv.len()
+                spb.spbv.len(),
+                spb.tables.unicast,
+                spb.tables.multicast,
+                spb.tables.learned_macs
             )?;
             for s in &spb.services {
                 writeln!(

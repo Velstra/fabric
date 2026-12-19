@@ -998,13 +998,7 @@ impl Firewall {
         for (name, entries) in sizing.maps() {
             loader.map_max_entries(name, entries);
         }
-        // Without `[spb]` nothing reads the bridging tables; keep the one that
-        // the kernel preallocates (the C-MAC LRU) from costing memory.
-        if cfg.spb.is_none() {
-            for name in crate::spb::SHRINK_WITHOUT_SPB {
-                loader.map_max_entries(name, 1);
-            }
-        }
+        crate::spb::size_maps(&mut loader, cfg.spb.as_ref());
         if let Some(dir) = &state_dir {
             crate::persist::Persist::apply(&mut loader, &dir.path, &state_maps);
         }
