@@ -56,6 +56,7 @@ mod portal;
 mod ratelimit;
 mod reject;
 mod segment;
+pub mod spb;
 pub mod srv6;
 mod state_publication;
 mod synproxy;
