@@ -408,7 +408,7 @@ mod tests {
         let mut have = Tables::default();
         // SPBM_UCAST takes its entries; SPBM_MCAST then refuses one.
         let mut want = tables(&[3, 4], &[11]);
-        let tree = SpbTree::new(11, 4051, true, &[]).unwrap();
+        let tree = SpbTree::new(11, [2, 0, 0x5e, 0, 0, 3], 4051, true, &[]).unwrap();
         want.spbm_mcast.insert(mac(0x10), tree);
         k.spbm_mcast.refuse.insert(mac(0x10));
         let out = k.pass(&mut have, &want);

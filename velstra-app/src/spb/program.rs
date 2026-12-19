@@ -104,6 +104,7 @@ impl Ports<'_> {
     fn tree(
         &self,
         what: &str,
+        source: Mac,
         vid: u16,
         local: bool,
         incoming: Option<&String>,
@@ -118,7 +119,7 @@ impl Ports<'_> {
             .map(|name| self.nni(name))
             .collect::<Result<Vec<u32>, String>>()
             .map_err(|e| format!("{what}: {e}"))?;
-        SpbTree::new(in_ifindex, vid, local, &out).ok_or_else(|| {
+        SpbTree::new(in_ifindex, source, vid, local, &out).ok_or_else(|| {
             format!(
                 "{what}: {} ports, more than the {} one tree holds",
                 out.len(),
@@ -240,6 +241,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, have: &Tables, index: &Ifindexe
         );
         match ports.tree(
             &what,
+            key.source,
             key.bvid,
             tree.local,
             tree.incoming.as_ref(),
@@ -263,6 +265,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, have: &Tables, index: &Ifindexe
         let what = format!("spvid {spvid}");
         match ports.tree(
             &what,
+            tree.source,
             tree.base_vid,
             true,
             tree.incoming.as_ref(),
@@ -278,6 +281,7 @@ pub fn desired(store: &Store, cfg: &ResolvedSpb, have: &Tables, index: &Ifindexe
         let what = format!("spbv-mcast spvid {spvid} group {}", mac(&group));
         match ports.tree(
             &what,
+            tree.source,
             tree.base_vid,
             tree.local,
             tree.incoming.as_ref(),
@@ -472,6 +476,7 @@ mod tests {
             (own.in_ifindex, own.local, own.outs()),
             (0, 0, &[11, 12][..])
         );
+        assert_eq!(own.source, [2, 0, 0x5e, 0, 0, 1]);
         let from_c = t.spbm_mcast[&SpbMacKey::new(4051, [3, 0, 3, 0, 0x27, 0x10])];
         assert_eq!(
             (from_c.in_ifindex, from_c.local, from_c.outs()),
@@ -641,5 +646,46 @@ mod tests {
             next.spbm_local[&10000],
             SpbLocalSet::new(&[SpbEgress::new(21, 0)]).unwrap()
         );
+    }
+
+    /// The datapath admits a group frame by the tree's own source and
+    /// ingress port; the tree must carry its source whether or not a unicast
+    /// entry for that bridge was written first, or at all.
+    #[test]
+    fn a_tree_carries_its_source_without_any_unicast_entry() {
+        let c = cfg();
+        let tree_line = "+ spb mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 \
+                         da 03:00:03:00:27:10 spsrc 0x00003 in ab out ad local yes";
+        let from_c = SpbMacKey::new(4051, [3, 0, 3, 0, 0x27, 0x10]);
+        let source = [2, 0, 0x5e, 0, 0, 3];
+        // The tree before (or without) the unicast entry for its source.
+        let d = want(&store(&[A_SNAPSHOT[0], tree_line]), &c, ifindex);
+        assert!(d.tables.spbm_ucast.is_empty());
+        let tree = d.tables.spbm_mcast[&from_c];
+        assert!(tree.admits(11, &source));
+        assert!(!tree.admits(12, &source));
+        // The unicast entry withheld by a full table: the tree still admits.
+        let mut small = cfg();
+        small.tables.unicast = 1;
+        let mut have = Tables::default();
+        have.spbm_ucast
+            .insert(SpbMacKey::new(4051, [2, 0, 0x5e, 0, 0, 4]), 12);
+        let d = desired(
+            &store(A_SNAPSHOT),
+            &small,
+            &have,
+            &ifindexes(&small, ifindex),
+        );
+        assert!(
+            !d.tables
+                .spbm_ucast
+                .contains_key(&SpbMacKey::new(4051, source))
+        );
+        assert!(
+            d.waiting[0].starts_with("SPBM_UCAST is full"),
+            "{:?}",
+            d.waiting
+        );
+        assert!(d.tables.spbm_mcast[&from_c].admits(11, &source));
     }
 }

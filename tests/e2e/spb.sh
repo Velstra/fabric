@@ -369,6 +369,37 @@ else
   bad "h1 cannot reach h3 after wren on c restarted"
 fi
 
+section "SPB — a tree without the unicast entry of its source"
+# A group frame is checked against its tree's own source and ingress port,
+# not against the unicast table. Restart b with room for one unicast entry:
+# it keeps a's B-MAC and goes without c's, and c's broadcasts must still
+# cross it along c's tree.
+sed 's/^\[spb\]$/[spb]\nunicast_entries = 1/' "$WORKDIR/agent-b.toml" >"$WORKDIR/agent-b-small.toml"
+LAST_PID=${PID[b]}
+agent_stop
+agent_start spb -- --config "$WORKDIR/agent-b-small.toml" || bad "agent b restart with one unicast entry"
+LOG[b]=$LAST_LOG
+PID[b]=$LAST_PID
+if wait_log "${LOG[b]}" "SPBM_UCAST is full" 30; then
+  ok "b went without a unicast entry"
+else
+  bad "b never ran short of unicast entries"
+fi
+settle 2
+b_before=$(snapshot "${LOG[b]}")
+nse sh1 ip neigh flush dev eth0
+nse sh3 ip neigh flush dev eth0
+# h3 asks for h1 by broadcast; the reply is unicast toward c and has no path.
+nse sh3 ping -c2 -i0.5 -W1 192.0.2.1 >/dev/null 2>&1
+settle 2
+assert_rose "${LOG[b]}" "$b_before" transit_flooded 1 "b floods c's broadcast along c's tree"
+assert_rose "${LOG[b]}" "$b_before" ingress_check_drop 0 "b drops none of it at the ingress check" exact
+if nse sh1 ip neigh show 192.0.2.3 | grep -q lladdr; then
+  ok "h1 heard h3's broadcast"
+else
+  bad "h3's broadcast never reached h1"
+fi
+
 section "SPB — counters"
 for n in a b c; do
   echo "       --- bridge $n ---" >&2

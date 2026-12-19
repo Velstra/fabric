@@ -312,6 +312,9 @@ pub struct SpbTree {
     pub local: u8,
     /// How many of `out` are in use.
     pub count: u8,
+    /// The bridge the tree is rooted at: the B-SA of every SPBM frame of it.
+    pub source: [u8; 6],
+    pub _pad: [u8; 2],
     pub out: [u32; SPB_MAX_OUT],
 }
 
@@ -321,12 +324,20 @@ impl SpbTree {
         vid: 0,
         local: 0,
         count: 0,
+        source: [0; 6],
+        _pad: [0; 2],
         out: [0; SPB_MAX_OUT],
     };
 
-    /// A tree with the given ports; `None` when there are more than
-    /// [`SPB_MAX_OUT`].
-    pub fn new(in_ifindex: u32, vid: u16, local: bool, out: &[u32]) -> Option<Self> {
+    /// A tree rooted at `source` with the given ports; `None` when there are
+    /// more than [`SPB_MAX_OUT`].
+    pub fn new(
+        in_ifindex: u32,
+        source: [u8; 6],
+        vid: u16,
+        local: bool,
+        out: &[u32],
+    ) -> Option<Self> {
         if out.len() > SPB_MAX_OUT {
             return None;
         }
@@ -335,10 +346,28 @@ impl SpbTree {
             vid,
             local: local as u8,
             count: out.len() as u8,
+            source,
+            _pad: [0; 2],
             out: [0; SPB_MAX_OUT],
         };
         tree.out[..out.len()].copy_from_slice(out);
         Some(tree)
+    }
+
+    /// The RFC 6329 §4.2 ingress check of an SPBM group frame from `bsa`
+    /// arriving on `port`: it must come from the tree's source, on the tree's
+    /// ingress port. Nothing else is consulted, so the check holds whatever
+    /// order the FDB was written in and whichever other entries are missing.
+    #[inline(always)]
+    pub fn admits(&self, port: u32, bsa: &[u8; 6]) -> bool {
+        self.in_ifindex != 0
+            && self.in_ifindex == port
+            && self.source[0] == bsa[0]
+            && self.source[1] == bsa[1]
+            && self.source[2] == bsa[2]
+            && self.source[3] == bsa[3]
+            && self.source[4] == bsa[4]
+            && self.source[5] == bsa[5]
     }
 
     /// The ports in use.
@@ -816,11 +845,11 @@ mod tests {
     #[test]
     fn trees_and_sets_refuse_more_ports_than_the_map_holds() {
         let ports: [u32; SPB_MAX_OUT + 1] = core::array::from_fn(|i| i as u32 + 1);
-        assert!(SpbTree::new(1, 4051, true, &ports).is_none());
-        let t = SpbTree::new(1, 4051, true, &ports[..SPB_MAX_OUT]).unwrap();
+        assert!(SpbTree::new(1, BSA, 4051, true, &ports).is_none());
+        let t = SpbTree::new(1, BSA, 4051, true, &ports[..SPB_MAX_OUT]).unwrap();
         assert_eq!(t.outs(), &ports[..SPB_MAX_OUT]);
         assert_eq!(
-            SpbTree::new(0, 1, false, &[]).unwrap().outs(),
+            SpbTree::new(0, BSA, 1, false, &[]).unwrap().outs(),
             &[] as &[u32]
         );
         let egress = [SpbEgress::new(3, 0); SPB_MAX_LOCAL + 1];
@@ -833,7 +862,7 @@ mod tests {
         use core::mem::size_of;
         assert_eq!(size_of::<SpbConfig>(), 12);
         assert_eq!(size_of::<SpbMacKey>(), 8);
-        assert_eq!(size_of::<SpbTree>(), 8 + 4 * SPB_MAX_OUT);
+        assert_eq!(size_of::<SpbTree>(), 16 + 4 * SPB_MAX_OUT);
         assert_eq!(size_of::<SpbUniKey>(), 8);
         assert_eq!(size_of::<SpbUni>(), 8);
         assert_eq!(size_of::<SpbEgress>(), 8);
@@ -849,6 +878,19 @@ mod tests {
         assert!(SpbCmac::local(3, 10).is_local());
         assert!(!SpbCmac::remote_bmac(BSA).is_local());
         assert!(!SpbCmac::remote_port(4).is_local());
+    }
+
+    #[test]
+    fn a_group_frame_is_admitted_from_its_source_on_its_port_only() {
+        let tree = SpbTree::new(11, BSA, 4051, true, &[12]).unwrap();
+        assert!(tree.admits(11, &BSA));
+        // Another bridge behind the same port, or the source on another port.
+        assert!(!tree.admits(11, &BDA));
+        assert!(!tree.admits(12, &BSA));
+        // A tree this bridge roots admits nothing from the backbone.
+        let own = SpbTree::new(0, BSA, 4051, false, &[11]).unwrap();
+        assert!(!own.admits(0, &BSA));
+        assert!(!own.admits(11, &BSA));
     }
 
     #[test]

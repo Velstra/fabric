@@ -547,15 +547,6 @@ fn spbm_nni(ctx: &TcContext) -> Result<i32, ()> {
         return Err(());
     }
 
-    // The ingress check (RFC 6329 §4.2): a frame from `bsa` arrives on the
-    // port toward `bsa`. Unicast and the source's trees share that path.
-    // SAFETY: map lookup; the value is copied out.
-    let back = unsafe { SPBM_UCAST.get(&SpbMacKey::new(bvid, bsa)) }.copied();
-    if back != Some(port) {
-        count(SpbCounter::IngressCheckDrop);
-        return Ok(TC_DROP);
-    }
-
     if is_group_mac(&bda) {
         // A group address names its I-SID in its low 24 bits (RFC 6329 §4.4):
         // a frame whose I-TAG says otherwise would be delivered into the
@@ -568,8 +559,9 @@ fn spbm_nni(ctx: &TcContext) -> Result<i32, ()> {
             count(SpbCounter::NoPath);
             return Ok(TC_DROP);
         };
-        // And a tree's frames arrive on its one ingress port.
-        if tree.in_ifindex != port {
+        // The ingress check (RFC 6329 §4.2): from the tree's source, on the
+        // tree's one ingress port.
+        if !tree.admits(port, &bsa) {
             count(SpbCounter::IngressCheckDrop);
             return Ok(TC_DROP);
         }
@@ -580,6 +572,13 @@ fn spbm_nni(ctx: &TcContext) -> Result<i32, ()> {
         return decapsulate(ctx, isid, bsa);
     }
 
+    // Unicast: the ingress check is the path back to the B-SA.
+    // SAFETY: map lookup; the value is copied out.
+    let back = unsafe { SPBM_UCAST.get(&SpbMacKey::new(bvid, bsa)) }.copied();
+    if back != Some(port) {
+        count(SpbCounter::IngressCheckDrop);
+        return Ok(TC_DROP);
+    }
     if bda == cfg.local_bmac {
         return decapsulate(ctx, isid, bsa);
     }
@@ -614,10 +613,11 @@ fn decapsulate(ctx: &TcContext, isid: u32, bsa: [u8; 6]) -> Result<i32, ()> {
     if is_group_mac(&csa) {
         return Err(());
     }
-    learn(&SpbCmacKey::new(isid, csa), &SpbCmac::remote_bmac(bsa));
     if !strip_head(ctx) {
         return Err(());
     }
+    // Only a frame that is delivered moves a C-MAC.
+    learn(&SpbCmacKey::new(isid, csa), &SpbCmac::remote_bmac(bsa));
     count(SpbCounter::Decapsulated);
     if !is_group_mac(&cda)
         && let Some(seen) = learned(isid, cda)
