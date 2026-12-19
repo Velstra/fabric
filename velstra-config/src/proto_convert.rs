@@ -423,6 +423,8 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
         // VRRP/HA virtual addresses are an appliance setting; the fabric
         // controller assigns none.
         virtual_addresses: Vec::new(),
+        // Shortest Path Bridging is configured on the bridge itself.
+        spb: None,
         default_action: action_from_proto(cfg.default_action()),
         drop_icmp: cfg.drop_icmp,
         log: cfg.log,

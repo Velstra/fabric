@@ -11,6 +11,7 @@
 - [Run the host agent](agent.md)
 - [Manage topology and APIs](CONFIGURATION.md)
 - [Deploy the Kubernetes CNI](kubernetes.md)
+- [Bridge with Shortest Path Bridging](spb.md)
 - [Replicate connection state](ha-state-replication.md)
 - [Export IPFIX records](IPFIX.md)
 
