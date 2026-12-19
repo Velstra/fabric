@@ -36,25 +36,29 @@
 //! handed to the host stack.
 
 use aya_ebpf::{
-    bindings::{__sk_buff, TC_ACT_SHOT},
+    bindings::{__sk_buff, BPF_F_RECOMPUTE_CSUM, TC_ACT_SHOT},
     helpers::{
-        bpf_redirect, bpf_skb_change_head, bpf_skb_change_tail, bpf_skb_load_bytes,
-        bpf_skb_store_bytes, bpf_skb_vlan_pop, bpf_skb_vlan_push,
+        bpf_check_mtu, bpf_redirect, bpf_skb_change_head, bpf_skb_vlan_pop, bpf_skb_vlan_push,
     },
     macros::{classifier, map},
     maps::{Array, HashMap, LruHashMap, PerCpuArray, ProgramArray},
     programs::TcContext,
 };
 use velstra_common::spb::{
-    ETHERTYPE_8021AD, ETHERTYPE_8021Q, ETHERTYPE_PBB_ITAG, ISID_MAX, PBB_ITAG_HDR_LEN,
-    SPB_MAX_FRAME, SPB_MAX_LOCAL, SPB_MAX_OUT, SpbCmac, SpbCmacKey, SpbConfig, SpbCounter,
-    SpbLocalSet, SpbMacKey, SpbTree, SpbUni, SpbUniKey, build_pbb_itag_header, copy_length,
-    is_group_mac, port_role, spbm_multicast_da, spbv_scope, uni_kind,
+    DECAP_CHAIN_LEN, DECAP_HEAD_PAD, DECAP_POPS, ETHERTYPE_8021AD, ETHERTYPE_8021Q,
+    ETHERTYPE_PBB_ITAG, ISID_MAX, PBB_ITAG_HDR_LEN, SPB_MAX_LOCAL, SPB_MAX_OUT, SpbCmac,
+    SpbCmacKey, SpbConfig, SpbCounter, SpbLocalSet, SpbMacKey, SpbTree, SpbUni, SpbUniKey,
+    build_pbb_itag_header, decap_chain, is_group_mac, port_role, spbm_multicast_da, spbv_scope,
+    uni_kind,
 };
 
 /// `TC_ACT_UNSPEC`: not ours, let the next hook (or the stack) decide.
 const TC_NEXT: i32 = -1;
 const TC_DROP: i32 = TC_ACT_SHOT as i32;
+
+/// `BPF_MTU_CHK_RET_FRAG_NEEDED`: `bpf_check_mtu`'s answer for a frame larger
+/// than the port's MTU.
+const MTU_FRAG_NEEDED: i64 = 1;
 
 /// Hash maps the agent fills from the feed are allocated as entries arrive, so
 /// a host without `[spb]` pays for none of them.
@@ -105,9 +109,6 @@ static SPB_CMAC: LruHashMap<SpbCmacKey, SpbCmac> = LruHashMap::with_max_entries(
 /// Per-CPU counters indexed by [`SpbCounter`].
 #[map]
 static SPB_STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(SpbCounter::COUNT, 0);
-/// The frame being decapsulated, moved through this buffer (see [`strip_head`]).
-#[map]
-static SPB_FRAME: PerCpuArray<[u8; SPB_MAX_FRAME]> = PerCpuArray::with_max_entries(1, 0);
 /// Tail-call targets of [`velstra_spb`].
 #[map]
 static SPB_PROGS: ProgramArray = ProgramArray::with_max_entries(4, 0);
@@ -168,6 +169,28 @@ fn clear_tag(skb: *mut __sk_buff) -> bool {
     unsafe { (*skb).vlan_present == 0 || bpf_skb_vlan_pop(skb) == 0 }
 }
 
+/// Whether the frame, as it is now, fits `port`'s MTU. The out-of-band tag is
+/// not counted, as the kernel's own forwarding check allows one. A GSO frame
+/// is left to the transmit path's segmentation.
+#[inline(always)]
+fn fits(ctx: &TcContext, port: u32) -> bool {
+    let mut mtu: u32 = 0;
+    // SAFETY: helper on the live skb, writing the local `mtu`.
+    let ret = unsafe { bpf_check_mtu(ctx.skb.skb.cast(), port, &mut mtu, 0, 0) };
+    ret != MTU_FRAG_NEEDED
+}
+
+/// Redirect a frame this bridge encapsulated or tagged to a backbone port,
+/// or drop and count it when the port's MTU is too small for it.
+#[inline(always)]
+fn redirect_to_backbone(ctx: &TcContext, port: u32) -> i32 {
+    if !fits(ctx, port) {
+        count(SpbCounter::TooBig);
+        return TC_DROP;
+    }
+    redirect(port)
+}
+
 #[inline(always)]
 fn redirect(port: u32) -> i32 {
     // SAFETY: helper; the redirect happens when the program returns.
@@ -210,9 +233,10 @@ fn learned(scope: u32, mac: [u8; 6]) -> Option<SpbCmac> {
 }
 
 /// Copy the frame to every port of `tree` but `except`. The frame is not
-/// changed, so each copy is the same.
+/// changed, so each copy is the same. `check_mtu`: this bridge made the frame
+/// bigger, so a port whose MTU it exceeds gets no copy (counted `too_big`).
 #[inline(always)]
-fn flood_tree(ctx: &TcContext, tree: &SpbTree, except: u32, counter: SpbCounter) {
+fn flood_tree(ctx: &TcContext, tree: &SpbTree, except: u32, counter: SpbCounter, check_mtu: bool) {
     let n = tree.count as usize;
     let mut i = 0;
     while i < SPB_MAX_OUT {
@@ -223,10 +247,17 @@ fn flood_tree(ctx: &TcContext, tree: &SpbTree, except: u32, counter: SpbCounter)
             Some(p) => *p,
             None => break,
         };
-        if port != 0 && port != except && ctx.clone_redirect(port, 0).is_ok() {
+        i += 1;
+        if port == 0 || port == except {
+            continue;
+        }
+        if check_mtu && !fits(ctx, port) {
+            count(SpbCounter::TooBig);
+            continue;
+        }
+        if ctx.clone_redirect(port, 0).is_ok() {
             count(counter);
         }
-        i += 1;
     }
 }
 
@@ -291,43 +322,64 @@ fn encapsulate(ctx: &TcContext, bda: [u8; 6], cfg: &SpbConfig, bvid: u16, isid: 
     ctx.store(0, &hdr, 0).is_ok()
 }
 
-/// Remove the 802.1ah header (B-DA, B-SA, I-TAG) from the head of the frame.
+/// Remove the 802.1ah header (B-DA, B-SA, I-TAG) from the head of the frame;
+/// the B-TAG must still be out of band.
 ///
-/// No helper removes bytes at the head of an skb whose protocol is not IP
-/// (`bpf_skb_adjust_room` refuses it), so the rest of the frame is copied
-/// forward through a per-CPU buffer and the tail trimmed — the BUM path's
-/// approach for the same reason. Bounded by [`SPB_MAX_FRAME`].
+/// By pulling the head, never by moving the frame: the kernel holds offsets
+/// against the head that must keep pointing where they did — the checksum
+/// start of a frame whose checksum is still to be filled in (any TCP a local
+/// stack sent over veth, virtio or tap with checksum offload) and the headers
+/// of a GSO frame. No helper pulls the head of a frame that is not IP
+/// (`bpf_skb_adjust_room` refuses), but a VLAN pop does, 4 bytes at a time,
+/// keeping the MACs: so the header is rewritten into a tag chain that pops
+/// leave as the customer frame ([`decap_chain`] lays it out and its tests
+/// replay the kernel's side). Pops keep a complete receive checksum in step
+/// themselves; the rewrite does for the bytes it covers (from offset
+/// `mac_len`, 16 after the prepend).
 #[inline(always)]
 fn strip_head(ctx: &TcContext) -> bool {
+    const COVERED: usize = 16;
     let skb = ctx.skb.skb;
-    let n = PBB_ITAG_HDR_LEN as u32;
-    let Some(inner) = ctx.len().checked_sub(n).and_then(copy_length) else {
-        return false;
-    };
-    let Some(buf) = SPB_FRAME.get_ptr_mut(0) else {
-        return false;
-    };
-    // SAFETY: `buf` is this CPU's map value, `inner` bounded by its size.
-    let moved = unsafe {
-        bpf_skb_load_bytes(skb.cast(), n, buf.cast(), inner) == 0
-            && bpf_skb_store_bytes(skb.cast(), 0, buf.cast(), inner, 0) == 0
-    };
-    if !moved {
+    // SAFETY: context field read.
+    if unsafe { (*skb).vlan_present } == 0 {
         return false;
     }
-    // SAFETY: helper on the live skb.
-    if unsafe { bpf_skb_change_tail(skb, inner, 0) } == 0 {
-        return true;
+    let Ok(cda) = ctx.load::<[u8; 6]>(PBB_ITAG_HDR_LEN) else {
+        return false;
+    };
+    let Ok(csa) = ctx.load::<[u8; 6]>(PBB_ITAG_HDR_LEN + 6) else {
+        return false;
+    };
+    // SAFETY: helper on the live skb; the new head is zeroed by the kernel.
+    if unsafe { bpf_skb_change_head(skb, DECAP_HEAD_PAD, 0) } != 0 {
+        return false;
     }
-    // The kernel refuses to trim below the transport header offset, and a
-    // frame that came from a local stack over veth still carries the one its
-    // sender set, now `n` bytes too far in. That refuses only frames whose L4
-    // payload is shorter than `n` (an IPv6 router or neighbour solicitation).
-    // Keep their length and zero the tail instead: Ethernet padding, which
-    // every L3 protocol ignores, on a frame far below any MTU.
-    let zero = [0u8; PBB_ITAG_HDR_LEN];
-    // SAFETY: helper on the live skb; `inner + n` is the frame's length.
-    unsafe { bpf_skb_store_bytes(skb.cast(), inner, zero.as_ptr().cast(), n, 0) == 0 }
+    let chain = decap_chain(cda, csa);
+    let mut head = [0u8; COVERED];
+    let mut rest = [0u8; DECAP_CHAIN_LEN - COVERED];
+    head.copy_from_slice(&chain[..COVERED]);
+    rest.copy_from_slice(&chain[COVERED..]);
+    if ctx.store(0, &head, 0).is_err()
+        || ctx
+            .store(COVERED, &rest, BPF_F_RECOMPUTE_CSUM as u64)
+            .is_err()
+    {
+        return false;
+    }
+    // The B-TAG goes into the packet, which makes the chain a tag stack.
+    if !push_tag(skb, ETHERTYPE_8021Q, 0) {
+        return false;
+    }
+    // The B-TAG and the chain, then the tag left out of band.
+    let mut i = 0;
+    while i <= DECAP_POPS {
+        // SAFETY: helper on the live skb.
+        if unsafe { bpf_skb_vlan_pop(skb) } != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// TC ingress on every `[spb]` port: classify, then tail-call the case.
@@ -348,11 +400,18 @@ pub fn velstra_spb(ctx: TcContext) -> i32 {
             count(SpbCounter::NotReady);
             return TC_DROP;
         }
-        if ethertype(skb) == ETHERTYPE_PBB_ITAG {
+        // An SPVID is SPBV whatever it carries (a customer's own 802.1ah
+        // frames included); other B-tagged I-TAG frames are SPBM.
+        // SAFETY: map lookup; only its presence is read.
+        let spvid = unsafe { SPBV_SPVID.get(&(outer_vid(skb) as u32)) }.is_some();
+        if spvid {
             // SAFETY: does not return on success.
+            unsafe { SPB_PROGS.tail_call(&ctx, SLOT_SPBV_NNI) };
+        } else if ethertype(skb) == ETHERTYPE_PBB_ITAG {
             unsafe { SPB_PROGS.tail_call(&ctx, SLOT_SPBM_NNI) };
         } else {
-            unsafe { SPB_PROGS.tail_call(&ctx, SLOT_SPBV_NNI) };
+            // Somebody else's S-tagged traffic.
+            return TC_NEXT;
         }
     } else if role == port_role::UNI {
         let Some((uni, _)) = attachment(skb, port) else {
@@ -431,7 +490,7 @@ fn spbm_uni(ctx: &TcContext) -> Result<i32, ()> {
                 return Err(());
             }
             count(SpbCounter::Encapsulated);
-            return Ok(redirect(out));
+            return Ok(redirect_to_backbone(ctx, out));
         }
     }
 
@@ -451,7 +510,7 @@ fn spbm_uni(ctx: &TcContext) -> Result<i32, ()> {
     if !encapsulate(ctx, da, &cfg, uni.vid, isid) {
         return Err(());
     }
-    flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded);
+    flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded, true);
     Ok(TC_DROP)
 }
 
@@ -477,31 +536,39 @@ fn spbm_nni(ctx: &TcContext) -> Result<i32, ()> {
         return Err(());
     }
 
+    // The ingress check (RFC 6329 §4.2): a frame from `bsa` arrives on the
+    // port toward `bsa`. Unicast and the source's trees share that path.
+    // SAFETY: map lookup; the value is copied out.
+    let back = unsafe { SPBM_UCAST.get(&SpbMacKey::new(bvid, bsa)) }.copied();
+    if back != Some(port) {
+        count(SpbCounter::IngressCheckDrop);
+        return Ok(TC_DROP);
+    }
+
     if is_group_mac(&bda) {
+        // A group address names its I-SID in its low 24 bits (RFC 6329 §4.4):
+        // a frame whose I-TAG says otherwise would be delivered into the
+        // wrong service.
+        if isid != u32::from_be_bytes([0, bda[3], bda[4], bda[5]]) {
+            return Err(());
+        }
         // SAFETY: map lookup; the value is read in place.
         let Some(tree) = (unsafe { SPBM_MCAST.get(&SpbMacKey::new(bvid, bda)) }) else {
             count(SpbCounter::NoPath);
             return Ok(TC_DROP);
         };
-        // RFC 6329 §4.2: a tree's frames arrive on its one ingress port.
+        // And a tree's frames arrive on its one ingress port.
         if tree.in_ifindex != port {
             count(SpbCounter::IngressCheckDrop);
             return Ok(TC_DROP);
         }
-        flood_tree(ctx, tree, port, SpbCounter::TransitFlooded);
+        flood_tree(ctx, tree, port, SpbCounter::TransitFlooded, false);
         if tree.local == 0 {
             return Ok(TC_DROP);
         }
         return decapsulate(ctx, isid, bsa);
     }
 
-    // Unicast: the ingress check is the path back to the B-SA.
-    // SAFETY: map lookups; the values are copied out.
-    let back = unsafe { SPBM_UCAST.get(&SpbMacKey::new(bvid, bsa)) }.copied();
-    if back != Some(port) {
-        count(SpbCounter::IngressCheckDrop);
-        return Ok(TC_DROP);
-    }
     if bda == cfg.local_bmac {
         return decapsulate(ctx, isid, bsa);
     }
@@ -519,16 +586,25 @@ fn spbm_nni(ctx: &TcContext) -> Result<i32, ()> {
 
 /// Take the customer frame out of an 802.1ah frame from `bsa` and deliver it
 /// to this bridge's attachments of `isid`.
+///
+/// An I-SID this bridge has no attachment of is dropped before anything is
+/// learned from it: the C-MAC table is shared by every I-SID, and a peer must
+/// not be able to fill it with services that end nowhere here.
 #[inline(always)]
 fn decapsulate(ctx: &TcContext, isid: u32, bsa: [u8; 6]) -> Result<i32, ()> {
-    let skb = ctx.skb.skb;
+    // SAFETY: map lookup; the value is read in place.
+    let Some(set) = (unsafe { SPBM_LOCAL.get(&isid) }) else {
+        count(SpbCounter::NoPath);
+        return Ok(TC_DROP);
+    };
     let base = PBB_ITAG_HDR_LEN;
     let cda: [u8; 6] = ctx.load(base).map_err(|_| ())?;
     let csa: [u8; 6] = ctx.load(base + 6).map_err(|_| ())?;
-    if !is_group_mac(&csa) {
-        learn(&SpbCmacKey::new(isid, csa), &SpbCmac::remote_bmac(bsa));
+    if is_group_mac(&csa) {
+        return Err(());
     }
-    if !clear_tag(skb) || !strip_head(ctx) {
+    learn(&SpbCmacKey::new(isid, csa), &SpbCmac::remote_bmac(bsa));
+    if !strip_head(ctx) {
         return Err(());
     }
     count(SpbCounter::Decapsulated);
@@ -539,11 +615,7 @@ fn decapsulate(ctx: &TcContext, isid: u32, bsa: [u8; 6]) -> Result<i32, ()> {
         count(SpbCounter::Delivered);
         return Ok(deliver_one(ctx, &seen, 0, 0));
     }
-    // SAFETY: map lookup; the value is read in place.
-    match unsafe { SPBM_LOCAL.get(&isid) } {
-        Some(set) => deliver_all(ctx, set, 0, 0),
-        None => count(SpbCounter::NoPath),
-    }
+    deliver_all(ctx, set, 0, 0);
     Ok(TC_DROP)
 }
 
@@ -594,7 +666,7 @@ fn spbv_uni(ctx: &TcContext) -> Result<i32, ()> {
                 return Err(());
             }
             count(SpbCounter::Encapsulated);
-            return Ok(redirect(out));
+            return Ok(redirect_to_backbone(ctx, out));
         }
     }
 
@@ -613,14 +685,14 @@ fn spbv_uni(ctx: &TcContext) -> Result<i32, ()> {
         if !push_tag(skb, ETHERTYPE_8021AD, own) {
             return Err(());
         }
-        flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded);
+        flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded, true);
         return Ok(TC_DROP);
     }
     if let Some(tree) = unsafe { SPBV_SPVID.get(&(own as u32)) } {
         if !push_tag(skb, ETHERTYPE_8021AD, own) {
             return Err(());
         }
-        flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded);
+        flood_tree(ctx, tree, 0, SpbCounter::EncapFlooded, true);
     }
     Ok(TC_DROP)
 }
@@ -680,10 +752,10 @@ fn spbv_nni(ctx: &TcContext) -> Result<i32, ()> {
     if is_group_mac(&cda)
         && let Some(group) = unsafe { SPBV_MCAST.get(&SpbMacKey::new(spvid, cda)) }
     {
-        flood_tree(ctx, group, port, SpbCounter::TransitFlooded);
+        flood_tree(ctx, group, port, SpbCounter::TransitFlooded, false);
         local = group.local != 0;
     } else {
-        flood_tree(ctx, tree, port, SpbCounter::TransitFlooded);
+        flood_tree(ctx, tree, port, SpbCounter::TransitFlooded, false);
     }
     if !local {
         return Ok(TC_DROP);

@@ -66,8 +66,6 @@ pub const SPB_MAX_OUT: usize = 16;
 /// Customer attachments one I-SID (SPBM) or Base VID (SPBV) can have on one
 /// bridge.
 pub const SPB_MAX_LOCAL: usize = 8;
-/// Bound on the frame the decapsulation copies through its per-CPU buffer.
-pub const SPB_MAX_FRAME: usize = 16384;
 
 /// The SPBM group address of the source-specific tree for (`sp_source_id`,
 /// `isid`), RFC 6329 §4.4 Figure 1: `SPSourceID[19:16] << 4 | L(1) << 1 | M(1)`,
@@ -163,25 +161,39 @@ pub fn parse_pbb(frame: &[u8]) -> Option<PbbHeader> {
     })
 }
 
-/// The length of a frame the datapath copies through its per-CPU buffer:
-/// `len` itself when it is a whole Ethernet frame that fits
-/// (`14..=SPB_MAX_FRAME`), else `None`.
+/// Bytes [`decap_chain`] has prepended before it rewrites the header: with
+/// the 4 the B-TAG takes when it is pushed into the packet, the 18-byte
+/// header becomes six 4-byte tags.
+pub const DECAP_HEAD_PAD: u32 = 2;
+/// The tags a decapsulation pops: the B-TAG, then the chain's five.
+pub const DECAP_POPS: usize = 6;
+/// The length of [`decap_chain`]'s output.
+pub const DECAP_CHAIN_LEN: usize = 32;
+
+/// The first 32 bytes of an 802.1ah frame (the B-TAG out of band) after
+/// [`DECAP_HEAD_PAD`] zero bytes were prepended, rewritten so that VLAN pops
+/// leave the customer frame:
 ///
-/// The returned value carries its bound in its arithmetic. LLVM turns a
-/// two-sided range check into one compare on a zero-extended copy, and the
-/// verifier does not carry that bound back to the register handed to
-/// `bpf_skb_load_bytes` ("R4 unbounded memory access"). After a volatile
-/// reload, `((len - 1) & (SPB_MAX_FRAME - 1)) + 1` is `len` on the valid range
-/// and provably `1..=SPB_MAX_FRAME` to the verifier.
+/// ```text
+/// before: 00 00 | B-DA B-SA | 88e7 I-TCI | C-DA C-SA | C-type ...
+/// after:  C-DA C-SA | 8100 x | 8100 x | 8100 x | 8100 x | 8100 x | C-type ...
+/// ```
+///
+/// Pushing the out-of-band B-TAG into the packet (at offset 12) makes the
+/// kernel take what follows the MACs as a tag stack; each pop then removes the
+/// 4 bytes after the MACs and pulls the head, and reads the next ethertype
+/// from the tag it removed. After the B-TAG and five 0x8100 tags the next
+/// ethertype is the customer's. Pops keep every offset the kernel holds
+/// against the head (the checksum start of a frame whose checksum is still
+/// to be filled in, a GSO frame's headers), which moving the frame would not.
 #[inline(always)]
-pub fn copy_length(len: u32) -> Option<u32> {
-    const _: () = assert!(SPB_MAX_FRAME.is_power_of_two());
-    if !(14..=SPB_MAX_FRAME as u32).contains(&len) {
-        return None;
-    }
-    // SAFETY: a read of a local.
-    let len = unsafe { core::ptr::read_volatile(&len) };
-    Some((len.wrapping_sub(1) & (SPB_MAX_FRAME as u32 - 1)) + 1)
+pub const fn decap_chain(cda: [u8; 6], csa: [u8; 6]) -> [u8; DECAP_CHAIN_LEN] {
+    let t = ETHERTYPE_8021Q.to_be_bytes();
+    [
+        cda[0], cda[1], cda[2], cda[3], cda[4], cda[5], csa[0], csa[1], csa[2], csa[3], csa[4],
+        csa[5], t[0], t[1], 0, 0, t[0], t[1], 0, 0, t[0], t[1], 0, 0, t[0], t[1], 0, 0, t[0], t[1],
+        0, 0,
+    ]
 }
 
 /// Insert a VLAN tag at offset 12 of `frame` into `out`, the way the kernel
@@ -523,11 +535,13 @@ pub enum SpbCounter {
     Malformed = 11,
     /// Customer MACs (re)learned.
     Learned = 12,
+    /// Encapsulated or tagged frames larger than a backbone port's MTU.
+    TooBig = 13,
 }
 
 impl SpbCounter {
     /// Number of counters (the `SPB_STATS` size).
-    pub const COUNT: u32 = 13;
+    pub const COUNT: u32 = 14;
 
     /// Every counter, in index order, with the name the agent reports it under.
     pub const ALL: [(SpbCounter, &'static str); Self::COUNT as usize] = [
@@ -544,6 +558,7 @@ impl SpbCounter {
         (SpbCounter::NotReady, "not_ready"),
         (SpbCounter::Malformed, "malformed"),
         (SpbCounter::Learned, "learned"),
+        (SpbCounter::TooBig, "too_big"),
     ];
 }
 
@@ -554,14 +569,132 @@ mod tests {
     const BDA: [u8; 6] = [0x02, 0x00, 0x5e, 0x00, 0x00, 0x03];
     const BSA: [u8; 6] = [0x02, 0x00, 0x5e, 0x00, 0x00, 0x01];
 
-    #[test]
-    fn copy_length_is_the_identity_on_whole_frames_only() {
-        assert_eq!(copy_length(13), None);
-        assert_eq!(copy_length(SPB_MAX_FRAME as u32 + 1), None);
-        assert_eq!(copy_length(u32::MAX), None);
-        for len in 14..=SPB_MAX_FRAME as u32 {
-            assert_eq!(copy_length(len), Some(len));
+    /// The kernel's side of a decapsulation, on a byte vector: what
+    /// `bpf_skb_change_head`, `bpf_skb_vlan_push` with a tag out of band, and
+    /// `bpf_skb_vlan_pop` do to the packet and to `skb->protocol`.
+    struct Skb {
+        data: Vec<u8>,
+        protocol: u16,
+        tag: Option<(u16, u16)>,
+    }
+
+    impl Skb {
+        fn ty(&self, at: usize) -> u16 {
+            u16::from_be_bytes([self.data[at], self.data[at + 1]])
         }
+        fn is_vlan(ty: u16) -> bool {
+            ty == ETHERTYPE_8021Q || ty == ETHERTYPE_8021AD
+        }
+        fn change_head(&mut self, n: usize) {
+            self.data.splice(0..0, core::iter::repeat_n(0, n));
+        }
+        fn vlan_push(&mut self, tpid: u16, vid: u16) {
+            if let Some((p, v)) = self.tag {
+                let mut tag = p.to_be_bytes().to_vec();
+                tag.extend(v.to_be_bytes());
+                self.data.splice(12..12, tag);
+                self.protocol = p;
+            }
+            self.tag = Some((tpid, vid));
+        }
+        /// One in-band tag off (`__skb_vlan_pop`).
+        fn pop_inband(&mut self) -> (u16, u16) {
+            let tci = self.ty(14);
+            self.protocol = self.ty(16);
+            let proto = u16::from_be_bytes([self.data[12], self.data[13]]);
+            self.data.drain(12..16);
+            (proto, tci)
+        }
+        fn vlan_pop(&mut self) {
+            if self.tag.take().is_none() {
+                if !Self::is_vlan(self.protocol) {
+                    return;
+                }
+                self.pop_inband();
+            }
+            if Self::is_vlan(self.protocol) {
+                let tpid = self.protocol;
+                let (_, tci) = self.pop_inband();
+                self.tag = Some((tpid, tci));
+            }
+        }
+        /// The frame as it leaves: the out-of-band tag inserted at 12.
+        fn wire(&self) -> Vec<u8> {
+            let mut out = self.data.clone();
+            if let Some((p, v)) = self.tag {
+                let mut tag = p.to_be_bytes().to_vec();
+                tag.extend(v.to_be_bytes());
+                out.splice(12..12, tag);
+            }
+            out
+        }
+    }
+
+    /// What `strip_head` in the datapath does, step by step.
+    fn decapsulate(skb: &mut Skb) {
+        let cda: [u8; 6] = skb.data[18..24].try_into().unwrap();
+        let csa: [u8; 6] = skb.data[24..30].try_into().unwrap();
+        skb.change_head(DECAP_HEAD_PAD as usize);
+        skb.data[..DECAP_CHAIN_LEN].copy_from_slice(&decap_chain(cda, csa));
+        skb.vlan_push(ETHERTYPE_8021Q, 0);
+        for _ in 0..=DECAP_POPS {
+            skb.vlan_pop();
+        }
+    }
+
+    fn backbone(inner: &[u8]) -> Skb {
+        let mut data = build_pbb_itag_header(BDA, BSA, 10000).to_vec();
+        data.extend_from_slice(inner);
+        Skb {
+            data,
+            protocol: ETHERTYPE_PBB_ITAG,
+            tag: Some((ETHERTYPE_8021AD, 4051)),
+        }
+    }
+
+    #[test]
+    fn the_pop_chain_leaves_exactly_the_customer_frame() {
+        let mut inner = vec![0x00, 0x00, 0x5e, 0x00, 0x53, 0x03];
+        inner.extend([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01, 0x08, 0x00]);
+        inner.extend((0..1500u32).map(|i| i as u8));
+        let mut skb = backbone(&inner);
+        decapsulate(&mut skb);
+        assert_eq!(skb.data, inner);
+        assert_eq!(skb.protocol, 0x0800);
+        assert_eq!(skb.tag, None);
+        // The head moved by exactly the 18 header bytes.
+        assert_eq!(
+            PBB_ITAG_HDR_LEN as u32 + DECAP_HEAD_PAD + 4,
+            DECAP_POPS as u32 * 4
+        );
+    }
+
+    #[test]
+    fn a_tagged_customer_frame_keeps_its_tag_on_the_wire() {
+        // A port-based attachment carries the customer's own VLAN tag inside.
+        let mut inner = vec![0x00, 0x00, 0x5e, 0x00, 0x53, 0x03];
+        inner.extend([
+            0x00, 0x00, 0x5e, 0x00, 0x53, 0x01, 0x81, 0x00, 0x00, 0x1e, 0x08, 0x00,
+        ]);
+        inner.extend([0xab; 64]);
+        let mut skb = backbone(&inner);
+        decapsulate(&mut skb);
+        // The stack would have moved it out of band too; it leaves as it came.
+        assert_eq!(skb.tag, Some((ETHERTYPE_8021Q, 0x1e)));
+        assert_eq!(skb.wire(), inner);
+    }
+
+    #[test]
+    fn an_802_3_customer_frame_stops_the_chain() {
+        // A length field, not an ethertype (an STP BPDU, say).
+        let mut inner = vec![0x01, 0x80, 0xc2, 0x00, 0x00, 0x00];
+        inner.extend([
+            0x00, 0x00, 0x5e, 0x00, 0x53, 0x01, 0x00, 0x26, 0x42, 0x42, 0x03,
+        ]);
+        inner.extend([0u8; 35]);
+        let mut skb = backbone(&inner);
+        decapsulate(&mut skb);
+        assert_eq!((skb.data.as_slice(), skb.tag), (&inner[..], None));
     }
 
     #[test]
