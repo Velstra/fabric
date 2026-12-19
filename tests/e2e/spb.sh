@@ -18,8 +18,19 @@
 #  5. v1 and v3 in SPBV Base VID 100 ping each other; on b's backbone port
 #     their frames carry the SPVID of the bridge they entered at (101 or 103),
 #     never the Base VID.
+#  6. Before wren has spoken, a customer frame is dropped as not ready by the
+#     agent (which starts first), not handed to the host.
+#  7. TCP through the I-SID arrives intact (8 MiB, sha256 on both ends) with
+#     the hosts' checksum and segmentation offloads on: the frames cross the
+#     backbone as GSO frames whose checksum is still to be filled in. Then
+#     again with the offloads off on c's customer port, where the kernel fills
+#     in the checksum and segments after decapsulation, and on a's backbone
+#     port, where it does so for the encapsulated frame.
+#  8. The core bridge's agent restarts and wren on c restarts; the bridges
+#     take the new snapshots and forward again.
 #
-# Needs root, iproute2, ping, tcpdump; tshark for (3) and (5).
+# Needs root, iproute2, ping, tcpdump, ethtool, python3; tshark for (3) and
+# (5).
 #
 #   sudo WREN_BIN=/path/to/wren ./tests/e2e/spb.sh
 #
@@ -48,10 +59,69 @@ wren_config() { # n ports...
   printf '\n[[spb.bvid]]\nvid = 100\nmode = "spbv"\nect = 1\nspvid = 10%s\n' "$n"
 }
 
+declare -A WREN_PID
 start_wren() { # ns config socket
   local log="$WORKDIR/wren-$1.log"
-  ip netns exec "$1" "$WREN" --config "$2" --socket "$3" >"$log" 2>&1 &
+  ip netns exec "$1" "$WREN" --config "$2" --socket "$3" >>"$log" 2>&1 &
   _AGENTS+=("$!")
+  WREN_PID[$1]=$!
+}
+
+ping_until() { # ns address seconds
+  local i
+  for i in $(seq 1 "$3"); do
+    nse "$1" ping -c1 -W1 "$2" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# A TCP transfer of 8 MiB from h1 to h3 whose sha256 is compared end to end.
+cat >"$WORKDIR/xfer.py" <<'EOF'
+import hashlib, socket, sys
+
+DATA = hashlib.shake_256(b"spb").digest(8 << 20)
+mode = sys.argv[1]
+if mode == "digest":
+    print(len(DATA), hashlib.sha256(DATA).hexdigest())
+elif mode == "recv":
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((sys.argv[2], int(sys.argv[3])))
+    s.listen(1)
+    s.settimeout(30)
+    c, _ = s.accept()
+    c.settimeout(30)
+    h, n = hashlib.sha256(), 0
+    while True:
+        b = c.recv(1 << 16)
+        if not b:
+            break
+        h.update(b)
+        n += len(b)
+    print(n, h.hexdigest())
+else:
+    s = socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=30)
+    s.sendall(DATA)
+    s.close()
+EOF
+transfer() { # msg
+  local want got rx
+  want=$(python3 "$WORKDIR/xfer.py" digest)
+  nse sh3 timeout 45 python3 "$WORKDIR/xfer.py" recv 192.0.2.3 5001 >"$WORKDIR/xfer.out" 2>&1 &
+  rx=$!
+  sleep 0.5
+  nse sh1 timeout 45 python3 "$WORKDIR/xfer.py" send 192.0.2.3 5001 >/dev/null 2>&1
+  wait "$rx"
+  got=$(cat "$WORKDIR/xfer.out")
+  if [ "$got" = "$want" ]; then
+    ok "$1 [8 MiB, sha256 equal]"
+  else
+    bad "$1 [received: $got; sent: $want]"
+  fi
+}
+
+offload() { # ns dev on|off
+  nse "$1" ethtool -K "$2" sg "$3" tx "$3" tso "$3" gso "$3" >/dev/null 2>&1
 }
 
 wait_log() { # log pattern seconds
@@ -96,8 +166,6 @@ wren_config 2 ba bc >"$WORKDIR/wren-b.toml"
 wren_config 3 cb >"$WORKDIR/wren-c.toml"
 printf '\n[[spb.service]]\nisid = 10000\nbvid = 4051\n' >>"$WORKDIR/wren-a.toml"
 printf '\n[[spb.service]]\nisid = 10000\nbvid = 4051\n' >>"$WORKDIR/wren-c.toml"
-for n in a b c; do start_wren "sp$n" "$WORKDIR/wren-$n.toml" "$WORKDIR/wren-$n.sock"; done
-
 # The agents: a and c with customers, b with backbone ports only. No --iface:
 # an SPB bridge needs no firewall interface.
 cat >"$WORKDIR/agent-a.toml" <<EOF
@@ -129,7 +197,7 @@ interface = "c3"
 base_vid = 100
 interface = "cv"
 EOF
-declare -A LOG
+declare -A LOG PID
 for n in a b c; do
   agent_start "sp$n" -- --config "$WORKDIR/agent-$n.toml" || {
     bad "agent $n start"
@@ -137,7 +205,20 @@ for n in a b c; do
     exit 1
   }
   LOG[$n]=$LAST_LOG
+  PID[$n]=$LAST_PID
 done
+
+section "SPB — before wren has spoken"
+# The agents are up and wren is not: the ports are SPB ports already, and
+# the customer frames die in the datapath instead of reaching a's host.
+for n in a b c; do
+  wait_log "${LOG[$n]}" "spb: classifier on" 10 || bad "agent $n never attached its classifier"
+done
+a_before=$(snapshot "${LOG[a]}")
+assert_fail "h1 reaches nobody before wren runs" -- nse sh1 ping -c2 -i0.2 -W1 192.0.2.3
+settle 2
+assert_rose "${LOG[a]}" "$a_before" not_ready 1 "a drops h1's frames as not ready"
+for n in a b c; do start_wren "sp$n" "$WORKDIR/wren-$n.toml" "$WORKDIR/wren-$n.sock"; done
 
 section "SPB — control plane"
 for n in a b c; do
@@ -222,10 +303,76 @@ else
   skip "SPVID dissection (no tshark)"
 fi
 
+section "SPB — TCP with checksum and segmentation offloads"
+if have python3 && have ethtool; then
+  for link in "sh1 eth0" "spa a1" "spa ab" "spb ba" "spb bc" "spc cb" "spc c3" "sh3 eth0"; do
+    read -r ns dev <<<"$link"
+    offload "$ns" "$dev" on
+  done
+  a_before=$(snapshot "${LOG[a]}")
+  c_before=$(snapshot "${LOG[c]}")
+  transfer "TCP h1 -> h3 with every offload on"
+  settle 2
+  note "a encapsulated $(($(counter "${LOG[a]}" encapsulated) - $(counter "$a_before" encapsulated))) frames for 8 MiB (GSO frames count once)"
+  for n in a c; do
+    snap=a_before
+    [ "$n" = c ] && snap=c_before
+    assert_rose "${LOG[$n]}" "${!snap}" malformed 0 "$n: none of it malformed" exact
+    assert_rose "${LOG[$n]}" "${!snap}" too_big 0 "$n: none of it too big" exact
+  done
+  offload spc c3 off
+  transfer "TCP h1 -> h3, checksum and segmentation done after decapsulation"
+  offload spc c3 on
+  offload spa ab off
+  transfer "TCP h1 -> h3, checksum and segmentation done after encapsulation"
+  offload spa ab on
+else
+  skip "TCP transfers (no python3 or ethtool)"
+fi
+
+section "SPB — restarts"
+# The core bridge's agent: its hooks go with it, and the new one programs a
+# fresh snapshot.
+LAST_PID=${PID[b]}
+agent_stop
+agent_start spb -- --config "$WORKDIR/agent-b.toml" || bad "agent b restart"
+LOG[b]=$LAST_LOG
+PID[b]=$LAST_PID
+if wait_log "${LOG[b]}" "spb: snapshot complete" 30; then
+  ok "restarted agent b programmed wren's snapshot"
+else
+  bad "restarted agent b never saw end-of-dump"
+fi
+if ping_until sh1 192.0.2.3 20; then
+  ok "h1 reaches h3 after b's agent restarted"
+else
+  bad "h1 cannot reach h3 after b's agent restarted"
+fi
+# Wren on c: the agent keeps what it programmed, resubscribes, and takes the
+# snapshot of the new wren.
+kill -TERM "${WREN_PID[spc]}" 2>/dev/null
+wait "${WREN_PID[spc]}" 2>/dev/null
+start_wren spc "$WORKDIR/wren-c.toml" "$WORKDIR/wren-c.sock"
+for _ in $(seq 1 300); do
+  [ "$(grep -c 'spb: snapshot complete' "${LOG[c]}")" -ge 2 ] && break
+  sleep 0.1
+done
+if [ "$(grep -c 'spb: snapshot complete' "${LOG[c]}")" -ge 2 ]; then
+  ok "agent c took the restarted wren's snapshot"
+else
+  bad "agent c never resubscribed to the restarted wren"
+  sed 's/^/    /' "${LOG[c]}" | grep spb: | tail -10 >&2
+fi
+if ping_until sh1 192.0.2.3 30; then
+  ok "h1 reaches h3 after wren on c restarted"
+else
+  bad "h1 cannot reach h3 after wren on c restarted"
+fi
+
 section "SPB — counters"
 for n in a b c; do
   echo "       --- bridge $n ---" >&2
-  grep -A13 'SPB statistics' "${LOG[$n]}" | tail -14 | sed 's/^/       /' >&2
+  grep -A14 'SPB statistics' "${LOG[$n]}" | tail -15 | sed 's/^/       /' >&2
 done
 
 summary

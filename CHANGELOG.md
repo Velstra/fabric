@@ -15,9 +15,13 @@
   Wren computed and decapsulates where the bridge is a receiver. For SPBV it
   maps the Base VID to the bridge's SPVID and back. It learns customer MACs
   into a bounded LRU table and prints its counters in a new `SPB statistics`
-  table. A bridge that only bridges needs no `--iface`. Without `[spb]`
-  nothing of it is loaded, and every existing program's instructions are
-  unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
+  table. The forwarding and learning tables are sized in `[spb]`
+  (`unicast_entries`, `multicast_entries`, `learned_macs`). Customer frames
+  are dropped, never handed to the host, until Wren has named the bridge.
+  Decapsulation keeps checksum and segmentation offloads working. A bridge
+  that only bridges needs no `--iface`. Without `[spb]` nothing of it is
+  loaded, its maps take one entry each, and every existing program's
+  instructions are unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
   end-to-end check is `tests/e2e/spb.sh`.
 
 ## [0.6.0] — 2026-12-17
