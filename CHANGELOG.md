@@ -16,7 +16,8 @@
   maps the Base VID to the bridge's SPVID and back. It learns customer MACs
   into a bounded LRU table and prints its counters in a new `SPB statistics`
   table. The forwarding and learning tables are sized in `[spb]`
-  (`unicast_entries`, `multicast_entries`, `learned_macs`). Customer frames
+  (`unicast_entries`, `multicast_entries`, `learned_macs`), and the agent
+  logs the kernel memory they take. Customer frames
   are dropped, never handed to the host, until Wren has named the bridge.
   Decapsulation keeps checksum and segmentation offloads working. A bridge
   that only bridges needs no `--iface`. Without `[spb]` nothing of it is
