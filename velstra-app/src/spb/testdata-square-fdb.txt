@@ -1,0 +1,66 @@
+# wren scripts/spb-smoke/expected-fdb.txt: the FDB of each bridge of a four-bridge
+# square (a-b-c-d), entries without their "+ spb " prefix.
+## a
+unicast bvid 4051 mac 02:00:5e:00:00:02 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:02
+unicast bvid 4051 mac 02:00:5e:00:00:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03
+unicast bvid 4051 mac 02:00:5e:00:00:04 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:04
+unicast bvid 4052 mac 02:00:5e:00:00:02 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:02
+unicast bvid 4052 mac 02:00:5e:00:00:03 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:03
+unicast bvid 4052 mac 02:00:5e:00:00:04 port ad nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:04
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:01 da 03:00:01:00:27:10 spsrc 0x00001 in local out ab,ad local no
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 da 03:00:03:00:27:10 spsrc 0x00003 in ab out - local yes
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:01 da 03:00:01:00:4e:20 spsrc 0x00001 in local out ad local no
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:02 da 03:00:02:00:4e:20 spsrc 0x00002 in ab out - local yes
+spvid 101 base 100 source 02:00:5e:00:00:01 in local out ab,ad
+spvid 102 base 100 source 02:00:5e:00:00:02 in ab out ad
+spvid 103 base 100 source 02:00:5e:00:00:03 in ab out -
+spvid 104 base 100 source 02:00:5e:00:00:04 in ad out ab
+spbv-mcast spvid 101 group 01:00:5e:00:00:01 base 100 source 02:00:5e:00:00:01 in local out ab local no
+spbv-unicast vid 100 mac 00:00:5e:00:53:03 port ab nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:03
+## b
+unicast bvid 4051 mac 02:00:5e:00:00:01 port ba nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:01
+unicast bvid 4051 mac 02:00:5e:00:00:03 port bc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03
+unicast bvid 4051 mac 02:00:5e:00:00:04 port ba nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:04
+unicast bvid 4052 mac 02:00:5e:00:00:01 port ba nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:01
+unicast bvid 4052 mac 02:00:5e:00:00:03 port bc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03
+unicast bvid 4052 mac 02:00:5e:00:00:04 port bc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:04
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:01 da 03:00:01:00:27:10 spsrc 0x00001 in ba out bc local no
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 da 03:00:03:00:27:10 spsrc 0x00003 in bc out ba local no
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:02 da 03:00:02:00:4e:20 spsrc 0x00002 in local out ba,bc local no
+spvid 101 base 100 source 02:00:5e:00:00:01 in ba out bc
+spvid 102 base 100 source 02:00:5e:00:00:02 in local out ba,bc
+spvid 103 base 100 source 02:00:5e:00:00:03 in bc out ba
+spvid 104 base 100 source 02:00:5e:00:00:04 in ba out -
+spbv-mcast spvid 101 group 01:00:5e:00:00:01 base 100 source 02:00:5e:00:00:01 in ba out bc local no
+spbv-unicast vid 100 mac 00:00:5e:00:53:03 port bc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03
+## c
+unicast bvid 4051 mac 02:00:5e:00:00:01 port cb nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:01
+unicast bvid 4051 mac 02:00:5e:00:00:02 port cb nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:02
+unicast bvid 4051 mac 02:00:5e:00:00:04 port cd nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:04
+unicast bvid 4052 mac 02:00:5e:00:00:01 port cd nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:01
+unicast bvid 4052 mac 02:00:5e:00:00:02 port cb nexthop 02:00:5e:00:00:02 owner 02:00:5e:00:00:02
+unicast bvid 4052 mac 02:00:5e:00:00:04 port cd nexthop 02:00:5e:00:00:04 owner 02:00:5e:00:00:04
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:01 da 03:00:01:00:27:10 spsrc 0x00001 in cb out - local yes
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 da 03:00:03:00:27:10 spsrc 0x00003 in local out cb,cd local no
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:02 da 03:00:02:00:4e:20 spsrc 0x00002 in cb out cd local no
+spvid 101 base 100 source 02:00:5e:00:00:01 in cb out -
+spvid 102 base 100 source 02:00:5e:00:00:02 in cb out -
+spvid 103 base 100 source 02:00:5e:00:00:03 in local out cb,cd
+spvid 104 base 100 source 02:00:5e:00:00:04 in cd out -
+spbv-mcast spvid 101 group 01:00:5e:00:00:01 base 100 source 02:00:5e:00:00:01 in cb out - local yes
+## d
+unicast bvid 4051 mac 02:00:5e:00:00:01 port da nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:01
+unicast bvid 4051 mac 02:00:5e:00:00:02 port da nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:02
+unicast bvid 4051 mac 02:00:5e:00:00:03 port dc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03
+unicast bvid 4052 mac 02:00:5e:00:00:01 port da nexthop 02:00:5e:00:00:01 owner 02:00:5e:00:00:01
+unicast bvid 4052 mac 02:00:5e:00:00:02 port dc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:02
+unicast bvid 4052 mac 02:00:5e:00:00:03 port dc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:01 da 03:00:01:00:27:10 spsrc 0x00001 in da out - local yes
+mcast bvid 4051 isid 10000 source 02:00:5e:00:00:03 da 03:00:03:00:27:10 spsrc 0x00003 in dc out - local yes
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:01 da 03:00:01:00:4e:20 spsrc 0x00001 in da out - local yes
+mcast bvid 4052 isid 20000 source 02:00:5e:00:00:02 da 03:00:02:00:4e:20 spsrc 0x00002 in dc out - local yes
+spvid 101 base 100 source 02:00:5e:00:00:01 in da out -
+spvid 102 base 100 source 02:00:5e:00:00:02 in da out -
+spvid 103 base 100 source 02:00:5e:00:00:03 in dc out -
+spvid 104 base 100 source 02:00:5e:00:00:04 in local out da,dc
+spbv-unicast vid 100 mac 00:00:5e:00:53:03 port dc nexthop 02:00:5e:00:00:03 owner 02:00:5e:00:00:03

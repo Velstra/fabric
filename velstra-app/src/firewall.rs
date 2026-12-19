@@ -998,6 +998,13 @@ impl Firewall {
         for (name, entries) in sizing.maps() {
             loader.map_max_entries(name, entries);
         }
+        // Without `[spb]` nothing reads the bridging tables; keep the one that
+        // the kernel preallocates (the C-MAC LRU) from costing memory.
+        if cfg.spb.is_none() {
+            for name in crate::spb::SHRINK_WITHOUT_SPB {
+                loader.map_max_entries(name, 1);
+            }
+        }
         if let Some(dir) = &state_dir {
             crate::persist::Persist::apply(&mut loader, &dir.path, &state_maps);
         }
@@ -2041,6 +2048,8 @@ impl Firewall {
             || self.base.flow_export != cfg.flow_export
             // Table size and pinning are decided when the maps are created.
             || self.base.state != cfg.state
+            // The SPB classifier is attached, and its feed task started, once.
+            || self.base.spb != cfg.spb
     }
 
     pub fn reconfigure(&mut self, cfg: &RuntimeConfig) -> Result<()> {
@@ -2054,7 +2063,7 @@ impl Firewall {
         // still use the old configuration (even when reset was requested).
         if self.requires_restart(cfg) {
             anyhow::bail!(
-                "restart-required: HA, conntrack sync, flow export or the state tables changed"
+                "restart-required: HA, conntrack sync, flow export, SPB or the state tables changed"
             );
         }
         let previous = std::mem::replace(&mut self.base, cfg.clone());
@@ -3298,6 +3307,12 @@ impl Firewall {
             rows.push((counter, total));
         }
         Ok(Stats { rows })
+    }
+
+    /// The loaded object, for a feature that takes its own maps and programs
+    /// out of it (SPB, [`crate::spb::Dataplane::attach`]).
+    pub fn ebpf_mut(&mut self) -> &mut Ebpf {
+        &mut self.ebpf
     }
 
     /// Duplicate `LOCAL_MACS` for the learn-and-advertise task. Keep the map in
@@ -6607,7 +6622,7 @@ const VERIFIED_XDP: [&str; 11] = [
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 14] = [
+const VERIFIED_TC: [&str; 19] = [
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -6622,6 +6637,11 @@ const VERIFIED_TC: [&str; 14] = [
     "velstra_ha_guard",
     segment::MARK_PROGRAM,
     segment::EGRESS_PROGRAM,
+    crate::spb::ENTRY,
+    crate::spb::TAIL_PROGRAMS[0].1,
+    crate::spb::TAIL_PROGRAMS[1].1,
+    crate::spb::TAIL_PROGRAMS[2].1,
+    crate::spb::TAIL_PROGRAMS[3].1,
 ];
 
 /// The programs [`Firewall::load_and_attach`] loads, in the order it loads
@@ -7102,6 +7122,18 @@ mod tests {
                 VERIFIED_XDP.contains(&name) || VERIFIED_TC.contains(&name),
                 "{name} is loaded at start-up but not verified by verify-ebpf"
             );
+        }
+    }
+
+    #[test]
+    fn every_spb_program_is_gated_by_verify_ebpf() {
+        assert!(VERIFIED_TC.contains(&crate::spb::ENTRY));
+        for (_, name) in crate::spb::TAIL_PROGRAMS {
+            assert!(VERIFIED_TC.contains(&name), "{name}");
+        }
+        // And none of them is loaded on a host without `[spb]`.
+        for name in startup_programs(true) {
+            assert!(!name.starts_with("velstra_spb"), "{name}");
         }
     }
 

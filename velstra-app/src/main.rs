@@ -36,6 +36,7 @@ mod query;
 mod reclaim;
 mod route_lookup;
 mod routes;
+mod spb;
 mod state_tables;
 mod wren;
 
@@ -321,7 +322,13 @@ fn default_node_id() -> String {
 /// `velstra run` — the daemon.
 async fn run(args: RunArgs) -> Result<()> {
     firewall::timing::initialize();
-    if args.iface.is_empty() && args.auto_attach.is_none() && args.controllers.is_empty() {
+    // A bridge that only bridges (`[spb]` in --config) attaches its classifier
+    // to its own ports and needs no firewall interface.
+    if args.iface.is_empty()
+        && args.auto_attach.is_none()
+        && args.controllers.is_empty()
+        && args.config.is_none()
+    {
         anyhow::bail!(
             "specify at least one --iface, --auto-attach <prefix>, or --controller (config-driven attach)"
         );
@@ -363,6 +370,19 @@ async fn run(args: RunArgs) -> Result<()> {
         RuntimeConfig::passthrough()
     };
 
+    if args.iface.is_empty()
+        && args.auto_attach.is_none()
+        && args.controllers.is_empty()
+        && initial.spb.is_none()
+    {
+        anyhow::bail!(
+            "specify at least one --iface, --auto-attach <prefix>, or --controller (config-driven attach), \
+             or configure [spb]"
+        );
+    }
+    if let Some(spb) = &initial.spb {
+        spb_ports_exclusive(spb, &args.iface, args.auto_attach.as_deref())?;
+    }
     if let Some(sync) = &initial.conntrack_sync {
         sync.require_authenticated()?;
     }
@@ -548,6 +568,20 @@ async fn run(args: RunArgs) -> Result<()> {
             }
             None => warn!("--wren-routes needs --wren-socket; nothing is being followed"),
         }
+    }
+
+    // IEEE 802.1aq: attach the bridging classifier to the `[spb]` ports and
+    // follow wren's forwarding database. Absent `[spb]`, nothing of it is
+    // loaded or attached.
+    if let Some(spb) = &initial.spb {
+        spb::start(
+            &firewall,
+            spb,
+            args.wren_socket.as_deref(),
+            args.stats_interval,
+        )
+        .await
+        .context("starting SPB")?;
     }
 
     // C9 stateful-HA conntrack sync: when the config carries `[conntrack_sync]`,
@@ -764,6 +798,28 @@ fn list_interfaces() -> Vec<String> {
 /// Background task: every few seconds, reconcile auto-attach against the live
 /// interface list so interfaces matching `pattern` are picked up as they appear
 /// and dropped as they go.
+/// An SPB port carries bridged frames only: the firewall's XDP hook on it
+/// would judge backbone frames as host traffic. Refuse the overlap at start.
+fn spb_ports_exclusive(
+    spb: &velstra_config::ResolvedSpb,
+    ifaces: &[String],
+    auto_attach: Option<&str>,
+) -> Result<()> {
+    for name in spb.all_interfaces() {
+        anyhow::ensure!(
+            !ifaces.iter().any(|i| i == name),
+            "{name} is both an --iface and an [spb] port"
+        );
+        if let Some(prefix) = auto_attach {
+            anyhow::ensure!(
+                !name.starts_with(prefix),
+                "[spb] port {name} matches --auto-attach {prefix:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn auto_attach_loop(
     firewall: Arc<Mutex<Firewall>>,
     pattern: String,
