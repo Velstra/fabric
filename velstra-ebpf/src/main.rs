@@ -8022,3 +8022,8 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 #[unsafe(link_section = "license")]
 #[unsafe(no_mangle)]
 static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
+
+// Shortest Path Bridging (IEEE 802.1aq). Declared last on purpose: an aya-log
+// record carries the line it was logged from, so a module declared above would
+// shift every later line and change the bytes of existing programs that log.
+mod spb;
