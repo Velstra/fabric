@@ -34,7 +34,7 @@
 //! | `BLOCKLIST6`   | `LpmTrie`       | `(policy, src IPv6 CIDR)` drop list        |
 //! | `PORT_RULES`   | `LpmTrie`       | `(policy, proto, dport, src CIDR)` → action |
 //! | `ROUTES`      | `LpmTrie`        | Dest-IP prefix → [`RouteEntry`] (Phase 2)  |
-//! | `TX_PORTS`    | `DevMap`         | Redirect device map (Phase 2)              |
+//! | `TX_PORTS`    | `DevMapHash`     | Redirect device map (Phase 2)              |
 //! | `SERVICES`    | `HashMap`        | `ServiceKey` → backend window (Phase 3)    |
 //! | `BACKENDS`    | `Array`          | Flat backend pool (Phase 3)                |
 //! | `CONNTRACK`   | `LruHashMap`     | Flow 5-tuple → NAT target/direction (Ph 3) |
@@ -59,7 +59,9 @@ use aya_ebpf::{
         bpf_xdp_adjust_head, bpf_xdp_adjust_tail,
     },
     macros::{classifier, map, raw_tracepoint, xdp},
-    maps::{Array, DevMap, HashMap, LpmTrie, LruHashMap, PerCpuArray, ProgramArray, lpm_trie::Key},
+    maps::{
+        Array, DevMapHash, HashMap, LpmTrie, LruHashMap, PerCpuArray, ProgramArray, lpm_trie::Key,
+    },
     programs::{RawTracePointContext, TcContext, XdpContext},
 };
 mod conntrack;
@@ -390,11 +392,13 @@ static NPTV6: HashMap<u32, Npt66> = HashMap::with_max_entries(64, 0);
 #[map]
 static ROUTES: LpmTrie<ScopedAddr, RouteEntry> = LpmTrie::with_max_entries(4096, 0);
 
-/// Redirect target devices, indexed by interface index. Required by
+/// Redirect target devices, keyed by interface index. Required by
 /// `bpf_redirect_map`; the control plane mirrors each route's egress ifindex
-/// into it.
+/// into it. A hash, not an array: ifindexes only ever grow, so a host that
+/// starts and stops guests soon hands out numbers past any array's end. The
+/// kernel removes the entry of a device that goes away.
 #[map]
-static TX_PORTS: DevMap = DevMap::with_max_entries(256, 0);
+static TX_PORTS: DevMapHash = DevMapHash::with_max_entries(4096, 0);
 
 /// Phase 3 load-balancer services: `(VIP, port, proto)` → a window into
 /// [`BACKENDS`]. Empty by default, so load balancing is opt-in.

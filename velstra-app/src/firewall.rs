@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use aya::{
     Ebpf,
     maps::{
-        Array, DevMap, HashMap, MapData, PerCpuArray, ProgramArray,
+        Array, DevMapHash, HashMap, MapData, PerCpuArray, ProgramArray,
         lpm_trie::{Key, LpmTrie},
     },
     programs::{
@@ -1726,13 +1726,13 @@ impl Firewall {
                     .with_context(|| format!("registering local vni {vni}"))?;
             }
             {
-                let mut tx_ports: DevMap<_> = DevMap::try_from(
+                let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
                     self.ebpf
                         .map_mut("TX_PORTS")
                         .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
                 )?;
                 tx_ports
-                    .set(ifindex, ifindex, None, 0)
+                    .insert(ifindex, ifindex, None, 0)
                     .with_context(|| format!("registering local redirect device {iface}"))?;
             }
         }
@@ -4562,13 +4562,13 @@ fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Resu
     }
 
     {
-        let mut tx_ports: DevMap<_> = DevMap::try_from(
+        let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
             ebpf.map_mut("TX_PORTS")
                 .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
         )?;
         for (ifindex, _, _) in &prepared {
             tx_ports
-                .set(*ifindex, *ifindex, None, 0)
+                .insert(*ifindex, *ifindex, None, 0)
                 .with_context(|| format!("registering local redirect device {ifindex}"))?;
         }
     }
@@ -6004,30 +6004,30 @@ fn program_overlay(
         }
     }
 
-    let mut tx_ports: DevMap<_> = DevMap::try_from(
+    let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
         ebpf.map_mut("TX_PORTS")
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
     for (_, endpoint) in &prepared {
         tx_ports
-            .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
             .context("registering overlay redirect device")?;
     }
     for (_, endpoint) in &prepared_mac {
         tx_ports
-            .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
             .context("registering overlay redirect device (mac route)")?;
     }
     for (_, set) in &prepared_alias {
         for endpoint in &set.eps[..set.count as usize] {
             tx_ports
-                .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
                 .context("registering overlay redirect device (mac alias)")?;
         }
     }
     for (_, endpoint) in &prepared_irb {
         tx_ports
-            .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
             .context("registering overlay redirect device (irb route)")?;
     }
     // B2: the TC `velstra_bum` classifier `clone_redirect`s each BUM copy onto a
@@ -6035,7 +6035,7 @@ fn program_overlay(
     for (_, eps) in &flood_groups {
         for endpoint in eps {
             tx_ports
-                .set(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
+                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
                 .context("registering overlay redirect device (flood vtep)")?;
         }
     }
@@ -6240,7 +6240,7 @@ fn program_srv6(
         }
     }
 
-    let mut tx_ports: DevMap<_> = DevMap::try_from(
+    let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
         ebpf.map_mut("TX_PORTS")
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
@@ -6258,7 +6258,7 @@ fn program_srv6(
         .chain(prepared_irb.iter().map(|(_, e)| e.out_ifindex))
     {
         tx_ports
-            .set(ifindex, ifindex, None, 0)
+            .insert(ifindex, ifindex, None, 0)
             .context("registering SRv6 redirect device")?;
     }
 
@@ -6344,7 +6344,7 @@ fn program_routes(
         }
     }
 
-    let mut tx_ports: DevMap<_> = DevMap::try_from(
+    let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
         ebpf.map_mut("TX_PORTS")
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
@@ -6352,7 +6352,7 @@ fn program_routes(
         // Index the devmap by ifindex so the data plane can redirect with the
         // ifindex it already has from the route entry.
         tx_ports
-            .set(route.entry.out_ifindex, route.entry.out_ifindex, None, 0)
+            .insert(route.entry.out_ifindex, route.entry.out_ifindex, None, 0)
             .context("registering redirect device")?;
     }
 
@@ -8829,7 +8829,7 @@ mod every_map_is_reconciled {
 
     /// Maps that need no reconcile, each with the reason it does not.
     ///
-    /// Everything here is an `Array` or a `DevMap`: fixed-size and index-keyed,
+    /// Everything here is an `Array` or a device map: fixed-size and index-keyed,
     /// so there is no key to go stale — only a slot that may hold an old value.
     /// A slot is safe when it is either always rewritten, or only ever reached
     /// through a map that *is* reconciled.
@@ -8868,7 +8868,7 @@ mod every_map_is_reconciled {
         ),
         (
             "TX_PORTS",
-            "a DevMap of redirect targets keyed by ifindex, reachable only from a route or local \
+            "a device map of redirect targets keyed by ifindex, reachable only from a route or local \
              MAC that the datapath resolved out of a reconciled or kernel-aged map",
         ),
     ];
