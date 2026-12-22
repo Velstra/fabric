@@ -56,7 +56,7 @@ use aya_ebpf::{
     helpers::{
         bpf_fib_lookup as fib_lookup, bpf_get_current_pid_tgid, bpf_ktime_get_boot_ns,
         bpf_ktime_get_ns, bpf_skb_change_tail, bpf_skb_load_bytes, bpf_skb_store_bytes,
-        bpf_xdp_adjust_head, bpf_xdp_adjust_tail,
+        bpf_xdp_adjust_head, bpf_xdp_adjust_tail, bpf_xdp_load_bytes,
     },
     macros::{classifier, map, raw_tracepoint, xdp},
     maps::{
@@ -79,7 +79,7 @@ mod segment;
 mod telemetry;
 use aya_log_ebpf::info;
 use conntrack::{
-    ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_is_answer,
+    ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_dhcp_answer, ct_is_answer,
     ct_is_routed_reply, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
     ct_router_open, ct_seed_reply, ct_synproxy_acked, ct_verify_reset,
 };
@@ -97,26 +97,27 @@ use velstra_common::{
     FlowKey, FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_PREPEND,
     ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE, ICMPV6_NEIGHBOR_SOLICIT, IrbEndpoint, IrbRewrite,
     LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS,
-    MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig,
-    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY,
-    PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding,
-    PortFwd, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry,
-    SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac,
-    ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation,
-    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts,
-    SynFlow, SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS,
-    Verdict, admit_established_egress_reply, alias_flow, alias_index, blocklist_refuses_egress,
-    blocklist_refuses_ingress, build_encap, build_srv6_encap, check_cookie, csum_replace_u32,
-    decide, decide_egress, decode_vni, epoch_of, ethertype_passes_unfiltered,
-    gate_admits_unauthenticated, icmp, icmp_checksum, icmp_type_probe, icmpv6_link_control,
-    ip_proto, ipv4_options_refused, ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport,
-    legacy_napt_seed, lpm_key_addr, make_cookie, masquerade_commit, mss_clamp_csum_operands,
-    napt_binding_matches, napt_claim, napt_find_existing, napt_port, napt_seed, napt_slot,
-    nat_lifetime, plan_arp_reply, plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply,
-    plan_nat, plan_server_ack, plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst,
-    select_backend, session_hash, stateful_verdict, tcp_flags, translate_to_client,
-    translate_to_server, unaddressed_uplink_drops, v6_source_is_v4_mapped, write_encap,
-    write_srv6_encap,
+    MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST,
+    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED,
+    PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PacketMeta,
+    PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd, PortNumber, PortalClientKey, PortalGate,
+    PortalSeenKey, RateBucket, Rewrite, RouteEntry, SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6,
+    ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
+    ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation, Srv6Config, Srv6Endpoint,
+    Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts, SynFlow, SynProxyCfg,
+    SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict,
+    admit_egress_icmp_error, admit_established_egress_reply, alias_flow, alias_index,
+    blocklist_refuses_egress, blocklist_refuses_ingress, build_encap, build_srv6_encap,
+    check_cookie, csum_replace_u32, decide, decide_egress, decode_vni, epoch_of,
+    ethertype_is_link_control, ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp,
+    icmp_checksum, icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused,
+    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, legacy_napt_seed, lpm_key_addr,
+    make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches, napt_claim,
+    napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
+    plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply, plan_nat, plan_server_ack,
+    plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst, select_backend, session_hash,
+    stateful_verdict, tcp_flags, translate_to_client, translate_to_server,
+    unaddressed_uplink_drops, v6_source_is_v4_mapped, write_encap, write_srv6_encap,
 };
 
 /// Absolute CLOCK_BOOTTIME deadline, shared with the persistent TC guard. Zero
@@ -348,6 +349,12 @@ static MAC_RULES: HashMap<ScopedMac, u64> = HashMap::with_max_entries(4096, 0);
 /// the Ethernet header and nothing else.
 #[map]
 static PORT_BINDINGS: HashMap<u32, PortBinding> = HashMap::with_max_entries(4096, 0);
+
+/// Interface index → the number connection state calls the port behind it by.
+/// Kept across agent restarts together with `FW_FLOWS`, whose entries hold these
+/// numbers; the entry for index 0 is the agent's own.
+#[map]
+static PORT_NUMBERS: HashMap<u32, PortNumber> = HashMap::with_max_entries(8192, 0);
 
 /// The IPv4 addresses each port may send from: `(ifindex, addr) → 1`.
 ///
@@ -842,6 +849,11 @@ const V6_EGRESS_PASS: u32 = 2;
 const V6_EGRESS_DEFAULT_DROP: u32 = 4;
 const V6_EGRESS_LOG: u32 = 8;
 const V6_EGRESS_READY: u32 = 16;
+/// Refused by the policy's ICMP filter.
+const V6_EGRESS_ICMP_DROP: u32 = 32;
+/// [`V6_EGRESS_ICMP_DROP`] under a policy that keeps no state and does not drop
+/// by default: errors pass all the same.
+const V6_EGRESS_ERRORS: u32 = 64;
 #[map]
 static V6_EGRESS_DECISION: PerCpuArray<V6EgressDecision> = PerCpuArray::with_max_entries(1, 0);
 /// The same decision for a frame XDP delivers into a port itself, between
@@ -1129,6 +1141,89 @@ fn guest_policy(target: u32) -> Option<(PolicyId, GlobalConfig)> {
     Some((policy_id, cfg))
 }
 
+/// What user space says about the port behind `ifindex` (`PORT_*`); zero for an
+/// interface it says nothing about.
+#[inline(always)]
+fn port_flags(ifindex: u32) -> u8 {
+    unsafe { PORT_BINDINGS.get(&ifindex) }.map_or(0, |port| port.flags)
+}
+
+/// Whether a guest is behind `ifindex`, so that what leaves it enters the guest.
+#[inline(always)]
+fn guest_port(ifindex: u32) -> bool {
+    port_flags(ifindex) & PORT_GUEST != 0
+}
+
+/// What connection state calls the port behind `ifindex`; zero if it has no
+/// number. See [`PortNumber`].
+#[inline(always)]
+fn port_number(ifindex: u32) -> u32 {
+    unsafe { PORT_NUMBERS.get(&ifindex) }.map_or(0, |port| port.number)
+}
+
+/// Whether these port flags hold a guest to the IPv6 addresses it was given.
+#[inline(always)]
+fn guest_bound_v6(flags: u8) -> bool {
+    flags & (PORT_GUEST | PORT_ENFORCE_V6) == PORT_GUEST | PORT_ENFORCE_V6
+}
+
+/// Whether the blocklist of a guest's policy names the source of a packet about
+/// to enter the guest. The egress hook otherwise asks about destinations, and
+/// on a guest port the destination is the guest itself.
+#[inline(never)]
+fn guest_lists_source(ifindex: u32, policy_id: PolicyId, source: [u8; 4]) -> bool {
+    port_flags(ifindex) & PORT_BLOCKLIST != 0
+        && BLOCKLIST
+            .get(Key::new(
+                ScopedAddr::FULL_PREFIX,
+                ScopedAddr::new(policy_id, lpm_key_addr(source)),
+            ))
+            .is_some()
+}
+
+/// The IPv6 half of [`guest_lists_source`], from the fixed header.
+#[inline(never)]
+fn guest_lists_source_v6(ifindex: u32, policy_id: PolicyId, hdr: &[u8; 40]) -> bool {
+    if port_flags(ifindex) & PORT_BLOCKLIST == 0 {
+        return false;
+    }
+    let source: [u8; 16] = [
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17],
+        hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ];
+    BLOCKLIST6
+        .get(Key::new(
+            ScopedAddr6::FULL_PREFIX,
+            ScopedAddr6::new(policy_id, source),
+        ))
+        .is_some()
+}
+
+/// Whether a frame that is not IP by its type field may pass a guest port whose
+/// policy can refuse something: link control, looked for behind up to two VLAN
+/// tags. IP behind a tag is not: the rules were not asked about it, and the
+/// guest can take the tag off. Used in both directions and on every path.
+#[inline(never)]
+fn guest_frame_passes(data: usize, end: usize, type_or_len: u16) -> bool {
+    let mut kind = type_or_len;
+    let mut at = EthHdr::LEN;
+    for _ in 0..2 {
+        if !matches!(kind, 0x8100 | 0x88a8 | 0x9100) {
+            break;
+        }
+        let head = conntrack::read_head4(data, end, at);
+        if head == u64::MAX {
+            return false;
+        }
+        kind = ((head >> 16) as u16).swap_bytes();
+        at += 4;
+    }
+    if at == EthHdr::LEN && kind <= velstra_common::IEEE_8023_MAX_LENGTH {
+        return unparsed_frame_passes(data, end, kind);
+    }
+    ethertype_is_link_control(kind)
+}
+
 /// XDP devmap delivery does not traverse the destination tap's TC egress
 /// classifier. Apply its guest-ingress policy after overlay decapsulation and
 /// before redirecting the inner frame into that tap.
@@ -1143,13 +1238,22 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
         // `velstra_guest_delivery` hands IPv6 to its own stages first.
         return Ok(false);
     }
+    let policed = port_flags(target) & PORT_POLICED != 0;
     if ethertype != ETHERTYPE_IPV4 {
-        return Ok(true); // ARP and other link control remain usable.
+        // ARP and other link control remain usable. What cannot be judged stays
+        // out of a port with a policy, and out of every port on a host that
+        // refuses what it cannot parse.
+        let (data, end) = (ctx.data(), ctx.data_end());
+        return Ok(if policed {
+            guest_frame_passes(data, end, ethertype)
+        } else {
+            !fail_closed() || unparsed_frame_passes(data, end, ethertype)
+        });
     }
     let ip = unsafe { &*ptr_at::<Ipv4Hdr>(ctx, EthHdr::LEN)? };
     let ihl = ip.ihl() as usize;
     if ip.version() != 4 || ihl < Ipv4Hdr::LEN {
-        return Ok(!cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
+        return Ok(!policed && !fail_closed());
     }
     let (src, dst, proto, total_len) = (ip.src_addr, ip.dst_addr, ip.proto, ip.tot_len());
     let (mut src_port, mut dst_port, mut icmp_type) = (0u16, 0u16, 0u8);
@@ -1169,7 +1273,8 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
             ScopedAddr::FULL_PREFIX,
             ScopedAddr::new(policy_id, lpm_key_addr(dst)),
         ))
-        .is_some();
+        .is_some()
+        | guest_lists_source(target, policy_id, src);
     let rule = rule_winner_v4(
         policy_id,
         proto,
@@ -1208,12 +1313,23 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
         && ip.frag_offset() == 0;
     let control = ct_control(ctx.data(), ctx.data_end(), EthHdr::LEN + ihl, proto);
     let ct = if stateful {
-        ct_classify_egress(key, control)
+        ct_classify_egress(key, control, target)
     } else {
         0
     };
-    let allowed = ct != 2 && admit_established_egress_reply(verdict, ct == 1);
-    let publication_failed = allowed && stateful && ct_record(key, control).failed();
+    let icmp_error = proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type);
+    let asked_for = ct == 1
+        || stateful && verdict.counter == Counter::DroppedDefault && ct_dhcp_answer(key, target);
+    let allowed = ct != 2
+        && if icmp_error {
+            admit_egress_icmp_error(verdict, &cfg, action, || {
+                icmp_related::related_v4_guest(ctx, policy_id, ihl as u32, target)
+            })
+        } else {
+            admit_established_egress_reply(verdict, asked_for)
+        };
+    let publication_failed =
+        allowed && stateful && !icmp_error && ct_record(key, control, 0).failed();
     let allowed = allowed && !publication_failed;
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
@@ -1267,8 +1383,9 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
             ScopedAddr::FULL_PREFIX,
             ScopedAddr::new(policy_id, lpm_key_addr(s.dst_addr)),
         ))
-        .is_some();
-    let icmp_type = s.icmp_type;
+        .is_some()
+        | guest_lists_source(target, policy_id, s.src_addr);
+    let (icmp_type, proto) = (s.icmp_type, s.proto);
     let rule = rule_winner_v4(
         policy_id,
         s.proto,
@@ -1317,12 +1434,23 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
         s.proto,
     );
     let ct = if stateful {
-        ct_classify_egress(key, control)
+        ct_classify_egress(key, control, target)
     } else {
         0
     };
-    let allowed = ct != 2 && admit_established_egress_reply(verdict, ct == 1);
-    let publication_failed = allowed && stateful && ct_record(key, control).failed();
+    let icmp_error = proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type);
+    let asked_for = ct == 1
+        || stateful && verdict.counter == Counter::DroppedDefault && ct_dhcp_answer(key, target);
+    let allowed = ct != 2
+        && if icmp_error {
+            admit_egress_icmp_error(verdict, &cfg, rule_action, || {
+                icmp_related::related_v4_guest(ctx, policy_id, s.ihl_bytes as u32, target)
+            })
+        } else {
+            admit_established_egress_reply(verdict, asked_for)
+        };
+    let publication_failed =
+        allowed && stateful && !icmp_error && ct_record(key, control, 0).failed();
     let allowed = allowed && !publication_failed;
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
@@ -1680,7 +1808,7 @@ pub fn velstra_guest_v6_state(ctx: XdpContext) -> u32 {
     let key = unsafe { &mut *key };
     let policy = key.policy;
     let allowed = egress_state_v6(&decision, key, ctx.data(), ctx.data_end(), || {
-        icmp_related::related_v6_xdp(&ctx, policy, decision.off, target)
+        icmp_related::related_v6_xdp(&ctx, policy, decision.off, target, true)
     });
     if !allowed || !epoch::unchanged(before) {
         return xdp_action::XDP_DROP;
@@ -1722,6 +1850,10 @@ pub fn velstra(ctx: XdpContext) -> u32 {
 
     if !port_identity_ok(&ctx) {
         bump(Counter::DroppedNotYours);
+        return xdp_action::XDP_DROP;
+    }
+    if !port_frame_ok(&ctx) {
+        bump(Counter::DroppedDefault);
         return xdp_action::XDP_DROP;
     }
     // B13, and after identity on purpose: a frame nobody may send is not one to
@@ -2557,6 +2689,12 @@ fn try_egress(ctx: &TcContext) -> Result<i32, ()> {
     let eth: *const EthHdr = unsafe { ptr_at_tc(ctx, 0)? };
     let ethertype = u16::from_be(unsafe { (*eth).ether_type });
     if ethertype != ETHERTYPE_IPV4 {
+        if port_flags(unsafe { (*ctx.skb.skb).ifindex }) & PORT_POLICED != 0
+            && !guest_frame_passes(ctx.data(), ctx.data_end(), ethertype)
+        {
+            bump(Counter::EgressDropped);
+            return Ok(TC_ACT_SHOT as i32);
+        }
         // DP-22, the egress half of the ingress rule above.
         if fail_closed() && !unparsed_frame_passes(ctx.data(), ctx.data_end(), ethertype) {
             return Ok(TC_ACT_SHOT as i32);
@@ -2567,6 +2705,10 @@ fn try_egress(ctx: &TcContext) -> Result<i32, ()> {
     let ipv4 = unsafe { &*ipv4 };
     let ihl_bytes = ipv4.ihl() as usize;
     if ipv4.version() != 4 || ihl_bytes < Ipv4Hdr::LEN {
+        if port_flags(unsafe { (*ctx.skb.skb).ifindex }) & PORT_POLICED != 0 {
+            bump(Counter::EgressDropped);
+            return Ok(TC_ACT_SHOT as i32);
+        }
         return Ok(TC_ACT_OK as i32);
     }
     let proto = ipv4.proto;
@@ -2637,7 +2779,7 @@ fn try_egress(ctx: &TcContext) -> Result<i32, ()> {
                 ScopedAddr::new(policy_id, lpm_key_addr(dst_addr)),
             ))
             .is_some(),
-    );
+    ) | guest_lists_source(ifindex, policy_id, src_addr);
     // Both address dimensions, each collapsed to a scalar at the call — see
     // `lookup_port_rule` for why an `Option` must not survive to this merge.
     // The egress hook: a rule scoped to arriving traffic does not apply here, and
@@ -2786,21 +2928,32 @@ fn try_egress_v4_state(ctx: &TcContext) -> Result<i32, ()> {
     ct_router_normalize(&mut fwkey);
     let control = ct_control(ctx.data(), ctx.data_end(), EthHdr::LEN + ihl_bytes, proto);
     let ct = if stateful {
-        ct_classify_egress(&fwkey, control)
+        ct_classify_egress(&fwkey, control, ifindex)
     } else {
         0
     };
-    let established_for_guest = cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP) && ct == 1;
-    let related = proto == ip_proto::ICMP
-        && icmp_related::error_probe(icmp_type)
+    let established_for_guest = cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+        && (ct == 1
+            || stateful
+                && verdict.counter == Counter::DroppedDefault
+                && ct_dhcp_answer(&fwkey, ifindex));
+    let icmp_error = proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type);
+    let rule_action = if port_rule_present(rule) {
+        Some(port_rule_action(rule))
+    } else {
+        None
+    };
+    let related = icmp_error
         && cfg.has_flag(ConfigFlags::STATEFUL)
         && icmp_related::take_tc(ctx, epoch::egress_snapshot(), icmp_related::CLASSIFIED);
-    let allowed =
-        ct != 2 && admit_established_egress_reply(verdict, established_for_guest || related);
-    let publication_failed = allowed
-        && stateful
-        && !(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
-        && ct_record(&fwkey, control).failed();
+    let allowed = ct != 2
+        && if icmp_error {
+            admit_egress_icmp_error(verdict, &cfg, rule_action, || related)
+        } else {
+            admit_established_egress_reply(verdict, established_for_guest)
+        };
+    let publication_failed =
+        allowed && stateful && !icmp_error && ct_record(&fwkey, control, 0).failed();
     let allowed = allowed && !publication_failed;
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
@@ -2828,7 +2981,7 @@ fn try_egress_v4_state(ctx: &TcContext) -> Result<i32, ()> {
         return Ok(TC_ACT_SHOT as i32);
     }
 
-    if proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type) {
+    if icmp_error {
         // Errors never open or refresh connection state. An explicit allow
         // still permits ordinary unassociated/non-NAT ICMP, unchanged; disabling
         // statefulness disables the exception, not the operator's allow rule.
@@ -3118,7 +3271,7 @@ fn masquerade_egress(
         let key = FirewallKey::ipv4(FlowKey::new(
             policy_id, src_addr, dst_addr, src_port, dst_port, proto,
         ));
-        if ct_record(&key, control).failed() {
+        if ct_record(&key, control, 0).failed() {
             bump(Counter::FirewallStateWriteFailed);
             bump(Counter::EgressDropped);
             return Ok(TC_ACT_SHOT as i32);
@@ -3134,7 +3287,7 @@ fn masquerade_egress(
             policy_id, src_addr, dst_addr, src_port, dst_port, proto,
         ));
         if ct_is_routed_reply(&key, control) {
-            if ct_record(&key, control).failed() {
+            if ct_record(&key, control, 0).failed() {
                 bump(Counter::FirewallStateWriteFailed);
                 bump(Counter::EgressDropped);
                 return Ok(TC_ACT_SHOT as i32);
@@ -3299,6 +3452,7 @@ fn masquerade_egress(
         || ct_record_wire4(
             &FlowKey::new(policy_id, wan_ip, dst_addr, wan_port, dst_port, proto),
             control,
+            0,
         )
         .failed()
     {
@@ -3601,19 +3755,25 @@ fn port_identity_ok(ctx: &XdpContext) -> bool {
     // it liked. A check that says it is in force and is not is worse than no
     // check, because nobody goes looking.
     if flags & PORT_ENFORCE_V6 != 0 && ether_type == ETHERTYPE_IPV6 {
-        return v6_source_bound(ctx, ingress_if);
+        return v6_source_bound(ctx, ingress_if, flags);
     }
 
     if flags & PORT_ENFORCE_V4 == 0 {
         return true;
     }
-    if ether_type != ETHERTYPE_IPV4 {
-        return true;
-    }
-    let Ok(ipv4) = (unsafe { ptr_at::<Ipv4Hdr>(ctx, EthHdr::LEN) }) else {
+    // The address a packet comes from, or the one an ARP message says is here:
+    // both 28 and 26 bytes into the frame hold it as four plain bytes.
+    let at = if ether_type == ETHERTYPE_IPV4 {
+        EthHdr::LEN + 12
+    } else if ether_type == ETHERTYPE_ARP && flags & PORT_GUEST != 0 {
+        EthHdr::LEN + 14
+    } else {
         return true;
     };
-    let src = unsafe { (*ipv4).src_addr };
+    let Ok(src) = (unsafe { ptr_at::<[u8; 4]>(ctx, at) }) else {
+        return true;
+    };
+    let src = unsafe { *src };
     // A guest with no address yet must be able to ask for one: `0.0.0.0` is what
     // DHCP discovery carries, and refusing it would mean a bound port could
     // never obtain the address that makes it valid.
@@ -3651,7 +3811,7 @@ fn port_identity_ok(ctx: &XdpContext) -> bool {
 /// the twenty-four byte key still goes in a per-CPU slot so nothing lands on the
 /// stack that does not have to.
 #[inline(always)]
-fn v6_source_bound(ctx: &XdpContext, ingress_if: u32) -> bool {
+fn v6_source_bound(ctx: &XdpContext, ingress_if: u32, flags: u8) -> bool {
     // The address is at offset 8 of the fixed header. Read as raw bytes rather
     // than through `Ipv6Hdr`, whose `in6_addr` unions this program avoids
     // everywhere else for the same reason.
@@ -3662,25 +3822,21 @@ fn v6_source_bound(ctx: &XdpContext, ingress_if: u32) -> bool {
     // The unspecified address is what duplicate-address detection sends before a
     // workload has an address at all. Refusing it would mean a bound port could
     // never acquire the address that makes it valid — the same reason `0.0.0.0`
-    // is let through on the v4 path.
+    // is let through on the v4 path. What it may ask for is `nd_claim_ok`'s
+    // question.
     if src == [0u8; 16] {
         return true;
     }
-    // Link-local (`fe80::/10`) is let through, and this is the one place IPv6
-    // genuinely differs from IPv4 rather than merely having longer addresses.
-    //
-    // A host does neighbour discovery — router solicitation, neighbour
-    // solicitation and advertisement — from a link-local address it derived for
-    // itself. No platform assigned it, so no platform can have put it in the
-    // bound set, and a port enforcing the bound set strictly would drop the
-    // packets that make IPv6 work at all. A security feature that turns into an
-    // outage is not a security feature.
-    //
-    // What still binds identity on the link is the MAC, which is enforced on the
-    // same frame a few lines above and covers every ethertype. So a workload may
-    // choose its own link-local address and may not pretend to be its
-    // neighbour — which is the property this whole check exists for.
-    if src[0] == 0xfe && (src[1] & 0xc0) == 0x80 {
+    // Link-local (`fe80::/10`): a host derives this address for itself, and
+    // neighbour discovery does not work without one. On a guest's port bound to
+    // a MAC the control plane adds the address that MAC gives (RFC 4291 appendix A)
+    // to the bound set, so it is looked up like any other. Without a MAC there
+    // is nothing to derive it from, and refusing every link-local address would
+    // take IPv6 down altogether.
+    if (flags & PORT_GUEST == 0 || flags & PORT_ENFORCE_MAC == 0)
+        && src[0] == 0xfe
+        && (src[1] & 0xc0) == 0x80
+    {
         return true;
     }
     let Some(key) = PORT_KEY6.get_ptr_mut(0) else {
@@ -3692,6 +3848,58 @@ fn v6_source_bound(ctx: &XdpContext, ingress_if: u32) -> bool {
         (*key).addr = src;
         PORT_ADDRS_V6.get(&*key).is_some()
     }
+}
+
+/// Whether a neighbour discovery message from this port is about an address the
+/// port was given: the target of an advertisement ("this is mine"), and of a
+/// solicitation without a source, which is how a host claims a new address.
+///
+/// The IPv6 source of the first is already checked, and need not be the target.
+/// `probe` is the biased ICMPv6 type, `off` where the message starts.
+#[inline(never)]
+fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool {
+    if !guest_bound_v6(port_flags(ingress_if)) {
+        return true;
+    }
+    let solicits = probe == icmp_type_probe(ICMPV6_NEIGHBOR_SOLICIT);
+    if !solicits && probe != icmp_type_probe(ICMPV6_NEIGHBOR_SOLICIT + 1) {
+        return true;
+    }
+    if solicits {
+        let Some(hdr) = V6_HDR_SCRATCH.get(0) else {
+            return false;
+        };
+        let mut source = 0u8;
+        for at in 8..24 {
+            source |= hdr[at];
+        }
+        if source != 0 {
+            return true;
+        }
+    }
+    let Some(key) = PORT_KEY6.get_ptr_mut(0) else {
+        return false;
+    };
+    unsafe {
+        (*key).ifindex = ingress_if;
+        (*key)._pad = [0; 4];
+        bpf_xdp_load_bytes(ctx.ctx, off as u32 + 8, (&raw mut (*key).addr).cast(), 16) == 0
+            && PORT_ADDRS_V6.get(&*key).is_some()
+    }
+}
+
+/// Whether the gate lets a frame that is neither IP nor ARP go on: always,
+/// unless the port's policy can refuse something and this is not link control
+/// (see [`guest_frame_passes`]).
+#[inline(never)]
+fn port_frame_ok(ctx: &XdpContext) -> bool {
+    let Ok(eth) = (unsafe { ptr_at::<EthHdr>(ctx, 0) }) else {
+        return true;
+    };
+    let kind = u16::from_be(unsafe { (*eth).ether_type });
+    matches!(kind, ETHERTYPE_IPV4 | ETHERTYPE_IPV6 | ETHERTYPE_ARP)
+        || port_flags(ctx.ingress_ifindex() as u32) & PORT_POLICED == 0
+        || guest_frame_passes(ctx.data(), ctx.data_end(), kind)
 }
 
 /// Whether this port may send this frame, spending its length from the port's
@@ -4249,10 +4457,10 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
         && stateful
         && !cookie_syn
         && (!(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
-            && ct_record(&fwkey, control).failed()
+            && ct_record(&fwkey, control, ifindex).failed()
             || fwkey.policy == ROUTER_NAT_POLICY
                 && policy_id != ROUTER_NAT_POLICY
-                && ct_record_wire4(&fkey, control).failed())
+                && ct_record_wire4(&fkey, control, ifindex).failed())
     {
         bump(Counter::DroppedRule);
         (Action::Drop, Counter::FirewallStateWriteFailed)
@@ -4922,6 +5130,10 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // header's next-header — that distinction is the whole point of the walk.
     let upper = walk_ipv6_ext(ctx, next_hdr);
     let proto = upper.proto;
+    // What the rules cannot be asked about does not leave a guest whose policy
+    // can refuse something: a chain not followed to its end, or one that ends
+    // before the ports.
+    let mut judged = !is_ipv6_ext(proto);
     let (mut src_port, mut dst_port) = (0u16, 0u16);
     // ICMPv6's type byte sits where TCP's source port would: same read, same
     // reason, and `l4_present` is what says the chain ended in a real header
@@ -4936,6 +5148,8 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
             let ports = unsafe { *ports };
             src_port = u16::from_be_bytes([ports[0], ports[1]]);
             dst_port = u16::from_be_bytes([ports[2], ports[3]]);
+        } else {
+            judged = false;
         }
     } else if upper.l4_present && proto == ip_proto::ICMPV6 {
         // Four bytes, not one — and on this path it is not a preference: the
@@ -4957,8 +5171,12 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // the real IPv6 source, and source validation reads the real header.
     let meta = PacketMeta::new([0; 4], [0; 4], proto, src_port, dst_port, payload_len);
 
-    // --- Per-policy firewall lookups (same policy space as IPv4) -------------
     let ifindex = ctx.ingress_ifindex() as u32;
+    if !judged && port_flags(ifindex) & PORT_POLICED != 0 {
+        bump(Counter::DroppedDefault);
+        return Ok(xdp_action::XDP_DROP);
+    }
+    // --- Per-policy firewall lookups (same policy space as IPv4) -------------
     let policy_id = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
     let cfg = unsafe { CONFIG.get(&policy_id) }
         .copied()
@@ -4980,8 +5198,18 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // `block-icmp` and state, and without creating any — see
     // `icmpv6_link_control` for the exact shapes and why they are safe.
     if link_control {
+        if !nd_claim_ok(ctx, ifindex, upper.off, icmp_type) {
+            bump(Counter::DroppedNotYours);
+            return Ok(xdp_action::XDP_DROP);
+        }
         bump(Counter::PassedRule);
         return Ok(xdp_action::XDP_PASS);
+    }
+    // Nothing but neighbour discovery has a use for a packet without a source,
+    // and a bound port must not send one from an address it was not given.
+    if src_addr == [0; 16] && guest_bound_v6(port_flags(ifindex)) {
+        bump(Counter::DroppedNotYours);
+        return Ok(xdp_action::XDP_DROP);
     }
 
     // C20: the same gate and the same session as the IPv4 path. Without this a
@@ -5139,7 +5367,7 @@ fn try_velstra_v6_state(ctx: &XdpContext) -> Result<u32, ()> {
     let related = stateful
         && proto == ip_proto::ICMPV6
         && (1..=4).contains(&fwkey.dst_port)
-        && icmp_related::related_v6_xdp(ctx, fwkey.policy, off as u32, ifindex);
+        && icmp_related::related_v6_xdp(ctx, fwkey.policy, off as u32, ifindex, false);
     // DP-15: an ingress-only blocklist lets a listed source answer (see IPv4).
     // The policy verdict from the rule stage already says "blocklisted"; the
     // state facts below are what decide, and an answer passes as established.
@@ -5170,13 +5398,16 @@ fn try_velstra_v6_state(ctx: &XdpContext) -> Result<u32, ()> {
         },
     );
     let (action, counter) = (verdict.action, verdict.counter);
-    let (action, counter) =
-        if action == Action::Pass && stateful && !related && ct_record(fwkey, control).failed() {
-            bump(Counter::DroppedRule);
-            (Action::Drop, Counter::FirewallStateWriteFailed)
-        } else {
-            (action, counter)
-        };
+    let (action, counter) = if action == Action::Pass
+        && stateful
+        && !related
+        && ct_record(fwkey, control, ifindex).failed()
+    {
+        bump(Counter::DroppedRule);
+        (Action::Drop, Counter::FirewallStateWriteFailed)
+    } else {
+        (action, counter)
+    };
     observe(
         fwkey,
         ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
@@ -5280,6 +5511,11 @@ fn egress_rules_v6(
     }
     let upper = walk_ipv6_ext_raw(data, end, hdr[6]);
     let proto = upper.proto;
+    // No rule can be asked about a chain that was not followed to its end, so
+    // no rule admits it into a guest with a policy.
+    if is_ipv6_ext(proto) && port_flags(ifindex) & PORT_POLICED != 0 {
+        return Err(());
+    }
     let (mut src_port, mut dst_port) = (0u16, 0u16);
     let mut icmp_type = 0u8;
     if upper.l4_present && matches!(proto, ip_proto::TCP | ip_proto::UDP) {
@@ -5318,7 +5554,7 @@ fn egress_rules_v6(
                 ScopedAddr6::new(policy_id, destination),
             ))
             .is_some(),
-    );
+    ) | guest_lists_source_v6(ifindex, policy_id, hdr);
     // The v6 tries only; see the ingress path for why the v4 tries must not be
     // asked about an IPv6 packet (DP-11).
     let rule = rule_winner_v6(
@@ -5367,7 +5603,13 @@ fn egress_rules_v6(
     decision.off = upper.off as u32;
     // Arithmetic instead of branches: every `if` here would double the paths
     // the verifier follows out of the rule lookups above.
+    // The filter comes before the rule, so a refusing rule is asked for here.
+    let refused = port_rule_present(rule) & (port_rule_action(rule) as u32 != Action::Pass as u32);
+    let icmp_dropped = ((verdict.counter as u32 == Counter::DroppedIcmp as u32) & !refused) as u32;
+    let keeps_errors = !cfg.has_flag(ConfigFlags::STATEFUL | ConfigFlags::EGRESS_DEFAULT_DROP);
     decision.flags = V6_EGRESS_READY
+        | (icmp_dropped * V6_EGRESS_ICMP_DROP)
+        | (icmp_dropped * keeps_errors as u32 * V6_EGRESS_ERRORS)
         | (stateful as u32 * V6_EGRESS_STATEFUL)
         | ((verdict.action as u32 == Action::Pass as u32) as u32 * V6_EGRESS_PASS)
         | ((verdict.counter as u32 == Counter::DroppedDefault as u32) as u32
@@ -5416,7 +5658,7 @@ fn egress_state_v6(
     let control = ct_control(data, end, decision.off as usize, fwkey.proto);
     let stateful = flags & V6_EGRESS_STATEFUL != 0;
     let ct = if stateful {
-        ct_classify_egress(fwkey, control)
+        ct_classify_egress(fwkey, control, decision.ifindex)
     } else {
         0
     };
@@ -5425,17 +5667,21 @@ fn egress_state_v6(
     // twin of the IPv4 egress RELATED path (DP-21). Only asked where it could
     // change the answer.
     let default_dropped = flags & V6_EGRESS_PASS == 0 && flags & V6_EGRESS_DEFAULT_DROP != 0;
-    let related = default_dropped
+    let icmp_error = fwkey.proto == ip_proto::ICMPV6 && (1..=4).contains(&fwkey.dst_port);
+    let related = (default_dropped || flags & V6_EGRESS_ICMP_DROP != 0)
         && stateful
         && ct != 1
-        && fwkey.proto == ip_proto::ICMPV6
-        && (1..=4).contains(&fwkey.dst_port)
+        && icmp_error
         && is_related();
     let allowed = ct != 2
         && (flags & V6_EGRESS_PASS != 0
-            || (ct == 1 && flags & V6_EGRESS_DEFAULT_DROP != 0)
+            || (flags & V6_EGRESS_DEFAULT_DROP != 0
+                && (ct == 1 || stateful && ct_dhcp_answer(fwkey, decision.ifindex)))
+            // Without connection state every error may be about the guest's own.
+            || (icmp_error && flags & V6_EGRESS_ERRORS != 0)
             || related);
-    let publication_failed = allowed && stateful && !related && ct_record(fwkey, control).failed();
+    let publication_failed =
+        allowed && stateful && !icmp_error && ct_record(fwkey, control, 0).failed();
     let allowed = allowed && !publication_failed;
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
@@ -7362,14 +7608,17 @@ fn synproxy_client(
     let policy = unsafe { IFACE_POLICY.get(&(ctx.ingress_ifindex() as u32)) }
         .copied()
         .unwrap_or(0);
-    if ct_cookie_admitted(&FlowKey::new(
-        policy,
-        src_addr,
-        dst_addr,
-        src_port,
-        dst_port,
-        ip_proto::TCP,
-    ))
+    if ct_cookie_admitted(
+        &FlowKey::new(
+            policy,
+            src_addr,
+            dst_addr,
+            src_port,
+            dst_port,
+            ip_proto::TCP,
+        ),
+        ctx.ingress_ifindex() as u32,
+    )
     .failed()
     {
         // Pending SYN state may remain. Fail closed rather than deleting a key

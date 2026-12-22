@@ -66,15 +66,20 @@ pub struct StateMap {
 /// The map types a state map may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapKind {
+    // In this order: the position is hashed into the name of the directory that
+    // released agents pinned their state under.
     LruHash,
     Array,
+    Hash,
 }
 
 impl MapKind {
     fn matches(self, kind: MapType) -> bool {
         matches!(
             (self, kind),
-            (MapKind::LruHash, MapType::LruHash) | (MapKind::Array, MapType::Array)
+            (MapKind::Hash, MapType::Hash)
+                | (MapKind::LruHash, MapType::LruHash)
+                | (MapKind::Array, MapType::Array)
         )
     }
 }
@@ -117,6 +122,20 @@ pub fn state_maps(sizing: &Sizing) -> [StateMap; 4] {
             max_entries: 2,
         },
     ]
+}
+
+/// The numbers `FW_FLOWS` calls guest ports by, pinned beside it.
+///
+/// Not one of [`state_maps`]: agents before it pinned state without numbers, and
+/// that state is still good. It names no port, so the numbers start afresh.
+pub fn port_numbers() -> StateMap {
+    StateMap {
+        name: crate::port_numbers::MAP,
+        kind: MapKind::Hash,
+        key_size: size::<u32>(),
+        value_size: size::<velstra_common::PortNumber>(),
+        max_entries: 8192,
+    }
 }
 
 /// The directory name state is pinned under: every property that decides
@@ -232,6 +251,8 @@ pub struct StateDir {
     pub path: PathBuf,
     /// The previous agent's maps are reused; `false` means fresh tables.
     pub adopted: bool,
+    /// So are its port numbers.
+    pub numbers_adopted: bool,
 }
 
 impl Persist {
@@ -285,7 +306,22 @@ impl Persist {
         if adopted {
             info!("adopting the connection state of the previous agent ({tag})");
         }
-        Ok(StateDir { path, adopted })
+        let numbers = port_numbers();
+        let pin = path.join(numbers.name);
+        let numbers_adopted = pin.exists()
+            && match check_pinned(&pin, &numbers) {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!("not adopting pinned {}: {error:#}", numbers.name);
+                    remove_pin(&pin)?;
+                    false
+                }
+            };
+        Ok(StateDir {
+            path,
+            adopted,
+            numbers_adopted,
+        })
     }
 
     /// Point the loader's state maps at `dir`: reused when pinned there,
@@ -457,6 +493,19 @@ mod tests {
 
     fn maps() -> [StateMap; 4] {
         state_maps(&Sizing::for_connections(65_536))
+    }
+
+    #[test]
+    fn the_state_of_release_0_6_0_is_still_found() {
+        // The directory an agent of that release made for these tables.
+        let mut maps = maps();
+        maps[0].max_entries = 98_304;
+        maps[1].max_entries = 32_768;
+        maps[2].max_entries = 32_768;
+        let identity: Vec<_> = ["tapa", "tapb", "tapc", "tapd"]
+            .map(|name| (name.to_string(), 2))
+            .into();
+        assert_eq!(layout_tag(&maps, &identity), "state-e85c12c1036169cb");
     }
 
     #[test]

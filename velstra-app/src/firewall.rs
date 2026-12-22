@@ -29,12 +29,13 @@ use velstra_common::{
     Action, AliasSet, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING,
     CgnatLayout, Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet,
     FlowKey, FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS,
-    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6,
-    PortBinding, PortFwd, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, RouteEntry,
-    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, Srv6Config, Srv6Endpoint,
-    Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey,
-    TunnelEndpoint, TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
+    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_GUEST, PORT_POLICED, PORT_RULE_OUT_ONLY, PolicyId,
+    PortAddr4, PortAddr6, PortBinding, PortFwd, PortalClientKey, PortalGate, PortalSeenKey,
+    RateBucket, RouteEntry, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6,
+    ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue,
+    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow,
+    SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac,
+    port_rule_value,
 };
 use velstra_config::{
     PolicyConfig, PortIdentity, ResolvedEsPin, ResolvedEsPort, ResolvedFloodVtep,
@@ -43,6 +44,8 @@ use velstra_config::{
     ResolvedSrv6, ResolvedSrv6Flood, ResolvedSrv6IrbRoute, ResolvedSrv6LocalSid, ResolvedSrv6Route,
     ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
 };
+
+use crate::port_numbers::{Identity, KernelPortNumbers};
 
 mod segment;
 
@@ -1001,6 +1004,11 @@ impl Firewall {
         crate::spb::size_maps(&mut loader, cfg.spb.as_ref());
         if let Some(dir) = &state_dir {
             crate::persist::Persist::apply(&mut loader, &dir.path, &state_maps);
+            crate::persist::Persist::apply(
+                &mut loader,
+                &dir.path,
+                &[crate::persist::port_numbers()],
+            );
         }
         if cfg.ha.is_some() {
             loader.map_pin_path("HA_DEADLINE", std::path::Path::new(crate::ha::DEADLINE_PIN));
@@ -1009,6 +1017,14 @@ impl Firewall {
         let mut ebpf = loader
             .load(&object)
             .context("loading embedded eBPF object")?;
+        // Before the first port is numbered, and before anything is attached.
+        let mut numbers = KernelPortNumbers::open(&ebpf)?;
+        if state_dir
+            .as_ref()
+            .is_some_and(|dir| dir.adopted && !dir.numbers_adopted)
+        {
+            numbers.skip_used(&ebpf)?;
+        }
         // The guard goes on before anything is attached; the held links among
         // its links stay down until the firewall's own hooks are in place too.
         let mut ha_guarded = BTreeMap::new();
@@ -1205,7 +1221,8 @@ impl Firewall {
             if xdp_links.contains_key(iface) {
                 continue;
             }
-            let (chosen, link) = attach_with_fallback(program, iface, mode, persist.as_ref())?;
+            let (chosen, link) =
+                attach_with_fallback(program, iface, mode, persist.as_ref(), &mut numbers)?;
             xdp_links.insert(iface.clone(), link);
             attached.push((iface.clone(), chosen));
         }
@@ -1614,12 +1631,14 @@ impl Firewall {
                 .insert(ifindex, policy_id, 0)
                 .with_context(|| format!("assigning {iface} to policy {policy_id}"))?;
         }
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
         let program: &mut Xdp = self
             .ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let (chosen, link) =
+            attach_with_fallback(program, iface, mode, self.persist.as_ref(), &mut numbers)?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
@@ -1736,12 +1755,14 @@ impl Firewall {
                     .with_context(|| format!("registering local redirect device {iface}"))?;
             }
         }
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
         let program: &mut Xdp = self
             .ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let (chosen, link) =
+            attach_with_fallback(program, iface, mode, self.persist.as_ref(), &mut numbers)?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
@@ -2373,6 +2394,13 @@ impl Firewall {
         let update = (|| -> Result<HashSet<MappingKey>> {
             self.sync_egress_attachments(&merged)?;
             let egress_hooked = egress_interfaces(&merged, &self.egress_candidates(&merged), true);
+            // For an interface that becomes a guest's port only now.
+            let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
+            for link in self.xdp_links.values() {
+                if let Some(pin) = &link.pin {
+                    numbers.attached(link.ifindex, pin.link_id);
+                }
+            }
             apply_config_quiesced(
                 &mut self.ebpf,
                 &merged,
@@ -5231,12 +5259,23 @@ fn program_port_bindings(
         }
     }
 
-    let bound: Vec<(u32, &PortIdentity)> = interfaces
+    let unbound = PortIdentity {
+        mac: None,
+        v4: Vec::new(),
+        v6: Vec::new(),
+    };
+    let bound: Vec<(u32, u8, &PortIdentity)> = interfaces
         .iter()
         .filter_map(|i| {
-            let identity = i.binding.as_ref()?;
+            // A guest's port without a binding has an entry as well: the entry
+            // is what says that a guest is there.
+            let identity = match (&i.binding, i.guest) {
+                (Some(identity), _) => identity,
+                (None, 0) => return None,
+                (None, _) => &unbound,
+            };
             match if_nametoindex(&i.name) {
-                Ok(idx) => Some((idx, identity)),
+                Ok(idx) => Some((idx, i.guest, identity)),
                 Err(_) => {
                     warn!("port binding skipped: no interface named {}", i.name);
                     None
@@ -5245,12 +5284,32 @@ fn program_port_bindings(
         })
         .collect();
 
+    // Numbered before the binding says that a guest is there.
+    let vnis: BTreeMap<u32, u32> = interfaces
+        .iter()
+        .filter(|i| i.guest & PORT_GUEST != 0)
+        .filter_map(|i| Some((if_nametoindex(&i.name).ok()?, i.vni)))
+        .collect();
+    let guests = bound
+        .iter()
+        .filter_map(|(index, _, identity)| {
+            Some((
+                *index,
+                Identity {
+                    vni: *vnis.get(index)?,
+                    mac: identity.mac.unwrap_or([0; 6]),
+                },
+            ))
+        })
+        .collect();
+    KernelPortNumbers::open(ebpf)?.sync(&guests)?;
+
     // No early return on an empty set. Unbinding the last port is exactly when
     // the map must be emptied, and returning here left every binding in force.
-    let keep_ports: HashSet<u32> = bound.iter().map(|(idx, _)| *idx).collect();
+    let keep_ports: HashSet<u32> = bound.iter().map(|(idx, ..)| *idx).collect();
     let keep_v4: HashSet<PortAddr4> = bound
         .iter()
-        .flat_map(|(idx, id)| {
+        .flat_map(|(idx, _, id)| {
             id.v4
                 .iter()
                 .map(move |a| PortAddr4::new(*idx, u32::from_ne_bytes(a.octets())))
@@ -5258,7 +5317,7 @@ fn program_port_bindings(
         .collect();
     let keep_v6: HashSet<PortAddr6> = bound
         .iter()
-        .flat_map(|(idx, id)| id.v6.iter().map(move |a| PortAddr6::new(*idx, a.octets())))
+        .flat_map(|(idx, _, id)| id.v6.iter().map(move |a| PortAddr6::new(*idx, a.octets())))
         .collect();
 
     {
@@ -5267,11 +5326,11 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_BINDINGS map missing"))?,
         )?;
         drop_unlisted(&mut bindings, &keep_ports)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, guest, identity) in &bound {
             bindings
                 .insert(
                     ifindex,
-                    PortBinding::new(identity.mac.unwrap_or([0; 6]), identity.flags()),
+                    PortBinding::new(identity.mac.unwrap_or([0; 6]), identity.flags() | guest),
                     0,
                 )
                 .with_context(|| format!("binding port {ifindex}"))?;
@@ -5287,7 +5346,7 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_ADDRS_V4 map missing"))?,
         )?;
         drop_unlisted(&mut v4, &keep_v4)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, _, identity) in &bound {
             for addr in &identity.v4 {
                 // Network order, exactly as it sits in the header the data plane
                 // reads: converting on one side only is how a binding silently
@@ -5308,7 +5367,7 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_ADDRS_V6 map missing"))?,
         )?;
         drop_unlisted(&mut v6, &keep_v6)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, _, identity) in &bound {
             for addr in &identity.v6 {
                 v6.insert(PortAddr6::new(*ifindex, addr.octets()), 1, 0)
                     .with_context(|| format!("binding {addr} to port {ifindex}"))?;
@@ -6500,7 +6559,7 @@ fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
 ///
 /// The XDP ingress hook is attached to every configured interface; this one is
 /// attached only where something needs it, because it is a second verdict stage
-/// in the path of traffic nobody asked us to filter. Five things need it:
+/// in the path of traffic nobody asked us to filter. Six things need it:
 ///
 /// * `--egress`, the opt-in egress firewall, over the `--iface` set;
 /// * an interface that **masquerades** (the SNAT happens here) or **clamps MSS**
@@ -6511,6 +6570,8 @@ fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
 /// * a policy with **egress default drop** or **egress ICMP drop**. On a guest
 ///   tap this hook sees packets entering the guest, so omitting it makes a cloud
 ///   security group look active while every inbound packet passes;
+/// * a **guest's port** whose policy can refuse anything else: a rule without a
+///   direction and a blocklist hold for what the guest receives as well;
 /// * a **stateful** policy that does not pass by default. The ingress hook
 ///   records a flow when it admits one, so a reply to something that *arrived*
 ///   is covered — but a connection the box itself starts never crosses that hook
@@ -6554,7 +6615,8 @@ fn egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Ve
         let drops_egress = cfg
             .policies
             .iter()
-            .any(|p| p.id == i.policy && restricts_guest_inbound(&p.global));
+            .any(|p| p.id == i.policy && restricts_guest_inbound(&p.global))
+            || i.guest & PORT_POLICED != 0;
         if out_scoped.contains(&i.policy) || needs_reply_state.contains(&i.policy) || drops_egress {
             push(&i.name, &mut out);
         }
@@ -6802,7 +6864,7 @@ fn attach_egress_one(
     };
     let path = persist.link_path(crate::persist::LinkRole::Egress, iface);
     if path.exists() {
-        match swap_pinned::<SchedClassifierLink>(&path, |link| {
+        match swap_pinned::<SchedClassifierLink>(&path, |link, _| {
             let id = program.attach_to_link(link)?;
             Ok(program.take_link(id)?)
         }) {
@@ -6887,22 +6949,28 @@ fn attach_with_fallback(
     iface: &str,
     mode: AttachMode,
     persist: Option<&crate::persist::Persist>,
+    numbers: &mut KernelPortNumbers,
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
     let ifindex = if_nametoindex(iface)?;
     let Some(persist) = persist else {
+        numbers.attaching(ifindex, None);
         let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
         return Ok((chosen, InterfaceLink::new(iface, ifindex, link)?));
     };
-    if let Some(adopted) = adopt_xdp(program, iface, ifindex, mode, persist)? {
+    if let Some(adopted) = adopt_xdp(program, iface, ifindex, mode, persist, numbers)? {
         return Ok(adopted);
     }
+    numbers.attaching(ifindex, None);
     let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
     let path = persist.link_path(crate::persist::LinkRole::Xdp(xdp_mode_name(chosen)), iface);
     match pin_link::<XdpLink>(link, &path) {
-        Ok((link, pin)) => Ok((
-            chosen,
-            InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
-        )),
+        Ok((link, pin)) => {
+            numbers.attached(ifindex, pin.link_id);
+            Ok((
+                chosen,
+                InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
+            ))
+        }
         Err(error) => {
             // The failed pin released the attachment; take one that at least
             // lives as long as this agent.
@@ -6947,16 +7015,20 @@ fn adopt_xdp(
     ifindex: u32,
     mode: AttachMode,
     persist: &crate::persist::Persist,
+    numbers: &mut KernelPortNumbers,
 ) -> Result<Option<(XdpMode, InterfaceLink<XdpLink>)>> {
     for (name, path) in persist.xdp_pins(iface)? {
         let chosen = xdp_mode_of(name);
         if mode.candidates().contains(&chosen) {
-            match swap_pinned::<XdpLink>(&path, |link| {
+            match swap_pinned::<XdpLink>(&path, |link, link_id| {
+                // This program runs on the interface from here on.
+                numbers.attaching(ifindex, Some(link_id));
                 let id = program.attach_to_link(link)?;
                 Ok(program.take_link(id)?)
             }) {
                 Ok((link, link_id)) => {
                     log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
+                    numbers.attached(ifindex, link_id);
                     let pin = LinkPin { path, link_id };
                     return Ok(Some((
                         chosen,
@@ -6976,7 +7048,10 @@ fn adopt_xdp(
 
 /// Open the pinned link at `path` and hand it to `update`, which swaps the new
 /// program in. Returns the updated link and its kernel id.
-fn swap_pinned<L>(path: &std::path::Path, update: impl FnOnce(L) -> Result<L>) -> Result<(L, u32)>
+fn swap_pinned<L>(
+    path: &std::path::Path,
+    update: impl FnOnce(L, u32) -> Result<L>,
+) -> Result<(L, u32)>
 where
     L: TryFrom<aya::programs::links::FdLink, Error = aya::programs::links::LinkError>,
 {
@@ -6985,7 +7060,7 @@ where
     );
     let link_id = link.info().context("reading the pinned link")?.id();
     let typed = L::try_from(link).context("the pin is not this kind of attachment")?;
-    Ok((update(typed).context("bpf_link_update")?, link_id))
+    Ok((update(typed, link_id).context("bpf_link_update")?, link_id))
 }
 
 /// Pin a freshly attached `link` at `path`. Consumes it: on failure the
@@ -8201,6 +8276,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate,
         };
@@ -8252,6 +8328,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -8287,6 +8364,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -8469,6 +8547,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -8483,6 +8562,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -8524,6 +8604,7 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
             rate_limit_mbit: None,
             activate: false,
         };
@@ -8556,6 +8637,17 @@ mod tests {
         // nothing for the hook to record.
         cfg.policies = vec![policy(1, Action::Drop, false)];
         assert!(egress_interfaces(&cfg, &[], false).is_empty());
+
+        // Except on a guest's port: what leaves it enters the guest, and the
+        // policy may refuse that by a rule or by its blocklist alone.
+        cfg.interfaces = vec![ResolvedInterface {
+            guest: PORT_GUEST | PORT_POLICED,
+            ..iface("tap0", 1)
+        }];
+        assert_eq!(egress_interfaces(&cfg, &[], false), ["tap0"]);
+        cfg.interfaces[0].guest = PORT_GUEST;
+        assert!(egress_interfaces(&cfg, &[], false).is_empty());
+        cfg.interfaces = vec![iface("eth0", 1)];
 
         // Even a default-pass policy must observe the SYN-ACK to advance its
         // TCP state before the client's ACK arrives at ingress.

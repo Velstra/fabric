@@ -1934,6 +1934,7 @@ impl Topology {
                     // The segment itself, with its DF and split-horizon state,
                     // is added by whoever knows the EVPN state (the controller).
                     esi: port.esi.map(|e| velstra_config::fmt_esi(&e)),
+                    guest: true,
                 });
             } else if local_vnis.contains(&port.vni) {
                 // Skip a remote port whose host is absent (corrupted/partial

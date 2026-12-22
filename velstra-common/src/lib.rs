@@ -118,10 +118,11 @@ pub use overlay::{
     plan_irb, plan_na_reply, write_encap,
 };
 pub use packet::{
-    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_ENFORCE_MAC, PORT_ENFORCE_V4,
-    PORT_ENFORCE_V6, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey, RawFraming,
-    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_passes_unfiltered, icmp_reply_probe,
+    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_ENFORCE_MAC,
+    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PacketMeta, PolicyId, PortAddr4,
+    PortAddr6, PortBinding, PortKey, PortNumber, RawFraming, ScopedAddr, ScopedAddr6,
+    ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
+    ScopedSrcPortKey6, ethertype_is_link_control, ethertype_passes_unfiltered, icmp_reply_probe,
     icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
     llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
 };
@@ -135,11 +136,11 @@ pub use pmtu::{
 pub use policy::{
     Action, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, Counter, MAX_BLOCKLIST, MAX_RULE_LIMITS,
     PORT_RULE_IN_ONLY, PORT_RULE_LOG, PORT_RULE_OUT_ONLY, PORT_RULE_PRESENT, PORT_RULE_V4_ONLY,
-    PORT_RULE_V6_ONLY, StateFacts, VERDICT_REASONS, Verdict, admit_established_egress_reply,
-    blocklist_refuses_egress, blocklist_refuses_ingress, decide, decide_egress, egress_posture,
-    port_rule_action, port_rule_bits, port_rule_denies, port_rule_excluded, port_rule_limit,
-    port_rule_logs, port_rule_present, port_rule_value, port_rule_winner, port_rule_with_limit,
-    stateful_verdict,
+    PORT_RULE_V6_ONLY, StateFacts, VERDICT_REASONS, Verdict, admit_egress_icmp_error,
+    admit_established_egress_reply, blocklist_refuses_egress, blocklist_refuses_ingress, decide,
+    decide_egress, egress_posture, port_rule_action, port_rule_bits, port_rule_denies,
+    port_rule_excluded, port_rule_limit, port_rule_logs, port_rule_present, port_rule_value,
+    port_rule_winner, port_rule_with_limit, stateful_verdict,
 };
 pub use portal::{
     PortalClientKey, PortalGate, PortalSeenKey, gate_admits_unauthenticated, v6_source_is_v4_mapped,

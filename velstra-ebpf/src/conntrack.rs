@@ -403,26 +403,42 @@ fn scratch_key4(key: &mut FirewallKey, flow: &FlowKey) {
 /// expiry still denies stale state; physical reclamation needs a writer fence.
 #[inline(never)]
 pub(super) fn ct_classify(key: &FirewallKey, control: u8) -> u8 {
-    classify(key, control, false)
+    classify(key, control, 0)
 }
 
 /// A valid tracked packet that the guest it is about to enter never asked for.
 pub(super) const CT_NOT_ASKED_FOR: u8 = 3;
 
-/// [`ct_classify`] for a packet about to leave an interface: a tracked packet
-/// the receiving side takes no part in is [`CT_NOT_ASKED_FOR`] instead of 1. It
-/// is still valid, so a rule can admit it, but it cannot override an inbound
-/// default drop. See [`FirewallState::receiver_takes_part`].
+/// [`ct_classify`] for a packet about to leave `port`: if a guest is behind it
+/// that has sent nothing on this connection, a tracked packet is
+/// [`CT_NOT_ASKED_FOR`] instead of 1. It is still valid, so a rule can admit it,
+/// but it cannot override an inbound default drop. See
+/// [`FirewallState::wanted_by`].
 ///
 /// A router-NAT identity stays 1: a configured forward created it, and that is
-/// the permission.
+/// the permission. So does any connection through an interface without a guest,
+/// where a router forwards what one side opened to the other.
 #[inline(never)]
-pub(super) fn ct_classify_egress(key: &FirewallKey, control: u8) -> u8 {
-    classify(key, control, true)
+pub(super) fn ct_classify_egress(key: &FirewallKey, control: u8, port: u32) -> u8 {
+    classify(key, control, port)
+}
+
+/// Whether live state shows that the guest behind `port` wants packets with
+/// this key. For what is not itself part of a connection: an ICMP error about
+/// one, the answer to a request that was broadcast. True on an interface
+/// without a guest.
+#[inline(never)]
+pub(super) fn ct_wanted(key: &FirewallKey, port: u32) -> bool {
+    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+        return false;
+    };
+    state.phase != FirewallState::RESET
+        && !state.expired(key.proto, unsafe { bpf_ktime_get_ns() }, timeouts())
+        && (!super::guest_port(port) || state.wanted_by(super::port_number(port)))
 }
 
 #[inline(always)]
-fn classify(key: &FirewallKey, control: u8, egress: bool) -> u8 {
+fn classify(key: &FirewallKey, control: u8, egress: u32) -> u8 {
     let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
         // DP-37: scans and malformed flag combinations never belong to a
         // connection. Port zero marks a non-first fragment (no TCP header).
@@ -442,14 +458,45 @@ fn classify(key: &FirewallKey, control: u8, egress: bool) -> u8 {
     if verdict == 1 && key.proto == ip_proto::TCP && control & tcp_flags::RST != 0 {
         verdict = reset_verdict(state, control);
     }
-    if egress
+    if egress != 0
         && verdict == 1
         && key.policy != ROUTER_NAT_POLICY
-        && !state.receiver_takes_part(key.proto)
+        && super::guest_port(egress)
+        && !state.wanted_by(super::port_number(egress))
     {
         return CT_NOT_ASKED_FOR;
     }
     verdict
+}
+
+/// Whether a UDP packet about to leave `port` answers a DHCP request the guest
+/// behind it has sent. The request went to everybody, so the answer matches no
+/// connection: it is looked up under the address the request was sent to. Both
+/// to the guest without an address (`0.0.0.0`) and to one renewing.
+#[inline(never)]
+pub(super) fn ct_dhcp_answer(key: &FirewallKey, port: u32) -> bool {
+    let v4 = key.family == 4 && key.src_port == 67 && key.dst_port == 68;
+    let v6 = key.family == 6 && key.src_port == 547 && key.dst_port == 546;
+    if key.proto != ip_proto::UDP || !(v4 || v6) || !super::guest_port(port) {
+        return false;
+    }
+    let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    let asked = unsafe {
+        (*scratch).key = *key;
+        &mut (*scratch).key
+    };
+    if v6 {
+        asked.src = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
+        return ct_wanted(asked, port);
+    }
+    asked.src = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if ct_wanted(asked, port) {
+        return true;
+    }
+    asked.dst = [0; 16];
+    ct_wanted(asked, port)
 }
 
 /// Preserve an admitted WAN-initiated connection's routed response. This reads
@@ -484,14 +531,16 @@ pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
     )
 }
 
+/// Record an admitted packet. `port` is the interface it entered the host at,
+/// or 0 where it is only leaving: its sender is known only on entry.
 #[inline(never)]
-pub(super) fn ct_record(key: &FirewallKey, control: u8) -> StatePublication {
+pub(super) fn ct_record(key: &FirewallKey, control: u8, port: u32) -> StatePublication {
     let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
         return StatePublication::Failed;
     };
     unsafe {
         (*scratch).key = *key;
-        record_scratch(scratch, control)
+        record_scratch(scratch, control, port)
     }
 }
 
@@ -499,7 +548,7 @@ pub(super) fn ct_record(key: &FirewallKey, control: u8) -> StatePublication {
 /// canonical NAT identity. Only called after the real ingress verdict admits
 /// the packet; it cannot create state from an untracked non-opener.
 #[inline(never)]
-pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8) -> StatePublication {
+pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8, port: u32) -> StatePublication {
     if !matches!(flow.proto, ip_proto::TCP | ip_proto::UDP) {
         return StatePublication::NoChange;
     }
@@ -508,13 +557,13 @@ pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8) -> StatePublication {
     };
     unsafe {
         scratch_key4(&mut (*scratch).key, flow);
-        record_scratch(scratch, control)
+        record_scratch(scratch, control, port)
     }
 }
 
 #[inline(always)]
-unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication {
-    // The two callers own this CPU's scratch slot and initialize its key first.
+unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> StatePublication {
+    // The callers own this CPU's scratch slot and initialize its key first.
     let now = unsafe { bpf_ktime_get_ns() };
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
@@ -543,6 +592,7 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication
             None
         };
         let old_phase = (*scratch).state.phase;
+        let mut opened = false;
         if let Some(phase) = phase {
             if phase == FirewallState::RESET && !reset_tears_down(&(*scratch).state, control) {
                 // In-window but not exact (RFC 5961 challenge-ACK case), or a
@@ -555,7 +605,9 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication
             (*scratch).state.reply = 0;
             (*scratch).state.acks = [0; 2];
             (*scratch).state.windows = [0; 2];
-            (*scratch).state.track = 0;
+            // Nobody has sent the other way yet.
+            (*scratch).state.track = FirewallState::receiver_track(0);
+            opened = true;
         } else {
             return StatePublication::NoChange;
         }
@@ -569,6 +621,20 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication
         (*scratch).state.last_seen_ns = now;
         (*scratch).state.age_ns = 0;
         (*scratch).reverse_state = (*scratch).state.reverse();
+        // What comes back goes to the port this packet came from. Where that is
+        // not known, on the way out, the other direction keeps what it says.
+        let receiver = if port != 0 {
+            FirewallState::receiver_track(super::port_number(port))
+        } else if opened {
+            FirewallState::receiver_track(0)
+        } else {
+            match FW_FLOWS.get(&(*scratch).reverse) {
+                Some(reverse) => reverse.track,
+                None => FirewallState::receiver_track(0),
+            }
+        };
+        (*scratch).reverse_state.track =
+            FirewallState::join_track((*scratch).state.track, receiver);
         if (*scratch).state.phase == FirewallState::RESET {
             // Reset deletion ownership is a separate unresolved boundary. Do
             // not present this historical best-effort cleanup as publication.
@@ -643,9 +709,10 @@ pub(super) fn ct_router_open(flow: &FlowKey, control: u8) -> StatePublication {
     }
 }
 
-/// The SYN-cookie engine has authenticated and completed the client handshake.
+/// The SYN-cookie engine has authenticated and completed the handshake of the
+/// client behind `port`, whose packets so far were not recorded.
 #[inline(never)]
-pub(super) fn ct_cookie_admitted(flow: &FlowKey) -> StatePublication {
+pub(super) fn ct_cookie_admitted(flow: &FlowKey, port: u32) -> StatePublication {
     let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
         return StatePublication::Failed;
     };
@@ -660,6 +727,7 @@ pub(super) fn ct_cookie_admitted(flow: &FlowKey) -> StatePublication {
             ..FirewallState::UNTRACKED
         };
         (*scratch).reverse_state = (*scratch).state.reverse();
+        (*scratch).reverse_state.track = FirewallState::receiver_track(super::port_number(port));
         publish_scratch(scratch)
     }
 }
@@ -694,7 +762,7 @@ pub(super) fn ct_synproxy_acked(flow: &FlowKey) -> StatePublication {
         key.src[..4].copy_from_slice(&dst.to_ne_bytes());
         key.dst[..4].copy_from_slice(&src.to_ne_bytes());
         core::mem::swap(&mut key.src_port, &mut key.dst_port);
-        record_scratch(scratch, tcp_flags::ACK)
+        record_scratch(scratch, tcp_flags::ACK, 0)
     }
 }
 

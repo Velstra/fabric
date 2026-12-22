@@ -125,6 +125,19 @@ pub const fn ethertype_passes_unfiltered(ethertype: u16) -> bool {
     )
 }
 
+/// Whether a frame of this EtherType passes a guest port whose policy can
+/// refuse something ([`PORT_POLICED`]): link control that cannot carry IP.
+///
+/// Narrower than [`ethertype_passes_unfiltered`]. That one asks what a link
+/// needs, and admits encapsulations whose payload is judged on an interface of
+/// its own. Behind a guest port there is no such interface: the guest itself
+/// opens the VLAN tag or the PPPoE session, and finds the packet its policy
+/// refuses.
+#[inline(always)]
+pub const fn ethertype_is_link_control(ethertype: u16) -> bool {
+    matches!(ethertype, 0x0806 | 0x88cc | 0x888e | 0x8809)
+}
+
 /// The largest value of the Ethernet type/length field that is a **length**
 /// (IEEE 802.3 §3.2.6): a frame whose field is at most this carries an 802.2
 /// LLC header after it instead of an EtherType payload.
@@ -1019,12 +1032,48 @@ pub struct PortBinding {
     pub _pad: u8,
 }
 
+/// What the agent calls one port for as long as it exists: the value of
+/// `PORT_NUMBERS`, by interface index.
+///
+/// An interface index does not name a port in connection state. It can be used
+/// again once its interface is gone, and it can be larger than the bits
+/// [`crate::FirewallState::track`] has for it. A number is given out once and
+/// never again while state that names it can exist: every attachment to a new
+/// interface gets one, and so does a port that takes over another identity.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PortNumber {
+    /// Zero: the port has none, so no state names it.
+    pub number: u32,
+    /// The kernel's id of the pinned hook on the interface, or zero. It ends
+    /// with the interface, so it tells a later agent whether this is the same.
+    pub link: u32,
+    pub vni: u32,
+    pub mac: [u8; 6],
+    /// Explicit padding, always zero.
+    pub _pad: [u8; 2],
+}
+
+impl PortNumber {
+    /// The largest number connection state has room for.
+    pub const MAX: u32 = u32::MAX >> 5;
+}
+
 /// Enforce the source MAC on this port.
 pub const PORT_ENFORCE_MAC: u8 = 1 << 0;
 /// Enforce the source IPv4 against [`PortAddr4`].
 pub const PORT_ENFORCE_V4: u8 = 1 << 1;
 /// Enforce the source IPv6 against [`PortAddr6`].
 pub const PORT_ENFORCE_V6: u8 = 1 << 2;
+/// A guest is behind this port: what leaves the interface enters the guest.
+pub const PORT_GUEST: u8 = 1 << 3;
+/// The port's policy can refuse something. What the data plane cannot judge
+/// then does not pass a [`PORT_GUEST`] port, see
+/// [`crate::ethertype_is_link_control`].
+pub const PORT_POLICED: u8 = 1 << 4;
+/// The port's policy has a blocklist, so what enters the guest is looked up in
+/// it by source as well.
+pub const PORT_BLOCKLIST: u8 = 1 << 5;
 
 impl PortBinding {
     #[inline]
@@ -1087,6 +1136,8 @@ impl PortAddr6 {
 // SAFETY: `#[repr(C)]`, integer/byte fields, padding zeroed — POD.
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PortBinding {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PortNumber {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PortAddr4 {}
 #[cfg(feature = "user")]

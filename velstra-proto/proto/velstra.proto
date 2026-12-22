@@ -853,6 +853,8 @@ message InterfaceAssignment {
   // The EVPN Ethernet Segment this interface attaches to (an ESI naming one of
   // `NodeConfig.ethernet_segments`). Absent = single-homed.
   optional string esi = 13;
+  // A guest is behind this interface. An agent up to 0.6.0 ignores it.
+  bool guest = 14;
 }
 
 message PortRule {

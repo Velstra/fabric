@@ -894,9 +894,68 @@ pub fn admit_established_egress_reply(verdict: Verdict, established: bool) -> bo
     verdict.action == Action::Pass || (established && verdict.counter == Counter::DroppedDefault)
 }
 
+/// The same for an ICMP error (unreachable, packet too big, time exceeded).
+///
+/// Errors carry path-MTU discovery, so an error about a packet the guest has
+/// sent (`related`) enters it past the default drop and past the ICMP filter.
+/// A policy that keeps no connection state cannot tell whose packet it is; its
+/// ICMP filter then lets every error through, its default drop does not. An
+/// explicit rule and the blocklist stay final: `rule` is asked separately,
+/// because the filter comes before it and hides it in the verdict.
+#[inline(always)]
+pub fn admit_egress_icmp_error(
+    verdict: Verdict,
+    cfg: &GlobalConfig,
+    rule: Option<Action>,
+    related: impl FnOnce() -> bool,
+) -> bool {
+    match verdict.counter {
+        Counter::DroppedDefault => related(),
+        Counter::DroppedIcmp => {
+            if matches!(rule, Some(Action::Drop | Action::Reject)) {
+                false
+            } else if cfg.has_flag(ConfigFlags::STATEFUL) {
+                related()
+            } else {
+                !cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+            }
+        }
+        _ => verdict.action == Action::Pass,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icmp_error_enters_a_guest_only_where_it_may_be_about_its_own_packet() {
+        let meta = PacketMeta::new([10, 0, 0, 1], [10, 0, 0, 2], ip_proto::ICMP, 0, 0, 60);
+        let icmp = ConfigFlags::DROP_ICMP | ConfigFlags::EGRESS_DROP_ICMP;
+        let admitted = |flags, rule, related| {
+            let cfg = GlobalConfig::new(Action::Pass, flags);
+            let verdict = decide_egress(&meta, &cfg, false, rule);
+            admit_egress_icmp_error(verdict, &cfg, rule, || related)
+        };
+        for flags in [ConfigFlags::EGRESS_DEFAULT_DROP, icmp] {
+            assert!(admitted(flags | ConfigFlags::STATEFUL, None, true));
+            assert!(!admitted(flags | ConfigFlags::STATEFUL, None, false));
+            assert!(!admitted(
+                flags | ConfigFlags::STATEFUL,
+                Some(Action::Drop),
+                true
+            ));
+        }
+        // Without state: past the filter, not past the default.
+        assert!(admitted(icmp, None, false));
+        assert!(!admitted(
+            icmp | ConfigFlags::EGRESS_DEFAULT_DROP,
+            None,
+            false
+        ));
+        assert!(admitted(0, None, false));
+        assert!(!admitted(icmp, Some(Action::Drop), false));
+    }
 
     /// The data plane logs a verdict's reason by decoding it against
     /// `VERDICT_REASONS`; a counter missing there would be logged as the

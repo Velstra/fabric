@@ -30,6 +30,7 @@ mod mapping;
 mod packet_events;
 mod parallel_load;
 mod persist;
+mod port_numbers;
 mod policy_tries;
 mod portal;
 mod query;
