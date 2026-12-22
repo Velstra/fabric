@@ -13,6 +13,7 @@ address that did not resolve.
 """
 
 import argparse
+import os
 import socket
 import struct
 import sys
@@ -32,6 +33,47 @@ PROBES = {
     "tcp6-80": (6, "tcp", 40080, 80, SYN),
     "tcp6-22": (6, "tcp", 40022, 22, SYN),
 }
+# Frames a port must not receive whatever they look like: IP behind one or two
+# VLAN tags, a chain of extension headers too long to follow, and a first
+# fragment that ends before the ports. `ether` is not IP at all.
+SHAPES = {
+    "vlan4": (4, "tcp", 40022, 22, SYN),
+    "vlan6": (6, "tcp", 40022, 22, SYN),
+    "qinq4": (4, "tcp", 40022, 22, SYN),
+    "qinq6": (6, "tcp", 40022, 22, SYN),
+    "ext6": (6, "tcp", 40022, 22, SYN),
+    "ext6-ok": (6, "tcp", 40080, 80, SYN),
+    "frag6": (6, "tcp", 40022, 22, SYN),
+    "ether": (0, "ether", 0, 0, 0),
+    "nd6": (6, "nd", 0, 0, 0),
+}
+# ICMP errors. `err` quotes the connection the guest opened (`open`), `stray` a
+# connection nobody opened.
+ERRORS = {
+    "err4": (4, "err", 41000, 9000, 0),
+    "err6": (6, "err", 41000, 9000, 0),
+    "stray4": (4, "err", 41001, 9000, 0),
+    "stray6": (6, "err", 41001, 9000, 0),
+}
+# First packets that open nothing.
+CRAFTED = {
+    "rst4": (4, "tcp", 9000, 42000, 0x14),
+    "ack4": (4, "tcp", 9000, 42000, 0x10),
+    "rst6": (6, "tcp", 9000, 42000, 0x14),
+    "ack6": (6, "tcp", 9000, 42000, 0x10),
+}
+# What the other side sends on the connection of CRAFTED.
+BACK = {
+    "back4": (4, "tcp", 42000, 9000, 0x10),
+    "back6": (6, "tcp", 42000, 9000, 0x10),
+}
+# A neighbour's answer "this address is mine": for --src*, and for --claim*.
+CLAIMS = {
+    "arp-own": (4, "arp", 0, 0, 0),
+    "arp-other": (4, "arp", 0, 0, 1),
+    "na-own": (6, "na", 0, 0, 0),
+    "na-other": (6, "na", 0, 0, 1),
+}
 # A connection the protected guest opens, and the answer to it. `peer` is UDP
 # between two equal ports, where either side may send first.
 FLOWS = {
@@ -41,7 +83,30 @@ FLOWS = {
     "reply6": (6, "tcp", 9000, 41000, SYNACK),
     "peer4": (4, "udp", 4500, 4500, 0),
     "peer6": (6, "udp", 4500, 4500, 0),
+    # DHCP: the request goes to everybody, the answer comes from one server.
+    "asks4": (4, "udp", 68, 67, 0),
+    "offer4": (4, "udp", 67, 68, 0),
+    "asks6": (6, "udp", 546, 547, 0),
+    "offer6": (6, "udp", 547, 546, 0),
 }
+
+
+def addresses(args, name, family):
+    """Source and destination of one probe, as text."""
+    if name == "asks4":
+        return "0.0.0.0", "255.255.255.255"
+    if name == "asks6":
+        return link_local(args.smac), "ff02::1:2"
+    if name == "offer6":
+        return args.src6, link_local(args.dmac)
+    return (args.src4, args.dst4) if family == 4 else (args.src6, args.dst6)
+
+
+def link_local(address):
+    """The link-local address a host derives from its MAC."""
+    raw = mac(address)
+    raw = bytes([raw[0] ^ 2]) + raw[1:3] + b"\xff\xfe" + raw[3:]
+    return socket.inet_ntop(socket.AF_INET6, b"\xfe\x80" + bytes(6) + raw)
 
 
 def mac(text):
@@ -66,8 +131,60 @@ def ipv6(src, dst, proto, payload):
     return struct.pack("!IHBB16s16s", 6 << 28, len(payload), proto, 64, src, dst) + payload
 
 
+def options(count, last, text=b""):
+    """`count` destination-options headers in front of protocol `last`, the
+    last one with `text` in its padding."""
+    chain = b"".join(bytes([60, 0, 1, 4, 0, 0, 0, 0]) for _ in range(count - 1))
+    padding = text.ljust(-(len(text) + 4) % 8 + len(text), b"\0")
+    return chain + bytes([last, (len(padding) + 4) // 8 - 1, 1, len(padding)]) + padding
+
+
+def error(family, name, src, dst, sport, dport):
+    """An ICMP "packet too big" about the TCP segment dst:sport -> src:dport."""
+    tcp = struct.pack("!HHIIBBHHH", sport, dport, 1, 0, 0x50, SYN, 64240, 0, 0)
+    data = MARK + name.encode() + b"\n"
+    if family == 4:
+        body = struct.pack("!BBHHH", 3, 4, 0, 0, 1400) + ipv4(dst, src, 6, tcp) + data
+        return ipv4(src, dst, 1, body[:2] + struct.pack("!H", csum(body)) + body[4:])
+    body = struct.pack("!BBHI", 2, 0, 0, 1400) + ipv6(dst, src, 6, tcp) + data
+    value = csum(src + dst + struct.pack("!II", len(body), 58) + body)
+    return ipv6(src, dst, 58, body[:2] + struct.pack("!H", value) + body[4:])
+
+
+def neighbour(name, src, dst):
+    """A unicast neighbour solicitation for dst, as unreachability detection sends it."""
+    body = struct.pack("!BBHI", 135, 0, 0, 0) + dst + MARK + name.encode() + b"\n"
+    value = csum(src + dst + struct.pack("!II", len(body), 58) + body)
+    body = body[:2] + struct.pack("!H", value) + body[4:]
+    return struct.pack("!IHBB16s16s", 6 << 28, len(body), 58, 255, src, dst) + body
+
+
+def claim(args, name, spec):
+    """An ARP reply or a neighbour advertisement for one IPv4 or IPv6 address."""
+    mark = MARK + name.encode() + b"\n"
+    if spec[1] == "arp":
+        address = socket.inet_aton(args.claim4 if spec[4] else args.src4)
+        head = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + mac(args.smac) + address
+        return b"\x08\x06" + head + mac(args.dmac) + socket.inet_aton(args.dst4) + mark
+    src, dst, target = (
+        socket.inet_pton(socket.AF_INET6, text)
+        for text in (args.src6, args.dst6, args.claim6 if spec[4] else args.src6)
+    )
+    body = struct.pack("!BBHI", 136, 0, 0, 0x60000000) + target + b"\x02\x01" + mac(args.smac)
+    # Padded with an option of its own, which holds the mark.
+    text = mark.ljust(38, b"\0")
+    body += b"\xfd\x05" + text
+    value = csum(src + dst + struct.pack("!II", len(body), 58) + body)
+    body = body[:2] + struct.pack("!H", value) + body[4:]
+    return b"\x86\xdd" + struct.pack("!IHBB16s16s", 6 << 28, len(body), 58, 255, src, dst) + body
+
+
 def packet(name, spec, src, dst):
     family, kind, sport, dport, flags = spec
+    if kind == "err":
+        return error(family, name, src, dst, sport, dport)
+    if kind == "nd":
+        return neighbour(name, src, dst)
     data = MARK + name.encode() + b"\n"
     if kind == "icmp":
         number = 1 if family == 4 else 58
@@ -87,6 +204,11 @@ def packet(name, spec, src, dst):
         pseudo = src + dst + struct.pack("!BBH", 0, number, len(l4))
     value = csum(pseudo + l4) or 0xFFFF
     l4 = l4[:at] + struct.pack("!H", value) + l4[at + 2 :]
+    if name.startswith("ext6"):
+        return ipv6(src, dst, 60, options(4 if name == "ext6-ok" else 9, number) + l4)
+    if name == "frag6":
+        # First fragment, more to come: options only, the ports are in the next.
+        return ipv6(src, dst, 44, struct.pack("!BBHI", 60, 0, 1, 7) + options(1, number, data))
     return (ipv4 if family == 4 else ipv6)(src, dst, number, l4)
 
 
@@ -105,29 +227,42 @@ def wrap(args, inner):
     return ether + b"\x08\x00" + ipv4(src, dst, 17, udp)
 
 
+def ether_frame(args, name, spec):
+    """The Ethernet frame of one probe."""
+    if spec[1] == "ether":
+        # LLDP: link control that is not IP.
+        return mac(args.dmac) + mac(args.smac) + b"\x88\xcc" + MARK + name.encode() + b"\n"
+    if spec[1] in ("arp", "na"):
+        return mac(args.dmac) + mac(args.smac) + claim(args, name, spec)
+    family = socket.AF_INET if spec[0] == 4 else socket.AF_INET6
+    src, dst = addresses(args, name, spec[0])
+    body = packet(name, spec, socket.inet_pton(family, src), socket.inet_pton(family, dst))
+    tags = {"vlan": b"\x81\x00\x00\x07", "qinq": b"\x88\xa8\x00\x07\x81\x00\x00\x08"}
+    ethertype = b"\x08\x00" if spec[0] == 4 else b"\x86\xdd"
+    return mac(args.dmac) + mac(args.smac) + tags.get(name[:4], b"") + ethertype + body
+
+
 def send(args):
-    known = {**PROBES, **FLOWS}
-    names = args.only.split(",") if args.only else list(PROBES)
+    known = {**PROBES, **SHAPES, **ERRORS, **CRAFTED, **BACK, **CLAIMS, **FLOWS}
+    names = args.only.split(",") if args.only else [*PROBES, *SHAPES]
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
     sock.bind((args.dev, 0))
     for name in names:
-        spec = known[name]
-        family = socket.AF_INET if spec[0] == 4 else socket.AF_INET6
-        src, dst = (args.src4, args.dst4) if spec[0] == 4 else (args.src6, args.dst6)
-        body = packet(name, spec, socket.inet_pton(family, src), socket.inet_pton(family, dst))
-        ethertype = b"\x08\x00" if spec[0] == 4 else b"\x86\xdd"
-        frame = mac(args.dmac) + mac(args.smac) + ethertype + body
+        frame = ether_frame(args, name, known[name])
         sock.send(wrap(args, frame) if args.encap else frame)
         time.sleep(0.01)
 
 
 def listen(args):
+    """Collect marks until the file `stop` appears, and a little longer."""
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
     sock.bind((args.dev, 0))
     sock.settimeout(0.1)
     print("ready", file=sys.stderr, flush=True)
-    seen, end = set(), time.monotonic() + args.seconds
+    seen, end = set(), time.monotonic() + 30
     while time.monotonic() < end:
+        if args.stop and os.path.exists(args.stop):
+            args.stop, end = None, time.monotonic() + 0.4
         try:
             frame, address = sock.recvfrom(65535)
         except socket.timeout:
@@ -143,12 +278,14 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("listen")
     one.add_argument("dev")
-    one.add_argument("seconds", type=float)
+    one.add_argument("stop")
     two = sub.add_parser("send")
     two.add_argument("dev")
     for name in ("smac", "dmac", "src4", "dst4", "src6", "dst6"):
         two.add_argument("--" + name, required=True)
     two.add_argument("--only")
+    two.add_argument("--claim4")
+    two.add_argument("--claim6")
     two.add_argument("--encap", choices=("vxlan", "geneve", "srv6"))
     two.add_argument("--vni", type=int)
     for name in ("outer-smac", "outer-dmac", "outer-src", "outer-dst"):
