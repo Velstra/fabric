@@ -106,19 +106,29 @@ A controller gives out a configuration only if it knows it to be current:
 
 In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.
 
-Deleting a node file removes the node: its agent gets an empty configuration. If all files of the directory are gone at once, the controller takes that for a failed mount and changes nothing. To clear the last node, give it an empty file.
+A node file that is empty or gone counts as one that cannot be used. To remove a node, write this into its file, and nothing else:
+
+```toml
+removed = true
+```
+
+Its agent then gets an empty configuration. Once `admin list` shows a new version for the node, the file may be deleted.
+
+The controller uses a file that is new or has changed only after it has read it twice alike, half a second apart. It cannot see that a file was cut off for good at the end of a line, so write files next to the directory and move them into it.
 
 During an upgrade, a controller of this version answers agents once the leader runs this version too.
 
 ### After restoring a cluster
 
-Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
+Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. It also refuses one from another cluster: a cluster gets a random ID when it is formed. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
 
 ```sh
 velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
 ```
 
-Do not leave this out. The history of the new cluster grows with every change, and an agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete. All controllers must run a version that knows the command.
+Do not leave this out for a cluster restored from a backup. It has the ID of the old one, and its history grows with every change, so an agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete.
+
+All controllers must run a version that knows the ID. A controller of an earlier version drops it, and the cluster gets a new one after the next upgrade. After going back to such a version and forward again, check the fabric and run the command.
 
 An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. If you go back to such a version, restart the agents.
 

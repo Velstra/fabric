@@ -59,11 +59,12 @@
 - **A node file with an error no longer changes its node.** The node keeps its
   last valid configuration, also while `--config-dir` cannot be read. The
   controller logs an error, and `admin list` and the new `GET /v1/nodes` show
-  which files are not in force. Deleting a file still removes its node, unless
-  all files are gone at once.
+  which files are not in force. **A file that is empty or gone no longer removes
+  its node either**; write `removed = true` into it. A changed file is used once
+  it has been read twice alike.
 - **An agent never goes back to an older configuration.** Configurations from a
-  cluster carry their place in its history. After a cluster was restored from a
-  backup or built anew, `velstra-controller orch adopt-restored-state` makes
+  cluster carry its ID and their place in its history. After a cluster was
+  restored from a backup or built anew, `velstra-controller orch adopt-restored-state` makes
   agents accept its state. See [the agent
   guide](docs/agent.md#after-restoring-a-cluster).
 - **An agent waits at its start until a controller has a configuration for its

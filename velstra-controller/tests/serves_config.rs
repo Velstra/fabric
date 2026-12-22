@@ -248,8 +248,15 @@ async fn controller_serves_and_updates_config() {
     let pushed = tokio::time::timeout(Duration::from_millis(200), stream.message()).await;
     assert!(pushed.is_err(), "the agent was sent {pushed:?}");
 
-    // Deleting one of several files removes its node, and says so.
+    // Neither does an empty file or none at all.
+    std::fs::write(dir.join("node-a.toml"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(1800)).await;
     std::fs::remove_file(dir.join("node-a.toml")).unwrap();
+    let pushed = tokio::time::timeout(Duration::from_secs(4), stream.message()).await;
+    assert!(pushed.is_err(), "the agent was sent {pushed:?}");
+
+    // Its removal has to be written down, and the agent is told that it is meant.
+    std::fs::write(dir.join("node-a.toml"), "removed = true").unwrap();
     let removed = tokio::time::timeout(Duration::from_secs(6), stream.message())
         .await
         .expect("the agent was not told")
