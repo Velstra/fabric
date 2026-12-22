@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Interfaces with an index of 256 or more work.** Redirect targets were kept
+  in an array of 256 entries indexed by interface number. Interface numbers
+  only grow until the next boot, also when a tunnel or a dial-up link is set up
+  again. With the first such interface the agent could no longer apply its
+  configuration, blocked all traffic, and did not start again after a restart.
+
 ### Changed
 
 - **The agent verifies its eBPF programs on several threads at start-up.**
