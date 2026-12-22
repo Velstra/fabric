@@ -615,9 +615,12 @@ message NodeConfig {
 
 // The point in the cluster's history a configuration was derived from. Every
 // controller of a cluster counts alike. An agent never goes back: it takes a
-// configuration of a higher epoch, or one of its own epoch with an index at
-// least as high as the one it has.
+// configuration of a higher epoch, or one of the same cluster and epoch with an
+// index at least as high as the one it has.
 message FabricMark {
+  // Chosen at random when the cluster was formed. A cluster that was built anew
+  // counts from the start and may pass the index of the old one half built.
+  uint64 cluster = 3;
   // Raised only by AdoptRestoredState.
   uint64 epoch = 1;
   // Index of the last applied entry of the replicated log.

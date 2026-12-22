@@ -2,10 +2,11 @@
 //!
 //! An agent applies what a controller tells it, so a controller that does not
 //! know the present configuration has to say so instead of answering. A single
-//! controller is its own authority. A member of a cluster knows it while the leader, backed by a majority, confirms again and again that
-//! nothing newer has been committed than what this member has applied. After
-//! `VALIDITY` without a confirmation it stops answering, and its agents ask
-//! another controller or keep what they have.
+//! controller is its own authority. A member of a cluster knows it while the
+//! leader, backed by a majority, confirms again and again that nothing newer has
+//! been committed than what this member has applied. After `VALIDITY` without a
+//! confirmation it stops answering, and its agents ask another controller or
+//! keep what they have.
 
 use std::{
     sync::{Arc, Mutex, PoisonError},
@@ -75,6 +76,9 @@ impl Readiness {
 pub async fn follow_cluster(shared: Arc<Shared>, raft: Arc<RaftNode>) {
     let mut answering = false;
     loop {
+        if let Err(e) = raft.identify().await {
+            log::debug!("the cluster has no ID yet: {e:#}");
+        }
         if let Some(at) = confirm(&shared, &raft).await {
             shared.readiness.confirm(at);
         }
@@ -108,8 +112,9 @@ async fn confirm(shared: &Shared, raft: &RaftNode) -> Option<Instant> {
     let at = asked.checked_sub(confirmed.age())?;
     // Deriving the configs of a large fabric takes time.
     while asked.elapsed() < VALIDITY {
-        let served = shared.state.read().await.mark.map(|mark| mark.index);
-        if served.is_some_and(|index| index >= confirmed.index) {
+        let served = shared.state.read().await.mark;
+        // Without the ID an agent could not tell this cluster from another one.
+        if served.is_some_and(|mark| mark.cluster != 0 && mark.index >= confirmed.index) {
             return Some(at);
         }
         sleep(CATCH_UP_POLL).await;

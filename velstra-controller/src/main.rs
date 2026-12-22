@@ -587,8 +587,9 @@ struct State {
     derived: HashMap<String, NodeConfig>,
     overrides: HashMap<String, NodeConfig>,
     served: HashMap<String, NodeConfig>,
-    /// Nodes whose host, override or file someone deleted. Unless another source
-    /// names them, they are served an empty config that says it is meant.
+    /// Nodes whose host or override someone deleted, or whose file says that they
+    /// are removed. Unless another source names them, they are served an empty
+    /// config that says it is meant.
     emptied: HashSet<String>,
     /// The point in the cluster's history `derived` stands for; `None` without
     /// a cluster.
@@ -728,6 +729,7 @@ impl Shared {
             });
         };
         config.mark = state.mark.map(|mark| FabricMark {
+            cluster: mark.cluster,
             epoch: mark.epoch,
             index: mark.index,
         });
@@ -795,17 +797,19 @@ impl Shared {
         // an empty config that says so. If that is not certain, the node is
         // unknown and its agent keeps what it has.
         state.emptied.retain(|node| !nodes.contains(node));
-        let stale: Vec<String> = state
+        let stale: BTreeSet<String> = state
             .served
             .keys()
             .filter(|n| !nodes.contains(*n))
+            .chain(&state.emptied)
             .cloned()
             .collect();
         for node in stale {
+            let served = state.served.get(&node);
             if !state.emptied.contains(&node) {
                 warn!("node {node:?}: no longer known; its agent keeps its configuration");
                 state.served.remove(&node);
-            } else if !state.served[&node].is_without_content() {
+            } else if served.is_none_or(|config| !config.is_without_content()) {
                 let version = self.next_generation();
                 info!("node {node:?}: deleted, now empty (v{version})");
                 let empty = NodeConfig {
@@ -1706,8 +1710,8 @@ impl VelstraOrchestrator for OrchestratorSvc {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Status::failed_precondition("this controller's clock is before 1970"))?
             .as_secs();
-        let request = velstra_raft::TopoRequest::AdoptRestoredState { epoch };
-        let resp = propose(&self.shared, request).await?;
+        let request = velstra_raft::ClusterRequest::AdoptRestoredState { epoch };
+        let resp = propose(&self.shared, request.into()).await?;
         if !resp.ok {
             return Err(Status::failed_precondition(resp.error.unwrap_or_default()));
         }
@@ -1724,7 +1728,8 @@ impl VelstraOrchestrator for OrchestratorSvc {
             return Err(deny(&format!("remove host {id:?}")));
         }
         info!("RemoveHost({id:?})");
-        let resp = propose(&self.shared, velstra_raft::TopoRequest::RemoveHost { id }).await?;
+        let request = velstra_raft::TopoRequest::RemoveHost { id, instead: None };
+        let resp = propose(&self.shared, request).await?;
         if !resp.ok {
             return Err(Status::failed_precondition(resp.error.unwrap_or_default()));
         }

@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -35,9 +36,9 @@ pub use confirm::Confirmed;
 use network::{Network, NetworkFactory};
 pub use network::{RaftServiceServer, service};
 pub use store::{
-    FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, Mark, NetworkSpec,
-    NodeId, PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse, TypeConfig,
-    apply,
+    ClusterRequest, FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, Mark,
+    NetworkSpec, NodeId, PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse,
+    TypeConfig, apply,
 };
 use store::{LogStore, StateMachineStore};
 
@@ -225,6 +226,19 @@ impl RaftNode {
             .get_or_insert_with(|| Network::new(leader, node, self.client_tls.clone()))
             .confirm()
             .await
+    }
+
+    /// Give the cluster its random ID if it has none and this node leads it. A
+    /// cluster formed anew, or by an earlier version, has none.
+    pub async fn identify(&self) -> Result<()> {
+        let unidentified = self.applied().await.1.is_some_and(|mark| mark.cluster == 0);
+        if unidentified && self.is_leader() {
+            // The keys of a `RandomState` come from the operating system.
+            let random = RandomState::new().hash_one(self.id);
+            let request = ClusterRequest::Identify { id: random.max(1) };
+            self.propose(request.into()).await?;
+        }
+        Ok(())
     }
 
     /// Subscribe to "the applied topology changed" notifications.

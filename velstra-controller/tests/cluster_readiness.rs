@@ -162,6 +162,8 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
         assert!(!config.intentionally_empty);
         let unknown = cluster.config(member, "h2").await.unwrap_err();
         assert_eq!(unknown.code(), Code::NotFound);
+        assert!(mark.cluster != 0, "no cluster ID");
+        assert!(before.cluster == 0 || before.cluster == mark.cluster);
         before = FabricMark {
             index: before.index.max(mark.index),
             ..mark
@@ -206,7 +208,7 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     // With a majority it answers again, and its mark has not gone back.
     cluster.start(2);
     let (_, mark) = cluster.served(1).await;
-    assert_eq!(mark.epoch, before.epoch);
+    assert_eq!((mark.cluster, mark.epoch), (before.cluster, before.epoch));
     assert!(mark.index >= before.index, "{mark:?} after {before:?}");
 
     cluster

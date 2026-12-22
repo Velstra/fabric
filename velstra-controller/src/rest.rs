@@ -1292,7 +1292,10 @@ async fn delete_host(
         &actor,
         "host.delete",
         &id,
-        velstra_raft::TopoRequest::RemoveHost { id: id.clone() },
+        velstra_raft::TopoRequest::RemoveHost {
+            id: id.clone(),
+            instead: None,
+        },
         StatusCode::CONFLICT,
     )
     .await?;

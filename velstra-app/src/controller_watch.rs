@@ -144,6 +144,18 @@ fn admit(held: &mut Option<FabricMark>, config: &NodeConfig) -> Result<(), Strin
         return Err("it is empty, and does not say that this is meant".into());
     }
     match (&held, &config.mark) {
+        // Zero is the mark of a cluster that has no ID yet, because one of its
+        // controllers is of an earlier version.
+        (Some(held), Some(new))
+            if held.cluster != 0 && new.cluster != held.cluster && new.epoch <= held.epoch =>
+        {
+            return Err(format!(
+                "it is from another cluster ({}, this node follows {}). If the cluster was \
+                 built anew and is complete, run `velstra-controller orch adopt-restored-state`",
+                cluster_name(new.cluster),
+                cluster_name(held.cluster)
+            ));
+        }
         (Some(held), Some(new)) if (new.epoch, new.index) < (held.epoch, held.index) => {
             return Err(format!(
                 "it is older ({}/{}, this node has {}/{}). If the cluster was restored \
@@ -162,6 +174,14 @@ fn admit(held: &mut Option<FabricMark>, config: &NodeConfig) -> Result<(), Strin
     }
     *held = config.mark;
     Ok(())
+}
+
+fn cluster_name(id: u64) -> String {
+    if id == 0 {
+        "without an ID".into()
+    } else {
+        format!("{id:016x}")
+    }
 }
 
 /// The controllers in an order that differs from node to node, so that the
@@ -212,9 +232,15 @@ mod tests {
         feed
     }
 
+    const CLUSTER: u64 = 7;
+
     fn marked(version: u64, epoch: u64, index: u64) -> NodeConfig {
         NodeConfig {
-            mark: Some(FabricMark { epoch, index }),
+            mark: Some(FabricMark {
+                cluster: CLUSTER,
+                epoch,
+                index,
+            }),
             ..config(version)
         }
     }
@@ -277,6 +303,34 @@ mod tests {
             (marked(1, 1_700_000_000, 3), true), // adopt-restored-state
             (marked(1, 0, 60), false),
             (marked(1, 1_700_000_000, 4), true),
+        ] {
+            let admitted = admit(&mut held, &config);
+            assert_eq!(admitted.is_ok(), accepted, "{:?} {admitted:?}", config.mark);
+        }
+    }
+
+    /// A cluster built anew counts from the start, and passes the index of the
+    /// old one before it knows every port.
+    #[test]
+    fn another_cluster_is_followed_only_after_an_operator_said_so() {
+        let of = |cluster, epoch, index| NodeConfig {
+            mark: Some(FabricMark {
+                cluster,
+                epoch,
+                index,
+            }),
+            ..config(1)
+        };
+        let mut held = None;
+        for (config, accepted) in [
+            (of(0, 0, 50), true), // not every controller is upgraded
+            (of(7, 0, 49), false),
+            (of(7, 0, 50), true), // now they are
+            (of(8, 0, 9000), false),
+            (of(0, 0, 9000), false), // built anew, no leader yet
+            (of(8, 1_700_000_000, 3), true),
+            (of(7, 0, 60), false),
+            (of(9, 1_700_000_000, 9000), false),
         ] {
             let admitted = admit(&mut held, &config);
             assert_eq!(admitted.is_ok(), accepted, "{:?} {admitted:?}", config.mark);
