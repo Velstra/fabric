@@ -35,10 +35,23 @@
   before it asks that one again. Connection attempts and calls have deadlines,
   and agents move at slightly different times. Statistics move to another
   controller as well; before, they went only to the one that answered at start.
-- **A change of controller no longer interrupts traffic.** Every reconnect
-  applied the unchanged configuration again, which stops packets for a moment,
-  on every node at once. The agent now recognises a configuration that is
-  already in force.
+- **A controller gives out only a configuration it knows to be current.** For a
+  node it does not know it returns an error instead of an empty configuration.
+  A cluster member answers agents only while the leader and a majority confirm
+  its state, and a controller with `--config-dir` only once it has read the
+  directory. A node file with an error, or one that is gone, leaves its node's
+  configuration as it was. A node is cleared by deleting its host or its
+  override, or by an empty file.
+- **An agent never goes back to an older configuration.** Configurations from a
+  cluster carry their place in its history. After a cluster was restored from a
+  backup or built anew, `velstra-controller orch adopt-restored-state` makes
+  agents accept its state. See [the agent
+  guide](docs/agent.md#after-restoring-a-cluster).
+- **An agent waits at its start until a controller has a configuration for its
+  node** instead of exiting, and registers its host (`--orchestrator`) before
+  that.
+- **Agents spread over all controllers.** Each asks them in its own order;
+  before, all of them used the first one, and all moved to the same next one.
 - **A controller drops nodes that went silent**, and a config stream's task ends
   with its connection instead of at the next change.
 - **A controller whose network comes back rejoins its cluster at once.** The

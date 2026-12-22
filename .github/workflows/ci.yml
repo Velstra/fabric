@@ -354,6 +354,8 @@ jobs:
         run: sudo -E ./tests/e2e/run.sh
       - name: Run the controller failover suite
         run: sudo -E ./tests/e2e/controller-failover.sh
+      - name: Run the controller state suite
+        run: sudo -E ./tests/e2e/controller-state.sh
 
   # Keep GitHub release creation in the same dependency graph as container
   # publication. A separate tag workflow could publish before verification.

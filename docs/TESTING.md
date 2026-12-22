@@ -46,7 +46,8 @@ Other integration fixtures target different layers:
 
 - [Controller-driven CNI](https://github.com/Velstra/fabric/blob/main/tests/e2e/cni-controller.sh) exercises allocation and attachment in a disposable namespace. The [Kubernetes guide](kubernetes.md) covers a cluster deployment.
 - [Live reconciliation](https://github.com/Velstra/fabric/blob/main/tests/e2e/reconcile.sh) exercises a policy update pushed by the controller to a running agent; install `bpftool` for its map checks.
-- [Controller failover](https://github.com/Velstra/fabric/blob/main/tests/e2e/controller-failover.sh) takes the network from the leading controller, freezes and crashes others, and checks that a new guest still gets its network and running guests keep theirs.
+- [Controller failover](https://github.com/Velstra/fabric/blob/main/tests/e2e/controller-failover.sh) takes the network from the leading controller, freezes others, and checks that a new guest still gets its network and running guests keep theirs.
+- [Controller state](https://github.com/Velstra/fabric/blob/main/tests/e2e/controller-state.sh) restarts controllers without their state, with an old one, all at once and with unreadable files, and checks that nodes keep enforcing what they had.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.

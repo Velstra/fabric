@@ -57,8 +57,32 @@ A route forwards in XDP only when its out-interface has nothing to do on the way
 
 Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints and configure `--tls-ca`, `--tls-cert` and `--tls-key`. The agent retains the last-applied config while reconnecting.
 
-The agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in the list, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
+Agents ask the controllers in an order that depends on the node ID, so they spread over all of them. An agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in its order, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
 
-A controller that still answers but is cut off from the other controllers is not left: it keeps serving the configuration it last saw.
+At its start the agent waits until a controller has a configuration for its node ID, and attaches nothing before that. A node that is not registered in the fabric waits until it is.
+
+### When a controller does not answer
+
+A controller gives out a configuration only if it knows it to be current:
+
+- A node that no topology, file or override names gets the error `not found`, not an empty configuration.
+- A member of a cluster needs a leader, contact with the majority, and everything committed so far. It confirms this every second. Without a confirmation for 10 seconds it ends its config streams, and its agents ask the others.
+- A controller with `--config-dir` answers once it has read the directory. A file with an error in it leaves its node with the last valid configuration. The same is true for a file that is gone; to clear a node, delete its host or its override, or give it an empty file.
+
+In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.
+
+During an upgrade, a controller of this version answers agents once the leader runs this version too.
+
+### After restoring a cluster
+
+Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
+
+```sh
+velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
+```
+
+Do not leave this out. The history of the new cluster grows with every change, and an agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete. All controllers must run a version that knows the command.
+
+An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. If you go back to such a version, restart the agents.
 
 [Controller setup](quickstart.md) · [Mutual TLS in Kubernetes](kubernetes.md#mtls)

@@ -29,7 +29,7 @@ sequenceDiagram
   A->>C: ReportStats
 ```
 
-The agent watches the first reachable `--controller` and identifies itself with `--node-id` (default: the hostname). The gRPC contract is [`velstra.proto`](https://github.com/Velstra/fabric/blob/main/velstra-proto/proto/velstra.proto).
+The agent watches one reachable `--controller` and identifies itself with `--node-id` (default: the hostname). The gRPC contract is [`velstra.proto`](https://github.com/Velstra/fabric/blob/main/velstra-proto/proto/velstra.proto).
 
 ## The packet path
 

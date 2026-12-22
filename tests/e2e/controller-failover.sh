@@ -16,52 +16,16 @@
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit
 # shellcheck source=lib.sh
 source ./lib.sh
+# shellcheck source=controllers.sh
+source ./controllers.sh
 
-CTL="${VELSTRA_CTL:-$(cd ../.. && pwd)/target/release/velstra-controller}"
 VNI=5000
+NODE=n3 # its agent asks controller 1 first
 # Longest accepted time from the loss of a controller to the new guest's first
 # answer, for changes made right after the loss.
 LIMIT=15
 # Longest accepted interruption of a running guest, in ms.
 OUTAGE_LIMIT=1000
-declare -A CTL_PID=()
-
-control() { echo "http://10.99.0.$1:50051"; }
-admin() { echo "http://10.99.0.$1:50052"; }
-
-# A machine on the control network. The cable can be pulled at the switch.
-machine() { # ns last-octet
-  ns_add "$1"
-  veth_pair sw "p-$1" - "$1" eth0 "10.99.0.$2/24"
-  nse sw ip link set "p-$1" master br0
-}
-
-controller_start() { # id
-  local extra=()
-  [ "$1" = 1 ] && [ -z "${RESTART:-}" ] && extra=(--bootstrap --peer "1=10.99.0.1:50053" \
-    --peer "2=10.99.0.2:50053" --peer "3=10.99.0.3:50053")
-  ip netns exec "c$1" "$CTL" serve --node-id "$1" \
-    --listen "10.99.0.$1:50051" --admin-listen "10.99.0.$1:50052" \
-    --raft-listen "10.99.0.$1:50053" "${extra[@]}" >"$WORKDIR/c$1.log" 2>&1 &
-  CTL_PID[$1]=$!
-  _AGENTS+=("$!")
-}
-
-# Run a write on whichever of the given controllers leads, for up to 40 s.
-write_on() { # "ids" args...
-  local ids=$1 id end=$((SECONDS + 40))
-  shift
-  while [ "$SECONDS" -lt "$end" ]; do
-    for id in $ids; do
-      nse ops timeout 5 "$CTL" orch --endpoint "$(admin "$id")" "$@" 2>"$WORKDIR/write.err" \
-        && return 0
-    done
-    sleep 0.2
-  done
-  sed 's/^/       /' "$WORKDIR/write.err" >&2
-  return 1
-}
-
 # A guest with its tap on the node, known to nobody yet.
 guest() { # name last-octet
   ns_add "$1"
@@ -69,7 +33,7 @@ guest() { # name last-octet
 }
 
 create_port() { # "controller ids" name last-octet
-  write_on "$1" create-port --network "$VNI" --host n1 --tap "tap-$2" \
+  write_on "$1" create-port --network "$VNI" --host "$NODE" --tap "tap-$2" \
     --ip "192.168.100.$3" --mac "$(nse "$2" cat /sys/class/net/eth0/address)" >/dev/null
 }
 
@@ -167,7 +131,7 @@ main() {
   controller_start 3
   controller_start 1
 
-  write_on 1 add-host --id n1 --vtep 10.99.0.10 --iface eth0 \
+  write_on 1 add-host --id "$NODE" --vtep 10.99.0.10 --iface eth0 \
     --mac "$(nse node cat /sys/class/net/eth0/address)" >/dev/null \
     || { bad "the first controller leads the cluster"; tail -5 "$WORKDIR/c1.log"; return; }
   write_on 1 add-network --vni "$VNI" --name blue --subnet 192.168.100.0/24 >/dev/null
@@ -176,7 +140,7 @@ main() {
   create_port 1 base 10
   create_port 1 old 11
 
-  agent_start node -- --iface eth0 --node-id n1 \
+  agent_start node -- --iface eth0 --node-id "$NODE" \
     --controller "$(control 1)" --controller "$(control 2)" --controller "$(control 3)" \
     || { bad "agent start"; return; }
   if first_answer old 20 "$(now_ms)" >/dev/null; then
@@ -185,11 +149,13 @@ main() {
     bad "guests cannot reach each other"
     return
   fi
-  # The config stream and the statistics.
-  if [ "$(agent_connections 1)" -ge 1 ]; then
+  # Which one an agent asks first depends on its node. Here it must be the one
+  # that will be lost.
+  if [ "$(controller_in_use)" = 1 ]; then
     ok "the agent is connected to the first controller"
   else
-    bad "the agent is not connected to the first controller"
+    bad "node $NODE uses controller $(controller_in_use); choose another node name"
+    return
   fi
 
   lose "all controllers alive" 1 new0 14 true
@@ -244,22 +210,6 @@ main() {
     bad "a failover without a change cost $missing packet(s) ($(($(watches) - watched)) move(s))"
   fi
   kill -CONT "${CTL_PID[$used]}"
-
-  # Crashed and started again at once, it knows nothing until the leader has
-  # sent it the fabric. The agent must not take that for its configuration.
-  used=$(controller_in_use)
-  watched=$(watches)
-  pings_start
-  kill -KILL "${CTL_PID[$used]}"
-  wait "${CTL_PID[$used]}" 2>/dev/null
-  RESTART=1 controller_start "$used"
-  sleep 8
-  missing=$(pings_stop)
-  if [ "$(watches)" -gt "$watched" ] && [ "$missing" = 0 ]; then
-    ok "a controller that crashed and came back empty costs running guests no packet"
-  else
-    bad "a controller that came back empty cost $missing packet(s) ($(($(watches) - watched)) move(s))"
-  fi
 
   watched=$(watches)
   sleep 25
