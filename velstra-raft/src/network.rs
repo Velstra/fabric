@@ -5,7 +5,7 @@
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use openraft::{
     BasicNode, Raft,
     error::{InstallSnapshotError, RPCError, RaftError, Unreachable},
@@ -20,7 +20,10 @@ use tonic::{
     transport::{Channel, ClientTlsConfig},
 };
 
-use crate::store::{NodeId, TypeConfig};
+use crate::{
+    confirm::{Confirmed, confirmed_by_leader},
+    store::{NodeId, TypeConfig},
+};
 
 pub mod pb {
     #![allow(clippy::all)]
@@ -129,6 +132,13 @@ impl RaftService for RaftServer {
             .map_err(|e| Status::internal(e.to_string()))?;
         encode(&resp)
     }
+
+    async fn confirm(&self, req: Request<RaftMsg>) -> Result<Response<RaftMsg>, Status> {
+        self.authorize(&req)?;
+        let confirmed = confirmed_by_leader(&self.raft.metrics().borrow())
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        encode(&confirmed)
+    }
 }
 
 /// The gRPC server type the controller mounts on its raft port.
@@ -175,12 +185,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     type Network = Network;
 
     async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
-        Network {
-            target,
-            addr: node.addr.clone(),
-            tls: self.tls.clone(),
-            channel: None,
-        }
+        Network::new(target, node, self.tls.clone())
     }
 }
 
@@ -217,6 +222,35 @@ impl Network {
             self.channel = Some(channel);
         }
         Ok(RaftServiceClient::new(self.channel.clone().unwrap()))
+    }
+}
+
+impl Network {
+    pub(crate) fn new(target: NodeId, node: &BasicNode, tls: Option<ClientTlsConfig>) -> Self {
+        Self {
+            target,
+            addr: node.addr.clone(),
+            tls,
+            channel: None,
+        }
+    }
+
+    /// Whether this is a connection to `target` at the address in `node`.
+    pub(crate) fn leads_to(&self, target: NodeId, node: &BasicNode) -> bool {
+        self.target == target && self.addr == node.addr
+    }
+
+    /// Ask the peer, which must be the leader, for its confirmation.
+    pub(crate) async fn confirm(&mut self) -> Result<Confirmed> {
+        let mut client = self
+            .client::<RaftError<NodeId>>()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let reply = client.confirm(RaftMsg { data: Vec::new() }).await;
+        if reply.is_err() {
+            self.channel = None;
+        }
+        Ok(serde_json::from_slice(&reply?.into_inner().data)?)
     }
 }
 
@@ -285,14 +319,6 @@ impl RaftNetwork<TypeConfig> for Network {
             })?
             .into_inner();
         serde_json::from_slice(&reply.data).map_err(unreachable)
-    }
-}
-
-// Silence "field is never read" for `target` (kept for diagnostics/log context).
-impl Network {
-    #[allow(dead_code)]
-    fn target(&self) -> NodeId {
-        self.target
     }
 }
 

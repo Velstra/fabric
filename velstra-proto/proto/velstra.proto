@@ -91,6 +91,10 @@ service VelstraOrchestrator {
   // List all ports in the fabric.
   rpc ListPorts(ListPortsRequest) returns (ListPortsResponse);
   // Retire a host. Fails while any port is still bound to it.
+  // Declare the cluster's present state the valid one although it is older than
+  // what agents have applied: for a cluster restored from a backup or built
+  // anew. Agents otherwise keep what they have. Clusters only, on the leader.
+  rpc AdoptRestoredState(AdoptRestoredStateRequest) returns (Ack);
   rpc RemoveHost(RemoveHostRequest) returns (Ack);
   // Decommission a network. Fails while any port is still on it.
   rpc RemoveNetwork(RemoveNetworkRequest) returns (Ack);
@@ -239,6 +243,8 @@ message LimitPortRequest {
   // reading of it.
   optional uint32 rate_limit_mbit = 2;
 }
+
+message AdoptRestoredStateRequest {}
 
 message RemoveHostRequest {
   string id = 1;
@@ -596,6 +602,25 @@ message NodeConfig {
   // to. An interface names one by `InterfaceAssignment.esi`.
   repeated EthernetSegment ethernet_segments = 27;
   repeated MacAlias mac_aliases = 28; // EVPN aliasing: unicast load sharing
+
+  // How new this configuration is. Set by a controller of a cluster; absent
+  // from a single controller, which nothing could contradict.
+  FabricMark mark = 29;
+  // The configuration has no content because someone wanted that: the host was
+  // removed, or its policy is empty. Without it an agent that has a
+  // configuration does not give it up for an empty one.
+  bool intentionally_empty = 30;
+}
+
+// The point in the cluster's history a configuration was derived from. Every
+// controller of a cluster counts alike. An agent never goes back: it takes a
+// configuration of a higher epoch, or one of its own epoch with an index at
+// least as high as the one it has.
+message FabricMark {
+  // Raised only by AdoptRestoredState.
+  uint64 epoch = 1;
+  // Index of the last applied entry of the replicated log.
+  uint64 index = 2;
 }
 
 // One EVPN Ethernet Segment this host attaches to, with the designated-forwarder

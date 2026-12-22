@@ -119,16 +119,14 @@ async fn controller_serves_and_updates_config() {
     assert_eq!(cfg.services[0].backends[0].ip, "10.0.1.2");
     let first_version = cfg.version;
 
-    // An unknown node gets the fail-open default (empty config).
-    let unknown = client
-        .get_config(NodeRequest {
-            node_id: "nope".into(),
-        })
-        .await
-        .expect("GetConfig")
-        .into_inner();
-    assert_eq!(unknown.default_action(), velstra_proto::Action::Pass);
-    assert!(unknown.services.is_empty());
+    // An unknown node gets no config, not an empty one.
+    let nope = NodeRequest {
+        node_id: "nope".into(),
+    };
+    let unknown = client.get_config(nope.clone()).await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    let unknown = client.watch_config(nope).await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
 
     // Change the file; WatchConfig must push a new version.
     std::fs::write(
@@ -217,7 +215,7 @@ async fn controller_serves_and_updates_config() {
     let summary = list.nodes.iter().find(|n| n.node_id == "node-b").unwrap();
     assert!(summary.from_admin);
 
-    // Deleting the override reverts node-b to the fail-open default.
+    // Deleting the override empties node-b, and the config says that is meant.
     admin
         .delete_config(NodeRequest {
             node_id: "node-b".into(),
@@ -231,8 +229,23 @@ async fn controller_serves_and_updates_config() {
         .await
         .expect("GetConfig")
         .into_inner();
-    assert_eq!(reverted.default_action(), velstra_proto::Action::Pass);
-    assert!(reverted.services.is_empty());
+    assert!(reverted.is_without_content());
+    assert!(reverted.intentionally_empty);
+
+    // A file with an error in it, or none at all, changes nothing for the node.
+    let config_of_a = NodeRequest {
+        node_id: "node-a".into(),
+    };
+    std::fs::write(dir.join("node-a.toml"), "default_action = \"oops\"").unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let kept = client.get_config(config_of_a.clone()).await.unwrap();
+    assert_eq!(kept.into_inner().blocklist, ["10.0.0.0/8"]);
+    std::fs::remove_file(dir.join("node-a.toml")).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let gone = client.get_config(config_of_a).await.unwrap_err();
+    assert_eq!(gone.code(), tonic::Code::NotFound);
+    let pushed = tokio::time::timeout(Duration::from_millis(500), stream.message()).await;
+    assert!(pushed.is_err(), "the agent was sent {pushed:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

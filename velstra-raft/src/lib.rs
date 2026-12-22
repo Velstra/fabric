@@ -20,21 +20,24 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use openraft::{BasicNode, Config, Raft, ServerState, SnapshotPolicy};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tonic::transport::ClientTlsConfig;
 use velstra_orchestrator::Topology;
 
+mod confirm;
 mod durable;
 pub mod network;
 pub mod store;
 
-use network::NetworkFactory;
+pub use confirm::Confirmed;
+use network::{Network, NetworkFactory};
 pub use network::{RaftServiceServer, service};
 pub use store::{
-    FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, NetworkSpec, NodeId,
-    PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse, TypeConfig, apply,
+    FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, Mark, NetworkSpec,
+    NodeId, PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse, TypeConfig,
+    apply,
 };
 use store::{LogStore, StateMachineStore};
 
@@ -48,6 +51,9 @@ pub struct RaftNode {
     /// The controller CNs allowed to drive this node's Raft state, if the peer
     /// transport is CN-restricted (`None` accepts any TLS-authenticated peer).
     allowed_cns: Option<Arc<HashSet<String>>>,
+    client_tls: Option<ClientTlsConfig>,
+    /// The connection over which [`RaftNode::confirm`] asks the leader.
+    leader: Mutex<Option<Network>>,
 }
 
 fn raft_config() -> Result<Arc<Config>> {
@@ -115,7 +121,7 @@ impl RaftNode {
         let raft = Raft::new(
             id,
             raft_config()?,
-            NetworkFactory::new(client_tls),
+            NetworkFactory::new(client_tls.clone()),
             log,
             sm.clone(),
         )
@@ -125,6 +131,8 @@ impl RaftNode {
             sm,
             id,
             allowed_cns,
+            client_tls,
+            leader: Mutex::new(None),
         })
     }
 
@@ -184,6 +192,39 @@ impl RaftNode {
     /// A clone of the current applied topology (for deriving per-host configs).
     pub async fn topology(&self) -> Topology {
         self.sm.topology().await
+    }
+
+    /// The current applied topology and the point in history it stands for.
+    pub async fn applied(&self) -> (Topology, Option<Mark>) {
+        self.sm.applied().await
+    }
+
+    /// What was committed in the cluster, and how long ago a majority confirmed
+    /// it. Fails without a leader. May wait as long as the network lets it.
+    pub async fn confirm(&self) -> Result<Confirmed> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let Some(leader) = metrics.current_leader else {
+            bail!("no leader");
+        };
+        if leader == self.id {
+            return confirm::confirmed_by_leader(&metrics);
+        }
+        let node = metrics
+            .membership_config
+            .membership()
+            .get_node(&leader)
+            .ok_or_else(|| anyhow!("the leader is not a member"))?;
+        let mut connection = self.leader.lock().await;
+        if !connection
+            .as_ref()
+            .is_some_and(|known| known.leads_to(leader, node))
+        {
+            *connection = None;
+        }
+        connection
+            .get_or_insert_with(|| Network::new(leader, node, self.client_tls.clone()))
+            .confirm()
+            .await
     }
 
     /// Subscribe to "the applied topology changed" notifications.

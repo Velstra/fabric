@@ -196,6 +196,12 @@ pub enum TopoRequest {
         host: String,
         tap: String,
     },
+    /// Declare the present state valid although agents have applied a newer one.
+    /// `epoch` is the wall clock in seconds: a restored state does not know
+    /// which epoch was reached before, and time has passed since.
+    AdoptRestoredState {
+        epoch: u64,
+    },
     RemoveHost {
         id: String,
     },
@@ -557,6 +563,9 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
             topo.remove_port(id);
             Ok(TopoResponse::ok())
         }
+        // Concerns the cluster's history, not the fabric: the state machine
+        // handles it, and a single controller has no use for it.
+        TopoRequest::AdoptRestoredState { .. } => bail!("only a cluster has a state to restore"),
         TopoRequest::RemoveHost { id } => {
             topo.remove_host(id)?;
             Ok(TopoResponse::ok())
@@ -677,6 +686,15 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
         }
     })();
     outcome.unwrap_or_else(TopoResponse::err)
+}
+
+/// A point in the cluster's history, counted alike by every member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mark {
+    /// Raised by [`TopoRequest::AdoptRestoredState`] and by nothing else.
+    pub epoch: u64,
+    /// Index of the last applied log entry.
+    pub index: u64,
 }
 
 // --- Log store --------------------------------------------------------------
@@ -868,6 +886,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 #[derive(Serialize, Deserialize)]
 struct SnapshotPayload {
     fabric: velstra_orchestrator::FabricSnapshot,
+    /// See [`Mark::epoch`]. Absent from snapshots of older versions.
+    #[serde(default)]
+    epoch: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -908,6 +929,7 @@ struct SmInner {
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     topology: Topology,
+    epoch: u64,
     current_snapshot: Option<StoredSnapshot>,
 }
 
@@ -917,6 +939,7 @@ impl Default for SmInner {
             last_applied: None,
             last_membership: StoredMembership::default(),
             topology: Topology::new(),
+            epoch: 0,
             current_snapshot: None,
         }
     }
@@ -959,6 +982,7 @@ impl StateMachineStore {
                     last_applied: s.meta.last_log_id,
                     last_membership: s.meta.last_membership.clone(),
                     topology: Topology::from_snapshot(&payload.fabric),
+                    epoch: payload.epoch,
                     current_snapshot: Some(s.clone()),
                 }
             }
@@ -992,6 +1016,17 @@ impl StateMachineStore {
         self.inner.lock().await.topology.clone()
     }
 
+    /// The current applied topology and the point in history it stands for,
+    /// which is `None` before the first entry.
+    pub async fn applied(&self) -> (Topology, Option<Mark>) {
+        let inner = self.inner.lock().await;
+        let mark = inner.last_applied.map(|log| Mark {
+            epoch: inner.epoch,
+            index: log.index,
+        });
+        (inner.topology.clone(), mark)
+    }
+
     /// Subscribe to "the applied topology changed" notifications.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
@@ -1012,6 +1047,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             let inner = self.inner.lock().await;
             let payload = SnapshotPayload {
                 fabric: inner.topology.to_snapshot(),
+                epoch: inner.epoch,
             };
             let data = serde_json::to_vec(&payload).map_err(io_err)?;
             (data, inner.last_applied, inner.last_membership.clone())
@@ -1063,6 +1099,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 inner.last_applied = Some(entry.log_id);
                 let resp = match entry.payload {
                     EntryPayload::Blank => TopoResponse::ok(),
+                    EntryPayload::Normal(TopoRequest::AdoptRestoredState { epoch }) => {
+                        inner.epoch = epoch.max(inner.epoch.saturating_add(1));
+                        TopoResponse::ok()
+                    }
                     EntryPayload::Normal(ref req) => apply(&mut inner.topology, req),
                     EntryPayload::Membership(mem) => {
                         inner.last_membership = StoredMembership::new(Some(entry.log_id), mem);
@@ -1101,6 +1141,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         {
             let mut inner = self.inner.lock().await;
             inner.topology = Topology::from_snapshot(&payload.fabric);
+            inner.epoch = payload.epoch;
             inner.last_applied = meta.last_log_id;
             inner.last_membership = meta.last_membership.clone();
             inner.current_snapshot = Some(stored);
@@ -1935,5 +1976,44 @@ mod tests {
         assert!(state.get_current_snapshot().await.unwrap().is_none());
         let mut log = LogStore::new(Some(missing), None).unwrap();
         assert!(log.save_vote(&Vote::new_committed(3, 1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_adopted_state_stays_adopted_across_snapshots() {
+        let entry = |index, request| Entry::<TypeConfig> {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+            payload: EntryPayload::Normal(request),
+        };
+        let mut store = StateMachineStore::default();
+        assert_eq!(store.applied().await.1, None);
+        let host = TopoRequest::AddHost(host_spec("h1", "10.0.0.1"));
+        store.apply([entry(5, host)]).await.unwrap();
+        let mark = |epoch, index| Some(Mark { epoch, index });
+        assert_eq!(store.applied().await.1, mark(0, 5));
+
+        let adopt = |epoch| TopoRequest::AdoptRestoredState { epoch };
+        store.apply([entry(6, adopt(100))]).await.unwrap();
+        assert_eq!(store.applied().await.1, mark(100, 6));
+        // A clock that went back must not undo it.
+        store.apply([entry(7, adopt(50))]).await.unwrap();
+        assert_eq!(store.applied().await.1, mark(101, 7));
+
+        let snapshot = store.build_snapshot().await.unwrap();
+        let mut other = StateMachineStore::default();
+        other
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let (topology, restored) = other.applied().await;
+        assert_eq!(restored, mark(101, 7));
+        assert_eq!(topology.hosts().count(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_of_an_earlier_version_is_read() {
+        let fabric = Topology::new().to_snapshot();
+        let old = serde_json::json!({ "fabric": fabric }).to_string();
+        let payload: SnapshotPayload = serde_json::from_str(&old).unwrap();
+        assert_eq!(payload.epoch, 0);
     }
 }

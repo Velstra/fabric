@@ -170,6 +170,9 @@ fn encap_from_proto(e: proto::Encap) -> EncapName {
 /// `version` (used by the controller to signal changes to watchers).
 pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig {
     proto::NodeConfig {
+        // The controller sets these when it serves the config.
+        mark: None,
+        intentionally_empty: false,
         version,
         default_action: action_to_proto(cfg.default_action) as i32,
         drop_icmp: cfg.drop_icmp,

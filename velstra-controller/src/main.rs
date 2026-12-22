@@ -35,16 +35,17 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use log::{info, warn};
-use tokio::sync::{RwLock, mpsc, watch};
+use readiness::Readiness;
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
-    Request, Response, Status,
+    Code, Request, Response, Status,
     transport::{
         Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
     },
@@ -54,20 +55,20 @@ use velstra_config::{
 };
 use velstra_orchestrator::Topology;
 use velstra_proto::{
-    Ack, Action, AllocateAddressRequest, AllocateAddressResponse, AllocateFloatingIpRequest,
-    AssociateFloatingIpRequest, BindPortSecurityGroupRequest, BindPortSubnetRequest,
-    Counter as ProtoCounter, CreatePortRequest, DisassociateFloatingIpRequest, Encap,
-    FloatingIpInfo, GetStatsRequest, GetStatsResponse, HostSpec, IpVrfSpec, LbMember,
-    LeaderRequest, LeaderResponse, LimitPortRequest, ListFloatingIpsRequest,
-    ListFloatingIpsResponse, ListIpVrfsRequest, ListIpVrfsResponse, ListLoadBalancersRequest,
-    ListLoadBalancersResponse, ListNodesRequest, ListNodesResponse, ListPortsRequest,
-    ListPortsResponse, ListSecurityGroupsRequest, ListSecurityGroupsResponse, ListSubnetsRequest,
-    ListSubnetsResponse, LoadBalancerSpec, MigratePortRequest, NetworkSpec, NodeConfig,
-    NodeRequest, NodeStats, NodeSummary, PortAddrInfo, PortInfo, PortRule, Proto,
-    ReleaseAddressRequest, ReleaseFloatingIpRequest, RemoveHostRequest, RemoveIpVrfRequest,
-    RemoveLoadBalancerRequest, RemoveNetworkRequest, RemovePortRequest, RemoveSecurityGroupRequest,
-    RemoveSubnetRequest, SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, StatsReport,
-    SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
+    Ack, Action, AdoptRestoredStateRequest, AllocateAddressRequest, AllocateAddressResponse,
+    AllocateFloatingIpRequest, AssociateFloatingIpRequest, BindPortSecurityGroupRequest,
+    BindPortSubnetRequest, Counter as ProtoCounter, CreatePortRequest,
+    DisassociateFloatingIpRequest, Encap, FabricMark, FloatingIpInfo, GetStatsRequest,
+    GetStatsResponse, HostSpec, IpVrfSpec, LbMember, LeaderRequest, LeaderResponse,
+    LimitPortRequest, ListFloatingIpsRequest, ListFloatingIpsResponse, ListIpVrfsRequest,
+    ListIpVrfsResponse, ListLoadBalancersRequest, ListLoadBalancersResponse, ListNodesRequest,
+    ListNodesResponse, ListPortsRequest, ListPortsResponse, ListSecurityGroupsRequest,
+    ListSecurityGroupsResponse, ListSubnetsRequest, ListSubnetsResponse, LoadBalancerSpec,
+    MigratePortRequest, NetworkSpec, NodeConfig, NodeRequest, NodeStats, NodeSummary, PortAddrInfo,
+    PortInfo, PortRule, Proto, ReleaseAddressRequest, ReleaseFloatingIpRequest, RemoveHostRequest,
+    RemoveIpVrfRequest, RemoveLoadBalancerRequest, RemoveNetworkRequest, RemovePortRequest,
+    RemoveSecurityGroupRequest, RemoveSubnetRequest, SecurityGroupInfo, SecurityGroupSpec,
+    SetConfigRequest, StatsReport, SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
     velstra_admin_client::VelstraAdminClient,
     velstra_admin_server::{VelstraAdmin, VelstraAdminServer},
     velstra_control_server::{VelstraControl, VelstraControlServer},
@@ -77,6 +78,7 @@ use velstra_proto::{
 
 mod authz;
 mod evpn;
+mod readiness;
 mod rest;
 mod topology;
 mod webhook;
@@ -283,6 +285,11 @@ struct OrchArgs {
 
 #[derive(Debug, Subcommand)]
 enum OrchAction {
+    /// Make agents accept this cluster's state although it is older than what
+    /// they have. Run it once on the leader after restoring the cluster from a
+    /// backup or building it anew, when its state is complete again. Until then
+    /// agents keep their configuration.
+    AdoptRestoredState,
     /// Register a host (VTEP).
     AddHost(AddHostArgs),
     /// Define a network (tenant).
@@ -578,6 +585,12 @@ struct State {
     derived: HashMap<String, NodeConfig>,
     overrides: HashMap<String, NodeConfig>,
     served: HashMap<String, NodeConfig>,
+    /// Nodes whose host or override someone deleted. Unless another source
+    /// names them, they are served an empty config that says it is meant.
+    emptied: HashSet<String>,
+    /// The point in the cluster's history `derived` stands for; `None` without
+    /// a cluster.
+    mark: Option<velstra_raft::Mark>,
 }
 
 struct Shared {
@@ -620,6 +633,9 @@ struct Shared {
     srv6_irb_gated: RwLock<Srv6IrbGatedState>,
     generation: AtomicU64,
     notify: watch::Sender<u64>,
+    /// Held while [`re_derive`] runs.
+    deriving: Mutex<()>,
+    readiness: Readiness,
 }
 
 /// Controller-side view of SRv6 SID divergence (Stage 1 of the EVPN-over-SRv6
@@ -654,6 +670,8 @@ impl Shared {
             topology: RwLock::new(Topology::new()),
             // In cluster mode the Raft state machine owns durability, not a file.
             topology_path: if raft.is_some() { None } else { topology_path },
+            deriving: Mutex::new(()),
+            readiness: Readiness::new(raft.is_some()),
             raft,
             evpn_learned: RwLock::new(EvpnLearned::default()),
             stats: RwLock::new(BTreeMap::new()),
@@ -666,6 +684,30 @@ impl Shared {
 
     fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The config to give `node`, or why there is none to give. A config is
+    /// never made up, because an agent applies what it gets.
+    async fn config_for(&self, node: &str) -> Result<NodeConfig, Status> {
+        self.readiness.check().map_err(Status::unavailable)?;
+        let state = self.state.read().await;
+        let mut config = state
+            .served
+            .get(node)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("node {node:?} is not known")))?;
+        config.mark = state.mark.map(|mark| FabricMark {
+            epoch: mark.epoch,
+            index: mark.index,
+        });
+        config.intentionally_empty = config.is_without_content();
+        Ok(config)
+    }
+
+    /// Make every config stream look at the state again.
+    fn wake_watchers(&self) {
+        self.notify
+            .send_replace(self.generation.load(Ordering::SeqCst));
     }
 
     /// Recompute `served` from `overrides` layered over `files`, assigning a new
@@ -704,7 +746,10 @@ impl Shared {
             }
         }
 
-        // A node with neither a file nor an override reverts to the default.
+        // A node no source names any more. If someone deleted it, it gets an
+        // empty config. A file that is gone may as well be a mount that failed,
+        // so then the node is unknown and its agent keeps what it has.
+        state.emptied.retain(|node| !nodes.contains(node));
         let stale: Vec<String> = state
             .served
             .keys()
@@ -712,29 +757,41 @@ impl Shared {
             .cloned()
             .collect();
         for node in stale {
-            let version = self.next_generation();
-            info!("node {node:?}: reverted to default (v{version})");
-            state.served.insert(
-                node,
-                NodeConfig {
+            if !state.emptied.contains(&node) {
+                warn!("node {node:?}: no longer known; its agent keeps its configuration");
+                state.served.remove(&node);
+            } else if !state.served[&node].is_without_content() {
+                let version = self.next_generation();
+                info!("node {node:?}: deleted, now empty (v{version})");
+                let empty = NodeConfig {
                     version,
                     ..Default::default()
-                },
-            );
-            changed = true;
+                };
+                state.served.insert(node, empty);
+                changed = true;
+            }
         }
 
         if changed {
-            let _ = self.notify.send(self.generation.load(Ordering::SeqCst));
+            self.wake_watchers();
         }
     }
 }
 
 /// Re-derive every host's config from the live topology and, if anything
 /// changed, swap it into `state.derived` and recompute. In single-controller mode
-/// it reads (and persists) the local model; in cluster mode it reads the Raft
-/// state machine's applied topology (called from the Raft apply-notification task).
+/// it reads the local model; in cluster mode it reads the Raft state machine's
+/// applied topology (called from the Raft apply-notification task).
 async fn re_derive(shared: &Shared) -> Result<()> {
+    derive(shared, None).await
+}
+
+/// [`re_derive`] after the local model was changed: write it to `save_to` once
+/// it has proved valid, and serve it only after that.
+async fn derive(shared: &Shared, save_to: Option<&Path>) -> Result<()> {
+    // A raft apply and an EVPN change can ask at once. Whoever read the older
+    // topology must not win by finishing last.
+    let _turn = shared.deriving.lock().await;
     // Fold in any EVPN-learned routes (empty/None-equivalent when the feature is
     // off, so the derived output is unchanged in that case).
     let evpn = shared.evpn_learned.read().await;
@@ -742,13 +799,14 @@ async fn re_derive(shared: &Shared) -> Result<()> {
     // fabric would derive. Same `(topology, learned)` inputs, computed under the
     // same read of each, so the gauge can never describe a topology the served
     // configs were not derived from.
-    let (derived, divergences, irb_gated) = if let Some(raft) = &shared.raft {
+    let (derived, divergences, irb_gated, mark) = if let Some(raft) = &shared.raft {
         // Cluster mode: derive from the replicated, committed topology.
-        let topo = raft.topology().await;
+        let (topo, mark) = raft.applied().await;
         (
             topology::derive_configs(&topo, Some(&evpn))?,
             topology::srv6_divergences(&topo, &evpn),
             topology::srv6_irb_gated_sids(&topo, &evpn),
+            mark,
         )
     } else {
         let topo = shared.topology.read().await;
@@ -756,16 +814,24 @@ async fn re_derive(shared: &Shared) -> Result<()> {
         let divergences = topology::srv6_divergences(&topo, &evpn);
         let irb_gated = topology::srv6_irb_gated_sids(&topo, &evpn);
         // Single-controller mode: persist the mutated model atomically.
-        if let Some(path) = &shared.topology_path {
+        if let Some(path) = save_to {
             topology::save_model(&topo, path).context("persisting topology")?;
         }
-        (derived, divergences, irb_gated)
+        (derived, divergences, irb_gated, None)
     };
     drop(evpn);
     update_srv6_divergence(shared, divergences).await;
     update_srv6_irb_gated(shared, irb_gated).await;
     let mut state = shared.state.write().await;
+    state.mark = mark;
     if state.derived != derived {
+        let removed = state
+            .derived
+            .keys()
+            .filter(|node| !derived.contains_key(*node))
+            .cloned()
+            .collect::<Vec<_>>();
+        state.emptied.extend(removed);
         state.derived = derived;
         shared.recompute(&mut state);
     }
@@ -824,8 +890,12 @@ fn same_except_version(a: &NodeConfig, b: &NodeConfig) -> bool {
     a == b
 }
 
-/// Load every `<node>.toml` in `dir` into version-less `NodeConfig`s.
-fn load_dir(dir: &Path) -> Result<HashMap<String, NodeConfig>> {
+/// Load every `<node>.toml` in `dir` into version-less `NodeConfig`s. A file
+/// that cannot be used leaves its node with the config it had in `previous`.
+fn load_dir(
+    dir: &Path,
+    previous: &HashMap<String, NodeConfig>,
+) -> Result<HashMap<String, NodeConfig>> {
     let mut out = HashMap::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
@@ -839,7 +909,19 @@ fn load_dir(dir: &Path) -> Result<HashMap<String, NodeConfig>> {
             Ok(cfg) => {
                 out.insert(node_id.to_string(), cfg);
             }
-            Err(e) => warn!("ignoring {}: {e}", path.display()),
+            Err(e) => {
+                let kept = previous.get(node_id);
+                warn!(
+                    "{}: {e:#}; {}",
+                    path.display(),
+                    if kept.is_some() {
+                        "keeping this node's last valid configuration"
+                    } else {
+                        "this node has no configuration"
+                    }
+                );
+                out.extend(kept.map(|config| (node_id.to_string(), config.clone())));
+            }
         }
     }
     Ok(out)
@@ -859,13 +941,15 @@ fn load_node_file(path: &Path) -> Result<NodeConfig> {
 async fn poll_loop(shared: Arc<Shared>, dir: PathBuf, interval: Duration) {
     loop {
         tokio::time::sleep(interval).await;
-        match load_dir(&dir) {
+        let previous = shared.state.read().await.files.clone();
+        match load_dir(&dir, &previous) {
             Ok(files) => {
                 let mut state = shared.state.write().await;
                 if state.files != files {
                     state.files = files;
                     shared.recompute(&mut state);
                 }
+                shared.readiness.files_loaded();
             }
             Err(e) => warn!("config reload failed: {e}"),
         }
@@ -897,12 +981,12 @@ impl VelstraControl for ControlSvc {
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("get config for node {node:?}")));
         }
-        let cfg = self.shared.state.read().await.served.get(&node).cloned();
-        info!(
-            "GetConfig({node:?}) -> {}",
-            if cfg.is_some() { "config" } else { "default" }
-        );
-        Ok(Response::new(cfg.unwrap_or_default()))
+        let config = self.shared.config_for(&node).await;
+        match &config {
+            Ok(config) => info!("GetConfig({node:?}) -> v{}", config.version),
+            Err(status) => info!("GetConfig({node:?}) -> {}", status.message()),
+        }
+        config.map(Response::new)
     }
 
     type WatchConfigStream = ReceiverStream<Result<NodeConfig, Status>>;
@@ -917,28 +1001,22 @@ impl VelstraControl for ControlSvc {
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("watch config for node {node:?}")));
         }
-        info!("WatchConfig({node:?}) subscribed");
         let shared = self.shared.clone();
+        // Before the first look, so that no change falls in between.
         let mut notify = shared.notify.subscribe();
+        // An agent that gets no config is told so at once and asks elsewhere.
+        let first = shared.config_for(&node).await.inspect_err(|status| {
+            info!("WatchConfig({node:?}) refused: {}", status.message());
+        })?;
+        info!("WatchConfig({node:?}) subscribed");
         let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            let mut last_sent = u64::MAX;
+            let mut last_sent = first.version;
+            if tx.send(Ok(first)).await.is_err() {
+                return;
+            }
             loop {
-                let cfg = shared
-                    .state
-                    .read()
-                    .await
-                    .served
-                    .get(&node)
-                    .cloned()
-                    .unwrap_or_default();
-                if cfg.version != last_sent {
-                    last_sent = cfg.version;
-                    if tx.send(Ok(cfg)).await.is_err() {
-                        break; // agent disconnected
-                    }
-                }
                 tokio::select! {
                     changed = notify.changed() => if changed.is_err() {
                         break; // controller shutting down
@@ -946,6 +1024,21 @@ impl VelstraControl for ControlSvc {
                     // Without this, an agent that left would keep its task
                     // until the next change.
                     _ = tx.closed() => break,
+                }
+                let config = match shared.config_for(&node).await {
+                    Ok(config) if config.version == last_sent => continue,
+                    Ok(config) => config,
+                    // Nobody knows better, so the agent may as well stay.
+                    Err(status) if status.code() == Code::NotFound => continue,
+                    Err(status) => {
+                        info!("WatchConfig({node:?}) ended: {}", status.message());
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                };
+                last_sent = config.version;
+                if tx.send(Ok(config)).await.is_err() {
+                    break; // agent disconnected
                 }
             }
         });
@@ -1016,6 +1109,12 @@ impl VelstraAdmin for AdminSvc {
             return Err(Status::invalid_argument(format!("invalid config: {e}")));
         }
         info!("admin SetConfig({:?})", req.node_id);
+        // These are the controller's to say, not the sender's.
+        let config = NodeConfig {
+            mark: None,
+            intentionally_empty: false,
+            ..config
+        };
         let mut state = self.shared.state.write().await;
         state.overrides.insert(req.node_id, config);
         self.shared.recompute(&mut state);
@@ -1032,6 +1131,7 @@ impl VelstraAdmin for AdminSvc {
         let mut state = self.shared.state.write().await;
         let existed = state.overrides.remove(&node).is_some();
         if existed {
+            state.emptied.insert(node);
             self.shared.recompute(&mut state);
         }
         Ok(Response::new(Ack { ok: existed }))
@@ -1422,7 +1522,7 @@ async fn propose(
             let mut topo = shared.topology.write().await;
             velstra_raft::apply(&mut topo, &req)
         };
-        re_derive(shared)
+        derive(shared, shared.topology_path.as_deref())
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(resp)
@@ -1634,6 +1734,26 @@ impl VelstraOrchestrator for OrchestratorSvc {
                 .collect()
         };
         Ok(Response::new(ListPortsResponse { ports }))
+    }
+
+    async fn adopt_restored_state(
+        &self,
+        request: Request<AdoptRestoredStateRequest>,
+    ) -> Result<Response<Ack>, Status> {
+        if !self.authz.allow_admin(&caller_of(&request)) {
+            return Err(deny("adopt a restored state (admin only)"));
+        }
+        warn!("AdoptRestoredState: agents will go back to this cluster's state");
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Status::failed_precondition("this controller's clock is before 1970"))?
+            .as_secs();
+        let request = velstra_raft::TopoRequest::AdoptRestoredState { epoch };
+        let resp = propose(&self.shared, request).await?;
+        if !resp.ok {
+            return Err(Status::failed_precondition(resp.error.unwrap_or_default()));
+        }
+        Ok(Response::new(Ack { ok: true }))
     }
 
     async fn remove_host(
@@ -2497,32 +2617,31 @@ async fn serve(args: ServeArgs) -> Result<()> {
         });
     }
 
-    // Synchronous initial load so the first agent gets a real config.
+    // Load everything before the first agent can ask. A directory that cannot
+    // be read yet is read by `poll_loop` later, and until then nobody is served.
+    if let Some(dir) = &args.config_dir {
+        match load_dir(dir, &HashMap::new()) {
+            Ok(files) => {
+                info!(
+                    "loaded {} node config(s) from {}",
+                    files.len(),
+                    dir.display()
+                );
+                shared.state.write().await.files = files;
+                shared.readiness.files_loaded();
+            }
+            Err(e) => warn!("not answering agents yet: {e:#}"),
+        }
+    } else {
+        shared.readiness.files_loaded();
+    }
+    re_derive(&shared).await.context("deriving topology")?;
     {
         let mut state = shared.state.write().await;
-        if let Some(dir) = &args.config_dir {
-            match load_dir(dir) {
-                Ok(files) => {
-                    info!(
-                        "loaded {} node config(s) from {}",
-                        files.len(),
-                        dir.display()
-                    );
-                    state.files = files;
-                }
-                Err(e) => warn!("initial config load failed: {e}"),
-            }
-        }
-        let evpn = shared.evpn_learned.read().await;
-        state.derived = if let Some(raft) = &shared.raft {
-            topology::derive_configs(&raft.topology().await, Some(&evpn))
-                .context("deriving topology")?
-        } else {
-            let topo = shared.topology.read().await;
-            topology::derive_configs(&topo, Some(&evpn)).context("deriving topology")?
-        };
-        drop(evpn);
         shared.recompute(&mut state);
+    }
+    if let Some(raft) = &raft {
+        tokio::spawn(readiness::follow_cluster(shared.clone(), raft.clone()));
     }
 
     // Bootstrap the cluster (run once, on one node). On a restart the cluster is
@@ -2893,6 +3012,12 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 "migrated port {} : {} ({}) now on {} via {}",
                 port.id, port.ip, port.mac, port.host, port.tap
             );
+        }
+        OrchAction::AdoptRestoredState => {
+            client
+                .adopt_restored_state(AdoptRestoredStateRequest {})
+                .await?;
+            println!("agents now accept this cluster's state");
         }
         OrchAction::ListPorts => {
             let resp = client.list_ports(ListPortsRequest {}).await?.into_inner();
