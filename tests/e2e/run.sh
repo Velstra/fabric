@@ -343,6 +343,12 @@ scenario_overlay_nd() {
   # The VM solicits a peer that lives "on another host"; the agent answers. A
   # real solicited NS carries the SLLA option (≥ 32-byte ICMPv6 body), which is
   # what the in-place NA write requires.
+  # Not before duplicate address detection has released the VM's own address.
+  local _
+  for _ in $(seq 50); do
+    [ -z "$(nse onc ip -6 addr show dev tap0c tentative)" ] && break
+    sleep 0.1
+  done
   nse onc ndisc6 -1 -w 2000 fd00:100::2 tap0c >/dev/null 2>&1 || true
   settle
   assert_ge "$LAST_LOG" nd_suppressed 1 "NS answered locally from the ND table"
