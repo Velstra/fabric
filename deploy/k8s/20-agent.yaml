@@ -91,7 +91,9 @@ spec:
               mkdir -p /run/velstra
               printf '%s' "$NODE_NAME" > /run/velstra/node
               DOMAIN="velstra-controller.velstra-system.svc.cluster.local"
-              exec velstra run \
+              # Not the default: a pod's veth takes no frames that XDP redirects
+              # in native mode, so pods would not reach each other.
+              exec velstra run --xdp-mode skb \
                 --iface "$UNDERLAY_IFACE" \
                 --node-id "$NODE_NAME" \
                 --vtep-ip "$HOST_IP" \

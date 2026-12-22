@@ -3,7 +3,9 @@
 //! which keeps the plugin dependency-free and easy to follow.
 
 use std::{
-    net::Ipv4Addr,
+    io,
+    net::{Ipv4Addr, UdpSocket},
+    os::fd::AsRawFd,
     path::Path,
     process::Command,
     thread::sleep,
@@ -115,11 +117,48 @@ impl Drop for NetnsLink {
     }
 }
 
+/// Make the sender compute checksums on `iface`, an interface of this network
+/// namespace. The setting stays when the interface moves to another one.
+///
+/// By default a veth leaves the checksum to whatever sends the packet on the
+/// wire. In front of the agent nothing does: XDP encapsulates and redirects the
+/// frame as it is, and the receiver drops it or gets it only after many retries.
+fn disable_tx_checksum_offload(iface: &str) -> Result<()> {
+    #[repr(C)]
+    struct EthtoolValue {
+        cmd: u32,
+        data: u32,
+    }
+    const ETHTOOL_STXCSUM: u32 = 0x17;
+    const SIOCETHTOOL: libc::c_ulong = 0x8946;
+
+    let mut value = EthtoolValue {
+        cmd: ETHTOOL_STXCSUM,
+        data: 0,
+    };
+    // SAFETY: `ifreq` is plain data, for which zeroes are valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    anyhow::ensure!(iface.len() < request.ifr_name.len(), "{iface} is too long");
+    for (to, from) in request.ifr_name.iter_mut().zip(iface.bytes()) {
+        *to = from as libc::c_char;
+    }
+    request.ifr_ifru.ifru_data = (&raw mut value).cast();
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context("opening a socket")?;
+    // SAFETY: the kernel reads `request` and the `value` it points to, and both
+    // outlive the call.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCETHTOOL as _, &raw mut request) } != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("turning off checksum offload on {iface}"));
+    }
+    Ok(())
+}
+
 /// Wire up the pod: a veth pair with `host_veth` on the host and `ifname` inside
 /// `netns`, addressed `ip/prefix` with a default route via `gateway`, plus a
 /// host route to the pod over the host veth. If `mac` is given, the pod
 /// interface wears it — required in controller mode so the overlay's ARP
 /// suppression (which answers with the allocated MAC) routes frames to the pod.
+/// It also computes its own checksums then, because the overlay cannot.
 pub fn setup(
     netns: &str,
     ifname: &str,
@@ -141,6 +180,9 @@ pub fn setup(
     ip(&[
         "link", "add", host_veth, "type", "veth", "peer", "name", &peer,
     ])?;
+    if mac.is_some() {
+        disable_tx_checksum_offload(&peer)?;
+    }
     ip(&["link", "set", &peer, "netns", ns])?;
     ip(&["-n", ns, "link", "set", &peer, "name", ifname])?;
     ip(&["-n", ns, "link", "set", "lo", "up"])?;
