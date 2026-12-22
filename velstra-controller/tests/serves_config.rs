@@ -232,20 +232,30 @@ async fn controller_serves_and_updates_config() {
     assert!(reverted.is_without_content());
     assert!(reverted.intentionally_empty);
 
-    // A file with an error in it, or none at all, changes nothing for the node.
-    let config_of_a = NodeRequest {
-        node_id: "node-a".into(),
-    };
-    std::fs::write(dir.join("node-a.toml"), "default_action = \"oops\"").unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let kept = client.get_config(config_of_a.clone()).await.unwrap();
+    // A file with an error in it changes nothing for its node, and is shown.
+    let node = |id: &str| NodeRequest { node_id: id.into() };
+    std::fs::write(dir.join("node-a.toml"), "default_action = oops").unwrap();
+    std::fs::write(dir.join("node-c.toml"), "default_action = oops").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let kept = client.get_config(node("node-a")).await.unwrap();
     assert_eq!(kept.into_inner().blocklist, ["10.0.0.0/8"]);
-    std::fs::remove_file(dir.join("node-a.toml")).unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let gone = client.get_config(config_of_a).await.unwrap_err();
-    assert_eq!(gone.code(), tonic::Code::NotFound);
-    let pushed = tokio::time::timeout(Duration::from_millis(500), stream.message()).await;
+    let refused = client.get_config(node("node-c")).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    let nodes = admin.list_nodes(ListNodesRequest {}).await.unwrap();
+    let problems = nodes.into_inner().nodes;
+    let problems: Vec<_> = problems.iter().filter(|n| !n.problem.is_empty()).collect();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    let pushed = tokio::time::timeout(Duration::from_millis(200), stream.message()).await;
     assert!(pushed.is_err(), "the agent was sent {pushed:?}");
+
+    // Deleting one of several files removes its node, and says so.
+    std::fs::remove_file(dir.join("node-a.toml")).unwrap();
+    let removed = tokio::time::timeout(Duration::from_secs(6), stream.message())
+        .await
+        .expect("the agent was not told")
+        .unwrap()
+        .unwrap();
+    assert!(removed.is_without_content() && removed.intentionally_empty);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

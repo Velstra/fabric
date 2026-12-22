@@ -41,6 +41,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use log::{info, warn};
+use node_files::NodeFiles;
 use readiness::Readiness;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -78,6 +79,7 @@ use velstra_proto::{
 
 mod authz;
 mod evpn;
+mod node_files;
 mod readiness;
 mod rest;
 mod topology;
@@ -581,16 +583,39 @@ enum AdminAction {
 /// from the declarative topology (Track C).
 #[derive(Default)]
 struct State {
-    files: HashMap<String, NodeConfig>,
+    files: NodeFiles,
     derived: HashMap<String, NodeConfig>,
     overrides: HashMap<String, NodeConfig>,
     served: HashMap<String, NodeConfig>,
-    /// Nodes whose host or override someone deleted. Unless another source
+    /// Nodes whose host, override or file someone deleted. Unless another source
     /// names them, they are served an empty config that says it is meant.
     emptied: HashSet<String>,
     /// The point in the cluster's history `derived` stands for; `None` without
     /// a cluster.
     mark: Option<velstra_raft::Mark>,
+}
+
+impl State {
+    fn summary(&self, node_id: &str) -> NodeSummary {
+        let from_admin = self.overrides.contains_key(node_id);
+        let problem = self.files.problems.get(node_id).cloned();
+        let source = if from_admin {
+            "admin"
+        } else if self.derived.contains_key(node_id) {
+            "derived"
+        } else if self.files.configs.contains_key(node_id) || problem.is_some() {
+            "file"
+        } else {
+            "default"
+        };
+        NodeSummary {
+            node_id: node_id.to_string(),
+            version: self.served.get(node_id).map_or(0, |config| config.version),
+            from_admin,
+            source: source.to_string(),
+            problem: problem.unwrap_or_default(),
+        }
+    }
 }
 
 struct Shared {
@@ -691,17 +716,36 @@ impl Shared {
     async fn config_for(&self, node: &str) -> Result<NodeConfig, Status> {
         self.readiness.check().map_err(Status::unavailable)?;
         let state = self.state.read().await;
-        let mut config = state
-            .served
-            .get(node)
-            .cloned()
-            .ok_or_else(|| Status::not_found(format!("node {node:?} is not known")))?;
+        let Some(mut config) = state.served.get(node).cloned() else {
+            // The files come last, so they can only matter for a node that no
+            // other source names.
+            return Err(if !state.files.loaded {
+                Status::unavailable("the node files have not been read yet")
+            } else if let Some(problem) = state.files.problems.get(node) {
+                Status::failed_precondition(format!("node {node:?}: {problem}"))
+            } else {
+                Status::not_found(format!("node {node:?} is not known"))
+            });
+        };
         config.mark = state.mark.map(|mark| FabricMark {
             epoch: mark.epoch,
             index: mark.index,
         });
         config.intentionally_empty = config.is_without_content();
         Ok(config)
+    }
+
+    /// Every node this controller serves or should serve, by name.
+    async fn node_summaries(&self) -> Vec<NodeSummary> {
+        let state = self.state.read().await;
+        // A node whose file never was valid is served nothing, and is what an
+        // operator looks for here.
+        let names: BTreeSet<_> = state
+            .served
+            .keys()
+            .chain(state.files.problems.keys())
+            .collect();
+        names.into_iter().map(|node| state.summary(node)).collect()
     }
 
     /// Make every config stream look at the state again.
@@ -716,6 +760,7 @@ impl Shared {
     fn recompute(&self, state: &mut State) {
         let nodes: HashSet<String> = state
             .files
+            .configs
             .keys()
             .chain(state.derived.keys())
             .chain(state.overrides.keys())
@@ -730,7 +775,7 @@ impl Shared {
                 .overrides
                 .get(node)
                 .or_else(|| state.derived.get(node))
-                .or_else(|| state.files.get(node))
+                .or_else(|| state.files.configs.get(node))
                 .cloned()
                 .expect("node came from files, derived, or overrides");
             let differs = state
@@ -746,9 +791,9 @@ impl Shared {
             }
         }
 
-        // A node no source names any more. If someone deleted it, it gets an
-        // empty config. A file that is gone may as well be a mount that failed,
-        // so then the node is unknown and its agent keeps what it has.
+        // A node no source names any more, because someone deleted it. It gets
+        // an empty config that says so. If that is not certain, the node is
+        // unknown and its agent keeps what it has.
         state.emptied.retain(|node| !nodes.contains(node));
         let stale: Vec<String> = state
             .served
@@ -890,72 +935,6 @@ fn same_except_version(a: &NodeConfig, b: &NodeConfig) -> bool {
     a == b
 }
 
-/// Load every `<node>.toml` in `dir` into version-less `NodeConfig`s. A file
-/// that cannot be used leaves its node with the config it had in `previous`.
-fn load_dir(
-    dir: &Path,
-    previous: &HashMap<String, NodeConfig>,
-) -> Result<HashMap<String, NodeConfig>> {
-    let mut out = HashMap::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(node_id) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        match load_node_file(&path) {
-            Ok(cfg) => {
-                out.insert(node_id.to_string(), cfg);
-            }
-            Err(e) => {
-                let kept = previous.get(node_id);
-                warn!(
-                    "{}: {e:#}; {}",
-                    path.display(),
-                    if kept.is_some() {
-                        "keeping this node's last valid configuration"
-                    } else {
-                        "this node has no configuration"
-                    }
-                );
-                out.extend(kept.map(|config| (node_id.to_string(), config.clone())));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Read and validate one node TOML file into a version-less `NodeConfig`.
-fn load_node_file(path: &Path) -> Result<NodeConfig> {
-    let text = std::fs::read_to_string(path).context("reading file")?;
-    let file: FileConfig = toml::from_str(&text).context("parse error")?;
-    file.resolve().context("invalid config")?; // validate before serving
-    Ok(file_config_to_proto(&file, 0))
-}
-
-/// Background task: rescan the per-node config directory and recompute on change.
-/// (The topology is seeded once at startup and then owned by the orchestration
-/// API, so it is not polled from disk here.)
-async fn poll_loop(shared: Arc<Shared>, dir: PathBuf, interval: Duration) {
-    loop {
-        tokio::time::sleep(interval).await;
-        let previous = shared.state.read().await.files.clone();
-        match load_dir(&dir, &previous) {
-            Ok(files) => {
-                let mut state = shared.state.write().await;
-                if state.files != files {
-                    state.files = files;
-                    shared.recompute(&mut state);
-                }
-                shared.readiness.files_loaded();
-            }
-            Err(e) => warn!("config reload failed: {e}"),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Agent-facing service
 // ---------------------------------------------------------------------------
@@ -1029,7 +1008,7 @@ impl VelstraControl for ControlSvc {
                     Ok(config) if config.version == last_sent => continue,
                     Ok(config) => config,
                     // Nobody knows better, so the agent may as well stay.
-                    Err(status) if status.code() == Code::NotFound => continue,
+                    Err(status) if status.code() != Code::Unavailable => continue,
                     Err(status) => {
                         info!("WatchConfig({node:?}) ended: {}", status.message());
                         let _ = tx.send(Err(status)).await;
@@ -1167,28 +1146,7 @@ impl VelstraAdmin for AdminSvc {
         &self,
         _request: Request<ListNodesRequest>,
     ) -> Result<Response<ListNodesResponse>, Status> {
-        let state = self.shared.state.read().await;
-        let nodes = state
-            .served
-            .iter()
-            .map(|(node_id, cfg)| {
-                let source = if state.overrides.contains_key(node_id) {
-                    "admin"
-                } else if state.derived.contains_key(node_id) {
-                    "derived"
-                } else if state.files.contains_key(node_id) {
-                    "file"
-                } else {
-                    "default"
-                };
-                NodeSummary {
-                    node_id: node_id.clone(),
-                    version: cfg.version,
-                    from_admin: state.overrides.contains_key(node_id),
-                    source: source.to_string(),
-                }
-            })
-            .collect();
+        let nodes = self.shared.node_summaries().await;
         Ok(Response::new(ListNodesResponse { nodes }))
     }
 }
@@ -2557,6 +2515,11 @@ async fn serve(args: ServeArgs) -> Result<()> {
         );
         if let Some(dir) = &args.raft_dir {
             info!("raft snapshots persisted under {}", dir.display());
+        } else {
+            warn!(
+                "no --raft-dir: the fabric is only in memory. If all controllers stop, it is \
+                 lost and has to be built anew; nodes keep their last configuration until then"
+            );
         }
         let raft_addr = args
             .raft_listen
@@ -2617,23 +2580,18 @@ async fn serve(args: ServeArgs) -> Result<()> {
         });
     }
 
-    // Load everything before the first agent can ask. A directory that cannot
-    // be read yet is read by `poll_loop` later, and until then nobody is served.
-    if let Some(dir) = &args.config_dir {
-        match load_dir(dir, &HashMap::new()) {
-            Ok(files) => {
-                info!(
-                    "loaded {} node config(s) from {}",
-                    files.len(),
-                    dir.display()
-                );
-                shared.state.write().await.files = files;
-                shared.readiness.files_loaded();
+    // Load everything before the first agent can ask. Until the directory can be
+    // read, only nodes that another source names are served.
+    match &args.config_dir {
+        Some(dir) => {
+            node_files::refresh(&shared, dir).await;
+            let files = &shared.state.read().await.files;
+            if files.loaded {
+                let count = files.configs.len();
+                info!("loaded {count} node config(s) from {}", dir.display());
             }
-            Err(e) => warn!("not answering agents yet: {e:#}"),
         }
-    } else {
-        shared.readiness.files_loaded();
+        None => shared.state.write().await.files.loaded = true,
     }
     re_derive(&shared).await.context("deriving topology")?;
     {
@@ -2658,7 +2616,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
 
     if let Some(dir) = &args.config_dir {
-        tokio::spawn(poll_loop(
+        tokio::spawn(node_files::watch(
             shared.clone(),
             dir.clone(),
             Duration::from_secs(args.poll_interval.max(1)),
@@ -2913,9 +2871,12 @@ async fn admin(args: AdminArgs) -> Result<()> {
         }
         AdminAction::List => {
             let resp = client.list_nodes(ListNodesRequest {}).await?.into_inner();
-            println!("{:<20} {:>8}  source", "node", "version");
+            println!("{:<20} {:>8}  {:<8} problem", "node", "version", "source");
             for node in resp.nodes {
-                println!("{:<20} {:>8}  {}", node.node_id, node.version, node.source);
+                println!(
+                    "{:<20} {:>8}  {:<8} {}",
+                    node.node_id, node.version, node.source, node.problem
+                );
             }
         }
     }

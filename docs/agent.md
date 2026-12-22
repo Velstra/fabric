@@ -59,7 +59,7 @@ Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints
 
 Agents ask the controllers in an order that depends on the node ID, so they spread over all of them. An agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in its order, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
 
-At its start the agent waits until a controller has a configuration for its node ID, and attaches nothing before that. A node that is not registered in the fabric waits until it is.
+At its start the agent waits until a controller has a configuration for its node ID, and attaches nothing before that. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
 
 ### When a controller does not answer
 
@@ -67,9 +67,11 @@ A controller gives out a configuration only if it knows it to be current:
 
 - A node that no topology, file or override names gets the error `not found`, not an empty configuration.
 - A member of a cluster needs a leader, contact with the majority, and everything committed so far. It confirms this every second. Without a confirmation for 10 seconds it ends its config streams, and its agents ask the others.
-- A controller with `--config-dir` answers once it has read the directory. A file with an error in it leaves its node with the last valid configuration. The same is true for a file that is gone; to clear a node, delete its host or its override, or give it an empty file.
+- A node file that cannot be used is not served. Its node keeps the last valid configuration, or gets an error if there never was one. The same holds for all nodes while the directory cannot be read. The controller logs an error, `velstra-controller admin list` shows the problem, and `GET /v1/nodes` counts them in `problems`.
 
 In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.
+
+Deleting a node file removes the node: its agent gets an empty configuration. If all files of the directory are gone at once, the controller takes that for a failed mount and changes nothing. To clear the last node, give it an empty file.
 
 During an upgrade, a controller of this version answers agents once the leader runs this version too.
 

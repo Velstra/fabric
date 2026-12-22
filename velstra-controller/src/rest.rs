@@ -274,6 +274,7 @@ pub fn router(state: Arc<RestState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/version", get(version))
         .route("/v1/audit", get(list_audit))
+        .route("/v1/nodes", get(list_nodes))
         .route("/v1/stats", get(list_stats))
         .route("/v1/stats/:node_id", get(get_stats))
         .route("/v1/srv6/divergence", get(srv6_divergence))
@@ -1075,6 +1076,46 @@ async fn get_stats(
         // that does not exist, and this route can only answer the second — so
         // it says which question it is answering.
         .ok_or_else(|| ApiError::not_found(format!("no node {node_id:?} has reported statistics")))
+}
+
+// ---------------------------------------------------------------------------
+// Nodes and the files that are not in force
+// ---------------------------------------------------------------------------
+
+/// The nodes this controller serves. `problems` counts those whose file is not
+/// in force, which is the number to alert on.
+#[derive(Debug, Serialize)]
+pub struct NodesJson {
+    pub problems: u64,
+    pub nodes: Vec<NodeJson>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NodeJson {
+    pub node_id: String,
+    pub version: u64,
+    pub source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub problem: String,
+}
+
+async fn list_nodes(State(state): State<Arc<RestState>>) -> Json<NodesJson> {
+    let nodes: Vec<_> = state
+        .shared
+        .node_summaries()
+        .await
+        .into_iter()
+        .map(|node| NodeJson {
+            node_id: node.node_id,
+            version: node.version,
+            source: node.source,
+            problem: node.problem,
+        })
+        .collect();
+    Json(NodesJson {
+        problems: nodes.iter().filter(|n| !n.problem.is_empty()).count() as u64,
+        nodes,
+    })
 }
 
 // ---------------------------------------------------------------------------

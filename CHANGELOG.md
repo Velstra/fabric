@@ -38,10 +38,12 @@
 - **A controller gives out only a configuration it knows to be current.** For a
   node it does not know it returns an error instead of an empty configuration.
   A cluster member answers agents only while the leader and a majority confirm
-  its state, and a controller with `--config-dir` only once it has read the
-  directory. A node file with an error, or one that is gone, leaves its node's
-  configuration as it was. A node is cleared by deleting its host or its
-  override, or by an empty file.
+  its state. Without `--raft-dir` the controller warns at its start.
+- **A node file with an error no longer changes its node.** The node keeps its
+  last valid configuration, also while `--config-dir` cannot be read. The
+  controller logs an error, and `admin list` and the new `GET /v1/nodes` show
+  which files are not in force. Deleting a file still removes its node, unless
+  all files are gone at once.
 - **An agent never goes back to an older configuration.** Configurations from a
   cluster carry their place in its history. After a cluster was restored from a
   backup or built anew, `velstra-controller orch adopt-restored-state` makes

@@ -2,17 +2,13 @@
 //!
 //! An agent applies what a controller tells it, so a controller that does not
 //! know the present configuration has to say so instead of answering. A single
-//! controller knows it once it has read its files. A member of a cluster knows
-//! it while the leader, backed by a majority, confirms again and again that
+//! controller is its own authority. A member of a cluster knows it while the leader, backed by a majority, confirms again and again that
 //! nothing newer has been committed than what this member has applied. After
 //! `VALIDITY` without a confirmation it stops answering, and its agents ask
 //! another controller or keep what they have.
 
 use std::{
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -36,7 +32,6 @@ const CATCH_UP_POLL: Duration = Duration::from_millis(50);
 /// What the controller knows about its own state.
 pub struct Readiness {
     clustered: bool,
-    files_loaded: AtomicBool,
     /// Everything committed before this moment is in the served state.
     confirmed: Mutex<Option<Instant>>,
 }
@@ -45,21 +40,12 @@ impl Readiness {
     pub fn new(clustered: bool) -> Self {
         Self {
             clustered,
-            files_loaded: AtomicBool::new(false),
             confirmed: Mutex::new(None),
         }
     }
 
-    /// The node files have been read, or there are none to read.
-    pub fn files_loaded(&self) {
-        self.files_loaded.store(true, Ordering::SeqCst);
-    }
-
     /// Why agents get no answer now, if so.
     pub fn check(&self) -> Result<(), &'static str> {
-        if !self.files_loaded.load(Ordering::SeqCst) {
-            return Err("the node configurations have not been read yet");
-        }
         if !self.clustered {
             return Ok(());
         }
@@ -136,17 +122,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_single_controller_answers_once_its_files_are_read() {
-        let readiness = Readiness::new(false);
-        assert!(readiness.check().is_err());
-        readiness.files_loaded();
-        assert!(readiness.check().is_ok());
-    }
-
-    #[test]
     fn a_cluster_member_answers_only_on_a_recent_confirmation() {
+        assert!(Readiness::new(false).check().is_ok());
         let readiness = Readiness::new(true);
-        readiness.files_loaded();
         assert!(readiness.check().is_err());
         readiness.confirm(Instant::now());
         assert!(readiness.check().is_ok());

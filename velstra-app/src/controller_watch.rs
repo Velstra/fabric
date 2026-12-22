@@ -126,7 +126,8 @@ impl ConfigFeed {
             Err(e) => {
                 let pause = self.backoff.next();
                 warn!(
-                    "no controller has a config for this node ({e:#}); asking again in {:.1}s",
+                    "no controller has a config for node {:?} ({e:#}); asking again in {:.1}s",
+                    self.node_id,
                     pause.as_secs_f32()
                 );
                 tokio::time::sleep(pause).await;

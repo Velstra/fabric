@@ -501,6 +501,7 @@ message NodeSummary {
   uint64 version = 2;
   bool from_admin = 3;  // true if a runtime override is active for this node
   string source = 4;    // which layer it came from: admin / derived / file / default
+  string problem = 5;   // why the node's file is not in force; empty if it is
 }
 
 // Identifies the calling node.
