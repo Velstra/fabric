@@ -23,8 +23,9 @@ overlay behavior. Routing/LB counter assertions do not prove a complete
 round trip; verify the backend application and the return path separately. See [packet verification](../../docs/TESTING.md).
 
 `sudo ./tests/e2e/port-policy.sh` checks a tenant port's policy on every path
-into the port, and `sudo ./tests/e2e/srv6-controller.sh` drives an SRv6 fabric
-from the controller, security groups included. Both run in CI on every pull
+into the port, `sudo ./tests/e2e/port-state.sh` whose connection state counts at
+which port, and `sudo ./tests/e2e/srv6-controller.sh` drives an SRv6 fabric from
+the controller, security groups included. All three run in CI on every pull
 request. They also need `ethtool` and Python 3.
 
 Shortest Path Bridging has its own script, which also needs a wren with SPB:

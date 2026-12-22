@@ -241,6 +241,8 @@ jobs:
       # their security group refuses, and no other check notices.
       - name: A tenant port's policy on every path into it (root)
         run: sudo ./tests/e2e/port-policy.sh
+      - name: Connection state counts for one port only (root)
+        run: sudo ./tests/e2e/port-state.sh
       - name: Security groups from the controller over SRv6 (root)
         run: sudo ./tests/e2e/srv6-controller.sh
 

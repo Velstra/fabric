@@ -9,6 +9,7 @@ Choose the check that answers your question. Use a disposable Linux host for pri
 | Will the object load as Velstra Sentinel builds it? | `./tests/appliance-verifier.sh 6-12` | Sentinel's own verifier check accepts this tree, compiled with Sentinel's toolchain, in a 6.12 VM (Nix with flakes and `/dev/kvm`; `6-18` builds the appliance kernel). |
 | Does a policy affect traffic? | `sudo ./tests/e2e/run.sh fw_pass fw_icmp` | The namespace cases compare allowed traffic and the expected ICMP drop. |
 | Did both overlay endpoints process a frame? | `sudo ./tests/e2e/run.sh srv6_roundtrip` | Sender encapsulation and receiver decapsulation counters advance. |
+| Does connection state count only for the guest it belongs to? | `sudo ./tests/e2e/port-state.sh` | Answers reach a guest that has sent, and no port with the same addresses, a reused interface index or a replaced interface. |
 | Does a port's policy hold on every path into it? | `sudo ./tests/e2e/port-policy.sh` | The same probes arrive or are refused from the same host (bridged, routed, redirected) and from another host over each overlay. |
 | Does the CNI create a controller-managed port? | `sudo ./tests/e2e/cni-controller.sh` | CNI, the controller and the node agent agree on the allocated port and interface. |
 
