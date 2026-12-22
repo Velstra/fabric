@@ -25,6 +25,13 @@
   instructions are unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
   end-to-end check is `tests/e2e/spb.sh`.
 
+### Fixed
+
+- **Interfaces with an index of 256 or more work.** Redirect targets were kept
+  in an array of 256 entries indexed by interface number. Interface numbers
+  only grow, so a host that had started enough guests could no longer apply
+  its configuration, and its agent could not start.
+
 ## [0.6.0] — 2026-12-17
 
 ### Fixed
