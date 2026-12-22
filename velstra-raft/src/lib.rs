@@ -291,6 +291,7 @@ mod tests {
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 }))
                 .await
@@ -331,6 +332,7 @@ mod tests {
                 .propose(TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -403,6 +405,7 @@ mod tests {
                 name: "blue".into(),
                 subnet: "192.168.100.0/24".into(),
                 default_action: ActionName::Pass,
+                inbound_default: None,
                 drop_icmp: false,
             }))
             .await

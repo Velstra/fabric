@@ -69,7 +69,7 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use velstra_config::{ActionName, EncapName, ProtoName};
 use velstra_orchestrator::{
-    FloatingIp, Host, IpVrf, LoadBalancer, Network, Port, SecurityGroup, Subnet,
+    FloatingIp, Host, InboundDefault, IpVrf, LoadBalancer, Network, Port, SecurityGroup, Subnet,
 };
 use velstra_proto::{
     Action, Encap, LbMember as ProtoLbMember, LoadBalancerSpec as ProtoLbSpec, PortRule, Proto,
@@ -79,8 +79,8 @@ use velstra_proto::{
 use crate::{
     Shared,
     authz::{Authz, Caller},
-    fmt_mac, propose, raft_host_spec, raft_load_balancer_spec, raft_network_spec,
-    raft_security_group_spec, raft_subnet_spec,
+    check_port_group, fmt_mac, inbound_to_proto, port_policy, propose, raft_host_spec,
+    raft_load_balancer_spec, raft_network_spec, raft_security_group_spec, raft_subnet_spec,
 };
 
 // ---------------------------------------------------------------------------
@@ -503,6 +503,8 @@ struct NetworkJson {
     name: String,
     subnet: String,
     default_action: String,
+    /// As stated; `null` follows `default_action`.
+    inbound_default: Option<InboundDefault>,
     drop_icmp: bool,
 }
 
@@ -513,6 +515,7 @@ impl From<&Network> for NetworkJson {
             name: n.name.clone(),
             subnet: n.subnet.to_string(),
             default_action: action_name_str(n.default_action).to_string(),
+            inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
         }
     }
@@ -525,6 +528,8 @@ struct CreateNetworkReq {
     subnet: String,
     #[serde(default)]
     default_action: Option<String>,
+    #[serde(default)]
+    inbound_default: Option<InboundDefault>,
     #[serde(default)]
     drop_icmp: bool,
 }
@@ -576,6 +581,9 @@ struct CreatePortReq {
     ip: Option<String>,
     #[serde(default)]
     policy: Option<u32>,
+    /// The security group to create the port in, by name.
+    #[serde(default)]
+    security_group: Option<String>,
     /// The workload's hardware address, when the caller has already chosen one.
     /// Absent derives it from the address.
     #[serde(default)]
@@ -640,8 +648,12 @@ struct SecurityGroupJson {
     name: String,
     policy_id: u32,
     default_action: String,
+    /// As stated; `null` follows `default_action`.
+    inbound_default: Option<InboundDefault>,
+    /// As enforced: whether unmatched traffic into the guest is refused.
     egress_default_drop: bool,
     drop_icmp: bool,
+    /// As enforced: also true where a closed inbound side requires it.
     stateful: bool,
     blocklist: Vec<String>,
     rules: Vec<RuleJson>,
@@ -653,9 +665,10 @@ impl From<&SecurityGroup> for SecurityGroupJson {
             name: g.name.clone(),
             policy_id: g.policy_id(),
             default_action: action_name_str(g.default_action).to_string(),
-            egress_default_drop: g.egress_default_drop,
+            inbound_default: g.inbound_default,
+            egress_default_drop: g.closes_inbound(),
             drop_icmp: g.drop_icmp,
-            stateful: g.stateful,
+            stateful: g.tracks_connections(),
             blocklist: g.blocklist.clone(),
             rules: g
                 .rules
@@ -814,6 +827,9 @@ struct CreateSecurityGroupReq {
     name: String,
     #[serde(default)]
     default_action: Option<String>,
+    #[serde(default)]
+    inbound_default: Option<InboundDefault>,
+    /// The older way to state `"inbound_default": "drop"`.
     #[serde(default)]
     egress_default_drop: bool,
     #[serde(default)]
@@ -1298,6 +1314,7 @@ async fn create_network(
         name: body.name,
         subnet: body.subnet,
         default_action,
+        inbound_default: inbound_to_proto(body.inbound_default) as i32,
         drop_icmp: body.drop_icmp,
     };
     propose_audited(
@@ -1376,6 +1393,9 @@ async fn create_port(
             body.host
         )));
     }
+    let policy = port_policy(&state.shared, body.policy, body.security_group.as_deref())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let resp = propose_audited(
         &state,
         &actor,
@@ -1386,7 +1406,7 @@ async fn create_port(
             host: body.host,
             tap: body.tap,
             ip: body.ip.filter(|s| !s.is_empty()),
-            policy: body.policy,
+            policy,
             mac: body.mac.filter(|s| !s.is_empty()),
         },
         StatusCode::BAD_REQUEST,
@@ -1395,6 +1415,11 @@ async fn create_port(
     let port = resp
         .port
         .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no port returned"))?;
+    if let Some(group) = &body.security_group {
+        check_port_group(&state.shared, &port.id, group)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, e.to_string()))?;
+    }
     Ok((StatusCode::CREATED, Json(PortJson::from(port))))
 }
 
@@ -1558,6 +1583,7 @@ async fn create_security_group(
         name: body.name,
         default_action,
         egress_default_drop: body.egress_default_drop,
+        inbound_default: inbound_to_proto(body.inbound_default) as i32,
         drop_icmp: body.drop_icmp,
         stateful: body.stateful,
         blocklist: body.blocklist,

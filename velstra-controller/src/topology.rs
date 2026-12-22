@@ -41,8 +41,8 @@ use velstra_config::{
     Srv6RouteCfg, TunnelCfg, file_config_to_proto,
 };
 use velstra_orchestrator::{
-    AllocRange, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet, SubnetCidr,
-    Topology, srv6_disc, srv6_service_sid,
+    AllocRange, Host, InboundDefault, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup,
+    Subnet, SubnetCidr, Topology, srv6_disc, srv6_service_sid,
 };
 use velstra_proto::NodeConfig;
 
@@ -181,6 +181,8 @@ struct NetworkFile {
     subnet: String,
     #[serde(default)]
     default_action: ActionName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbound_default: Option<InboundDefault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     drop_icmp: bool,
 }
@@ -211,6 +213,8 @@ struct SecurityGroupFile {
     name: String,
     #[serde(default)]
     default_action: ActionName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbound_default: Option<InboundDefault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     egress_default_drop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -333,6 +337,7 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
             name: n.name.clone(),
             subnet,
             default_action: n.default_action,
+            inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
         })?;
     }
@@ -345,6 +350,7 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
         topo.add_security_group(SecurityGroup {
             name: g.name.clone(),
             default_action: g.default_action,
+            inbound_default: g.inbound_default,
             egress_default_drop: g.egress_default_drop,
             drop_icmp: g.drop_icmp,
             stateful: g.stateful,
@@ -1217,6 +1223,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
             name: n.name.clone(),
             subnet: n.subnet.to_string(),
             default_action: n.default_action,
+            inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
         })
         .collect();
@@ -1230,6 +1237,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
         .map(|g| SecurityGroupFile {
             name: g.name.clone(),
             default_action: g.default_action,
+            inbound_default: g.inbound_default,
             egress_default_drop: g.egress_default_drop,
             drop_icmp: g.drop_icmp,
             stateful: g.stateful,

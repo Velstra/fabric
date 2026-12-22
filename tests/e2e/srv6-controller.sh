@@ -299,8 +299,7 @@ PYARP
   # action alone, and by the inbound default with the guest's own connections
   # left open. No ICMP switch: the default has to do it.
   orch add-security-group --name local-deny --default-action drop >/dev/null
-  orch add-security-group --name local-outbound --egress-default-drop true \
-    --stateful true >/dev/null
+  orch add-security-group --name local-outbound --inbound-default drop >/dev/null
   # A flow that was admitted before the group was bound and keeps sending.
   nse vm ping -i 0.2 -w 14 192.168.100.12 >/dev/null 2>&1 &
   local old_flow=$!

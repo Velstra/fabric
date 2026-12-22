@@ -147,8 +147,12 @@ pub struct Network {
     pub name: String,
     /// Tenant subnet that IPAM allocates port addresses from.
     pub subnet: Cidr4,
-    /// Default firewall action for the network's policy, in both directions.
+    /// Default firewall action for the network's policy, in both directions
+    /// unless `inbound_default` states the second one.
     pub default_action: ActionName,
+    /// What a guest of the network gets that no rule matches; `None` follows
+    /// `default_action`.
+    pub inbound_default: Option<InboundDefault>,
     /// Whether the network's policy drops ICMP, in both directions.
     pub drop_icmp: bool,
 }
@@ -162,6 +166,34 @@ pub struct Network {
 /// open to its neighbours and to other hosts.
 fn refuses(default_action: ActionName) -> bool {
     matches!(default_action, ActionName::Drop | ActionName::Reject)
+}
+
+/// What happens to traffic into a guest that no rule matches, where a security
+/// group or a network states it apart from its `default_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboundDefault {
+    /// Let it in, also under a `default_action` that refuses.
+    Allow,
+    /// Refuse it, also under a `default_action` that passes.
+    Drop,
+}
+
+impl InboundDefault {
+    /// Whether unmatched traffic into the guest is refused.
+    fn closes(stated: Option<Self>, default_action: ActionName) -> bool {
+        match stated {
+            Some(stated) => stated == Self::Drop,
+            None => refuses(default_action),
+        }
+    }
+}
+
+impl Network {
+    /// Whether the network's own policy refuses unmatched traffic into a guest.
+    pub fn closes_inbound(&self) -> bool {
+        InboundDefault::closes(self.inbound_default, self.default_action)
+    }
 }
 
 /// A dual-stack CIDR: a subnet is either IPv4 or IPv6. Wraps the shared
@@ -390,10 +422,13 @@ pub struct SecurityGroup {
     /// Unique group name; also the sole input to its `policy_id`.
     pub name: String,
     /// Verdict for traffic matching no rule. `drop` and `reject` refuse it in
-    /// both directions.
+    /// both directions unless `inbound_default` states the second one.
     pub default_action: ActionName,
-    /// With `default_action` `pass`: still deny unmatched packets entering the
-    /// guest, so that it may open connections but not be reached.
+    /// What the guest gets that no rule matches; `None` follows
+    /// `default_action`.
+    pub inbound_default: Option<InboundDefault>,
+    /// The older way to state `inbound_default` `drop`. `false` states nothing:
+    /// clients that could not set it sent it all the same.
     pub egress_default_drop: bool,
     /// Drop all ICMP under this group, in both directions.
     pub drop_icmp: bool,
@@ -411,6 +446,19 @@ impl SecurityGroup {
     #[inline]
     pub fn policy_id(&self) -> PolicyId {
         security_group_policy_id(&self.name)
+    }
+
+    /// Whether the group refuses unmatched traffic into a guest.
+    pub fn closes_inbound(&self) -> bool {
+        self.egress_default_drop
+            || InboundDefault::closes(self.inbound_default, self.default_action)
+    }
+
+    /// Whether connections are tracked. Always where the inbound side is closed:
+    /// without state the answers to the guest's own connections would be refused
+    /// with everything else.
+    pub fn tracks_connections(&self) -> bool {
+        self.stateful || self.closes_inbound()
     }
 }
 
@@ -799,6 +847,12 @@ impl Topology {
         if sg.name.is_empty() {
             bail!("security group name must not be empty");
         }
+        if sg.egress_default_drop && sg.inbound_default == Some(InboundDefault::Allow) {
+            bail!(
+                "security group {:?} states both inbound_default allow and egress_default_drop",
+                sg.name
+            );
+        }
         let pid = sg.policy_id();
         if let Some(existing) = self
             .security_groups
@@ -813,6 +867,27 @@ impl Topology {
         }
         self.security_groups.insert(sg.name.clone(), sg);
         Ok(())
+    }
+
+    /// The groups and networks that refuse unmatched traffic into a guest only
+    /// because their `default_action` does, each as `security group "name"` or
+    /// `network "name"`, sorted. Versions up to 0.6.0 left that direction open.
+    pub fn closed_by_default_action(&self) -> Vec<String> {
+        let groups = self
+            .security_groups
+            .values()
+            .filter(|g| {
+                g.inbound_default.is_none() && !g.egress_default_drop && refuses(g.default_action)
+            })
+            .map(|g| format!("security group {:?}", g.name));
+        let networks = self
+            .networks
+            .values()
+            .filter(|n| n.inbound_default.is_none() && refuses(n.default_action))
+            .map(|n| format!("network {:?}", n.name));
+        let mut names: Vec<String> = groups.chain(networks).collect();
+        names.sort_unstable();
+        names
     }
 
     /// All security groups, in no particular order.
@@ -1774,11 +1849,12 @@ impl Topology {
                 id: *vni,
                 name: Some(net.name.clone()),
                 default_action: net.default_action,
-                egress_default_drop: refuses(net.default_action),
+                egress_default_drop: net.closes_inbound(),
                 drop_icmp: net.drop_icmp,
                 egress_drop_icmp: net.drop_icmp,
                 log: false,
-                stateful: false,
+                // Answers to what the guest may open, as for a security group.
+                stateful: net.closes_inbound(),
                 // A tenant network's own uRPF is B12's per-port MAC/IP binding,
                 // not a routing-table question — the orchestrator has no FIB to
                 // validate against, so it leaves this off.
@@ -1842,11 +1918,11 @@ impl Topology {
                     id: pid,
                     name: Some(sg.name.clone()),
                     default_action: sg.default_action,
-                    egress_default_drop: sg.egress_default_drop || refuses(sg.default_action),
+                    egress_default_drop: sg.closes_inbound(),
                     drop_icmp: sg.drop_icmp,
                     egress_drop_icmp: sg.drop_icmp,
                     log: false,
-                    stateful: sg.stateful,
+                    stateful: sg.tracks_connections(),
                     source_validation: SourceValidationName::Disable,
                     blocklist: sg.blocklist.clone(),
                     // A security group's blocklist keeps both directions.
@@ -1914,6 +1990,14 @@ impl Topology {
                                 })
                                 .map(|fip| fip.addr.to_string()),
                         );
+                        // What its subnets gave it, in either family.
+                        addrs.extend(self.port_addrs(&port.id).iter().map(|a| a.addr.to_string()));
+                        // And the link-local address its MAC makes. Naming one
+                        // IPv6 address holds the port to its IPv6 addresses;
+                        // with none named, the guest could send from any.
+                        addrs.push(velstra_config::link_local_of(port.mac).to_string());
+                        let mut seen = std::collections::HashSet::new();
+                        addrs.retain(|a| seen.insert(a.clone()));
                         addrs
                     },
                     name: port.tap.clone(),
@@ -2254,6 +2338,8 @@ pub struct NetworkRec {
     pub subnet_octets: [u8; 4],
     pub subnet_prefix: u8,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
 }
 
@@ -2264,6 +2350,8 @@ pub struct NetworkRec {
 pub struct SecurityGroupRec {
     pub name: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     #[serde(default)]
     pub egress_default_drop: bool,
     pub drop_icmp: bool,
@@ -2393,6 +2481,7 @@ impl Topology {
                     subnet_octets: n.subnet.octets,
                     subnet_prefix: n.subnet.prefix,
                     default_action: n.default_action,
+                    inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
                 })
                 .collect(),
@@ -2417,6 +2506,7 @@ impl Topology {
                 .map(|g| SecurityGroupRec {
                     name: g.name.clone(),
                     default_action: g.default_action,
+                    inbound_default: g.inbound_default,
                     egress_default_drop: g.egress_default_drop,
                     drop_icmp: g.drop_icmp,
                     stateful: g.stateful,
@@ -2555,6 +2645,7 @@ impl Topology {
                         prefix: n.subnet_prefix,
                     },
                     default_action: n.default_action,
+                    inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
                 },
             );
@@ -2578,6 +2669,7 @@ impl Topology {
                 SecurityGroup {
                     name: g.name.clone(),
                     default_action: g.default_action,
+                    inbound_default: g.inbound_default,
                     egress_default_drop: g.egress_default_drop,
                     drop_icmp: g.drop_icmp,
                     stateful: g.stateful,
@@ -2838,6 +2930,7 @@ mod tests {
             name: name.to_string(),
             subnet: parse_cidr_v4(subnet).unwrap(),
             default_action: ActionName::Pass,
+            inbound_default: None,
             drop_icmp: false,
         }
     }
@@ -3046,6 +3139,101 @@ mod tests {
             assert_eq!(policy.egress_default_drop, inbound_drop, "{action:?}");
             assert!(!policy.egress_drop_icmp);
         }
+    }
+
+    #[test]
+    fn the_inbound_default_can_be_stated_apart_from_the_default_action() {
+        use InboundDefault::{Allow, Drop};
+        for (action, stated, older, closed) in [
+            (ActionName::Drop, Some(Allow), false, false),
+            (ActionName::Drop, Some(Drop), false, true),
+            (ActionName::Pass, Some(Drop), false, true),
+            (ActionName::Pass, Some(Allow), false, false),
+            (ActionName::Pass, None, true, true),
+        ] {
+            let (mut t, port) = one_port();
+            t.add_security_group(SecurityGroup {
+                default_action: action,
+                inbound_default: stated,
+                egress_default_drop: older,
+                stateful: false,
+                ..sg("sg", vec![])
+            })
+            .unwrap();
+            t.set_port_security_group(&port, Some("sg")).unwrap();
+            let policy = port_policy(&t);
+            assert_eq!(policy.default_action, action);
+            assert_eq!(policy.egress_default_drop, closed, "{action:?} {stated:?}");
+            // Closed without state would refuse the answers to the guest, too.
+            assert_eq!(policy.stateful, closed, "{action:?} {stated:?}");
+            // And what was stated survives a snapshot.
+            let restored = Topology::from_snapshot(&t.to_snapshot());
+            assert_eq!(restored.security_group("sg"), t.security_group("sg"));
+        }
+        let mut t = Topology::new();
+        assert!(
+            t.add_security_group(SecurityGroup {
+                inbound_default: Some(Allow),
+                egress_default_drop: true,
+                ..sg("sg", vec![])
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn names_what_is_closed_by_its_default_action_alone() {
+        let mut t = Topology::new();
+        for (name, default_action, inbound_default, egress_default_drop) in [
+            ("implied", ActionName::Drop, None, false),
+            (
+                "stated",
+                ActionName::Drop,
+                Some(InboundDefault::Drop),
+                false,
+            ),
+            ("older", ActionName::Drop, None, true),
+            ("open", ActionName::Pass, None, false),
+        ] {
+            t.add_security_group(SecurityGroup {
+                default_action,
+                inbound_default,
+                egress_default_drop,
+                ..sg(name, vec![])
+            })
+            .unwrap();
+        }
+        t.add_network(Network {
+            default_action: ActionName::Drop,
+            ..network(5000, "blue", "192.168.100.0/24")
+        })
+        .unwrap();
+        assert_eq!(
+            t.closed_by_default_action(),
+            [r#"network "blue""#, r#"security group "implied""#]
+        );
+    }
+
+    /// Every address the guest may answer from, and a link-local one, so that
+    /// its IPv6 side is never left unbound.
+    #[test]
+    fn a_port_is_bound_to_all_its_addresses_in_both_families() {
+        let (mut t, port) = one_port();
+        t.add_subnet(Subnet {
+            id: "v6".into(),
+            vni: 5000,
+            cidr: SubnetCidr::V6(velstra_common::parse_cidr_v6("fd00:1::/64").unwrap()),
+            gateway: None,
+            pool: None,
+            enable_dhcp: false,
+        })
+        .unwrap();
+        let bound = |t: &Topology| t.derive("h1").unwrap().interfaces[0].bind_addresses.clone();
+        let own = t.ports()[0].clone();
+        let link_local = velstra_config::link_local_of(own.mac).to_string();
+        assert_eq!(bound(&t), [own.ip.to_string(), link_local.clone()]);
+        let v6 = t.bind_port_subnet(&port, "v6", None).unwrap().addr;
+        assert_eq!(bound(&t), [own.ip.to_string(), v6.to_string(), link_local]);
     }
 
     #[test]
@@ -3332,6 +3520,7 @@ mod tests {
         SecurityGroup {
             name: name.to_string(),
             default_action: ActionName::Drop,
+            inbound_default: None,
             egress_default_drop: false,
             drop_icmp: false,
             stateful: true,
@@ -4195,6 +4384,7 @@ mod tests {
         t.add_security_group(SecurityGroup {
             name: "web".into(),
             default_action: ActionName::Pass,
+            inbound_default: None,
             egress_default_drop: false,
             drop_icmp: false,
             stateful: true,

@@ -98,6 +98,7 @@ async fn leader_probe_tracks_election_and_failover() {
             name: "before-failover".into(),
             subnet: "10.31.0.0/24".into(),
             default_action: Action::Drop as i32,
+            inbound_default: 0,
             drop_icmp: false,
         })
         .await
@@ -116,6 +117,7 @@ async fn leader_probe_tracks_election_and_failover() {
             name: "after-failover".into(),
             subnet: "10.32.0.0/24".into(),
             default_action: Action::Drop as i32,
+            inbound_default: 0,
             drop_icmp: false,
         })
         .await

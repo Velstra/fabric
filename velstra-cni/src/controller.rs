@@ -285,6 +285,7 @@ fn create_port_within(
             // A pod's veth gets whatever address this orchestrator derives: the
             // CNI has no opinion, and nothing above it has already chosen one.
             mac: None,
+            security_group: None,
         };
         async move {
             let info: PortInfo = client.create_port(req).await?.into_inner();

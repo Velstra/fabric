@@ -29,8 +29,8 @@ use tokio::sync::{Mutex, watch};
 use velstra_common::{parse_cidr_v4, parse_cidr_v6, parse_mac};
 use velstra_config::{ActionName, EncapName, PortRule, ProtoName};
 use velstra_orchestrator::{
-    AllocRange, FloatingIp, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet,
-    SubnetCidr, Topology,
+    AllocRange, FloatingIp, Host, InboundDefault, IpVrf, LbMember, LoadBalancer, Network,
+    SecurityGroup, Subnet, SubnetCidr, Topology,
 };
 
 pub type NodeId = u64;
@@ -73,6 +73,8 @@ pub struct NetworkSpec {
     pub name: String,
     pub subnet: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
 }
 
@@ -83,6 +85,8 @@ pub struct NetworkSpec {
 pub struct SecurityGroupSpec {
     pub name: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     #[serde(default)]
     pub egress_default_drop: bool,
     pub drop_icmp: bool,
@@ -405,6 +409,7 @@ fn network_from_spec(s: &NetworkSpec) -> Result<Network> {
         name: s.name.clone(),
         subnet: parse_cidr_v4(&s.subnet).map_err(|e| anyhow!("invalid subnet: {e}"))?,
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         drop_icmp: s.drop_icmp,
     })
 }
@@ -413,6 +418,7 @@ fn sg_from_spec(s: &SecurityGroupSpec) -> SecurityGroup {
     SecurityGroup {
         name: s.name.clone(),
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         egress_default_drop: s.egress_default_drop,
         drop_icmp: s.drop_icmp,
         stateful: s.stateful,
@@ -1153,6 +1159,7 @@ mod tests {
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1219,6 +1226,7 @@ mod tests {
                         name: name.into(),
                         subnet: format!("192.168.{}.0/24", vni - 4900),
                         default_action: ActionName::Pass,
+                        inbound_default: None,
                         drop_icmp: false,
                     })
                 )
@@ -1282,6 +1290,7 @@ mod tests {
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1391,6 +1400,7 @@ mod tests {
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1417,6 +1427,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -1451,6 +1462,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: false,
@@ -1526,6 +1538,7 @@ mod tests {
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )

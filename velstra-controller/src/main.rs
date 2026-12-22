@@ -52,13 +52,13 @@ use tonic::{
 use velstra_config::{
     ActionName, EncapName, FileConfig, PortRule as ConfigPortRule, ProtoName, file_config_to_proto,
 };
-use velstra_orchestrator::Topology;
+use velstra_orchestrator::{InboundDefault, Topology};
 use velstra_proto::{
     Ack, Action, AllocateAddressRequest, AllocateAddressResponse, AllocateFloatingIpRequest,
     AssociateFloatingIpRequest, BindPortSecurityGroupRequest, BindPortSubnetRequest,
     Counter as ProtoCounter, CreatePortRequest, DisassociateFloatingIpRequest, Encap,
-    FloatingIpInfo, GetStatsRequest, GetStatsResponse, HostSpec, IpVrfSpec, LbMember,
-    LeaderRequest, LeaderResponse, LimitPortRequest, ListFloatingIpsRequest,
+    FloatingIpInfo, GetStatsRequest, GetStatsResponse, HostSpec, InboundDefault as ProtoInbound,
+    IpVrfSpec, LbMember, LeaderRequest, LeaderResponse, LimitPortRequest, ListFloatingIpsRequest,
     ListFloatingIpsResponse, ListIpVrfsRequest, ListIpVrfsResponse, ListLoadBalancersRequest,
     ListLoadBalancersResponse, ListNodesRequest, ListNodesResponse, ListPortsRequest,
     ListPortsResponse, ListSecurityGroupsRequest, ListSecurityGroupsResponse, ListSubnetsRequest,
@@ -293,6 +293,13 @@ enum OrchAction {
         name: String,
         #[arg(long)]
         subnet: String,
+        /// Default action for traffic of ports without a security group, into
+        /// and out of the guest: `pass` (default) or `drop`.
+        #[arg(long, default_value = "pass")]
+        default_action: String,
+        /// The same for traffic into the guest alone: `allow` or `drop`.
+        #[arg(long, value_parser = parse_inbound)]
+        inbound_default: Option<InboundDefault>,
         /// Drop ICMP in this network's policy. Takes an explicit value
         /// (`--drop-icmp true` / `--drop-icmp false`); defaults to false.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
@@ -311,6 +318,9 @@ enum OrchAction {
         /// Security-group policy id (M4); omitted ⇒ defaults to the network VNI.
         #[arg(long)]
         policy: Option<u32>,
+        /// Security group to create the port in, by name.
+        #[arg(long, conflicts_with = "policy")]
+        group: Option<String>,
         /// The workload's hardware address. Omitted ⇒ derived from the address,
         /// which is right unless something above has already chosen one.
         #[arg(long)]
@@ -484,11 +494,11 @@ struct AddSecurityGroupArgs {
     /// (default) or `drop`.
     #[arg(long, default_value = "pass")]
     default_action: String,
-    /// With `--default-action pass`: still drop unmatched traffic into the
-    /// guest, so that it may open connections but not be reached. Combine with
-    /// `--stateful true`, or the answers are dropped too.
-    #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
-    egress_default_drop: bool,
+    /// What to do with unmatched traffic into the guest, where it differs from
+    /// `--default-action`: `allow` or `drop`. With `drop` the guest may open
+    /// connections and gets their answers, but cannot be reached.
+    #[arg(long, value_parser = parse_inbound)]
+    inbound_default: Option<InboundDefault>,
     /// Drop all ICMP, into and out of the guest.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
     drop_icmp: bool,
@@ -625,6 +635,9 @@ struct Shared {
     /// contract as [`Self::srv6_divergence`]: `current` is the live gate, `seen` grows
     /// for a monotonic `total` and a once-per-SID log.
     srv6_irb_gated: RwLock<Srv6IrbGatedState>,
+    /// Groups and networks already named in the log for refusing unmatched
+    /// traffic into their guests by `default_action` alone.
+    closed_by_default: RwLock<BTreeSet<String>>,
     generation: AtomicU64,
     notify: watch::Sender<u64>,
 }
@@ -666,8 +679,17 @@ impl Shared {
             stats: RwLock::new(BTreeMap::new()),
             srv6_divergence: RwLock::new(Srv6DivergenceState::default()),
             srv6_irb_gated: RwLock::new(Srv6IrbGatedState::default()),
+            closed_by_default: RwLock::new(BTreeSet::new()),
             generation: AtomicU64::new(0),
             notify: watch::channel(0).0,
+        }
+    }
+
+    /// Read the live fabric model, wherever this mode keeps it.
+    async fn with_topology<T>(&self, read: impl FnOnce(&Topology) -> T) -> T {
+        match &self.raft {
+            Some(raft) => read(&raft.topology().await),
+            None => read(&*self.topology.read().await),
         }
     }
 
@@ -769,6 +791,7 @@ async fn re_derive(shared: &Shared) -> Result<()> {
         (derived, divergences, irb_gated)
     };
     drop(evpn);
+    announce_closed_by_default(shared).await;
     update_srv6_divergence(shared, divergences).await;
     update_srv6_irb_gated(shared, irb_gated).await;
     let mut state = shared.state.write().await;
@@ -777,6 +800,24 @@ async fn re_derive(shared: &Shared) -> Result<()> {
         shared.recompute(&mut state);
     }
     Ok(())
+}
+
+/// Name every group and network whose guests refuse unmatched traffic only
+/// because of `default_action`, once each. Versions up to 0.6.0 let it in.
+async fn announce_closed_by_default(shared: &Shared) {
+    let closed = shared
+        .with_topology(Topology::closed_by_default_action)
+        .await;
+    let mut seen = shared.closed_by_default.write().await;
+    for name in closed {
+        if seen.insert(name.clone()) {
+            warn!(
+                "{name}: default_action also refuses unmatched traffic into its guests, which \
+                 versions up to 0.6.0 let in; add rules for what they serve, or set \
+                 inbound_default to \"drop\" to confirm this or to \"allow\" to open them"
+            );
+        }
+    }
 }
 
 /// Fold a fresh divergence snapshot into `Shared`, announcing any newly-seen
@@ -1134,11 +1175,34 @@ fn raft_network_spec(s: NetworkSpec) -> velstra_raft::NetworkSpec {
         vni: s.vni,
         name: s.name.clone(),
         subnet: s.subnet.clone(),
-        default_action: match s.default_action() {
-            Action::Drop => ActionName::Drop,
-            Action::Pass => ActionName::Pass,
-        },
+        default_action: action_from_proto(s.default_action()),
+        inbound_default: inbound_from_proto(s.inbound_default()),
         drop_icmp: s.drop_icmp,
+    }
+}
+
+fn inbound_from_proto(d: ProtoInbound) -> Option<InboundDefault> {
+    match d {
+        ProtoInbound::Unspecified => None,
+        ProtoInbound::Allow => Some(InboundDefault::Allow),
+        ProtoInbound::Drop => Some(InboundDefault::Drop),
+    }
+}
+
+pub(crate) fn inbound_to_proto(d: Option<InboundDefault>) -> ProtoInbound {
+    match d {
+        None => ProtoInbound::Unspecified,
+        Some(InboundDefault::Allow) => ProtoInbound::Allow,
+        Some(InboundDefault::Drop) => ProtoInbound::Drop,
+    }
+}
+
+/// `allow` or `drop`, as the command line and the REST gateway spell it.
+pub(crate) fn parse_inbound(text: &str) -> Result<InboundDefault> {
+    match text {
+        "allow" => Ok(InboundDefault::Allow),
+        "drop" => Ok(InboundDefault::Drop),
+        other => bail!("unknown inbound_default {other:?} (use allow or drop)"),
     }
 }
 
@@ -1234,6 +1298,7 @@ fn raft_security_group_spec(s: SecurityGroupSpec) -> velstra_raft::SecurityGroup
     velstra_raft::SecurityGroupSpec {
         name: s.name.clone(),
         default_action: action_from_proto(s.default_action()),
+        inbound_default: inbound_from_proto(s.inbound_default()),
         egress_default_drop: s.egress_default_drop,
         drop_icmp: s.drop_icmp,
         stateful: s.stateful,
@@ -1313,9 +1378,10 @@ fn sg_to_info(g: &velstra_orchestrator::SecurityGroup) -> SecurityGroupInfo {
         name: g.name.clone(),
         policy_id: g.policy_id(),
         default_action: action_to_proto(g.default_action) as i32,
-        egress_default_drop: g.egress_default_drop,
+        egress_default_drop: g.closes_inbound(),
+        inbound_default: inbound_to_proto(g.inbound_default) as i32,
         drop_icmp: g.drop_icmp,
-        stateful: g.stateful,
+        stateful: g.tracks_connections(),
         blocklist: g.blocklist.clone(),
         rules: g.rules.iter().map(proto_rule_from_config).collect(),
     }
@@ -1399,6 +1465,45 @@ fn fip_record_to_info(r: velstra_raft::FloatingIpRecord) -> FloatingIpInfo {
         assoc_port: r.assoc_port.unwrap_or_default(),
         assoc_fixed: r.assoc_fixed.unwrap_or_default(),
     }
+}
+
+/// The policy id a new port gets: the group named, or the id given.
+///
+/// Resolved before the request is replicated, so that the log keeps its format
+/// and controllers of different versions apply the same thing.
+pub(crate) async fn port_policy(
+    shared: &Shared,
+    policy: Option<u32>,
+    group: Option<&str>,
+) -> Result<Option<u32>> {
+    let Some(name) = group else {
+        return Ok(policy);
+    };
+    let id = shared
+        .with_topology(|t| t.security_group(name).map(|g| g.policy_id()))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("unknown security group {name:?}"))?;
+    if policy.is_some_and(|given| given != id) {
+        bail!("policy and security_group name different policies");
+    }
+    Ok(Some(id))
+}
+
+/// Creating a port that exists returns it as it is. Whoever asked for a group
+/// must not take that for the group being in force.
+pub(crate) async fn check_port_group(shared: &Shared, port_id: &str, group: &str) -> Result<()> {
+    let bound = shared
+        .with_topology(|t| {
+            let wanted = t.security_group(group).map(|g| g.policy_id());
+            t.ports()
+                .iter()
+                .any(|p| p.id == port_id && wanted.is_some() && p.policy == wanted)
+        })
+        .await;
+    if !bound {
+        bail!("port {port_id:?} exists and is not in security group {group:?}; bind it instead");
+    }
+    Ok(())
 }
 
 /// Apply a fabric mutation, in whichever mode the controller runs:
@@ -1518,6 +1623,9 @@ impl VelstraOrchestrator for OrchestratorSvc {
             return Err(deny(&format!("create ports on host {:?}", req.host)));
         }
         info!("CreatePort(vni {} on {:?})", req.network, req.host);
+        let policy = port_policy(&self.shared, req.policy, req.security_group.as_deref())
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resp = propose(
             &self.shared,
             velstra_raft::TopoRequest::CreatePort {
@@ -1525,7 +1633,7 @@ impl VelstraOrchestrator for OrchestratorSvc {
                 host: req.host,
                 tap: req.tap,
                 ip: (!req.ip.is_empty()).then_some(req.ip),
-                policy: req.policy,
+                policy,
                 mac: req.mac,
             },
         )
@@ -1536,6 +1644,11 @@ impl VelstraOrchestrator for OrchestratorSvc {
         let port = resp
             .port
             .ok_or_else(|| Status::internal("create_port returned no port"))?;
+        if let Some(group) = &req.security_group {
+            check_port_group(&self.shared, &port.id, group)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
         Ok(Response::new(port_record_to_info(port)))
     }
 
@@ -2819,6 +2932,8 @@ async fn orch(args: OrchArgs) -> Result<()> {
             vni,
             name,
             subnet,
+            default_action,
+            inbound_default,
             drop_icmp,
         } => {
             client
@@ -2826,7 +2941,8 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     vni,
                     name,
                     subnet,
-                    default_action: Action::Pass as i32,
+                    default_action: parse_default_action(&default_action)? as i32,
+                    inbound_default: inbound_to_proto(inbound_default) as i32,
                     drop_icmp,
                 })
                 .await?;
@@ -2838,6 +2954,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
             tap,
             ip,
             policy,
+            group,
             mac,
         } => {
             let port = client
@@ -2848,6 +2965,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     ip: ip.unwrap_or_default(),
                     policy,
                     mac,
+                    security_group: group,
                 })
                 .await?
                 .into_inner();
@@ -2889,18 +3007,14 @@ async fn orch(args: OrchArgs) -> Result<()> {
         OrchAction::AddSecurityGroup(AddSecurityGroupArgs {
             name,
             default_action,
-            egress_default_drop,
+            inbound_default,
             drop_icmp,
             stateful,
             allow,
             deny,
             block,
         }) => {
-            let default_action = match default_action.as_str() {
-                "pass" => Action::Pass,
-                "drop" => Action::Drop,
-                other => bail!("unknown default_action {other:?} (use pass or drop)"),
-            };
+            let default_action = parse_default_action(&default_action)?;
             let mut rules = Vec::new();
             for spec in &allow {
                 rules.push(parse_cli_rule(spec, Action::Pass)?);
@@ -2912,7 +3026,8 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 .add_security_group(SecurityGroupSpec {
                     name: name.clone(),
                     default_action: default_action as i32,
-                    egress_default_drop,
+                    egress_default_drop: false,
+                    inbound_default: inbound_to_proto(inbound_default) as i32,
                     drop_icmp,
                     stateful,
                     blocklist: block,
@@ -2936,9 +3051,27 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 .list_security_groups(ListSecurityGroupsRequest {})
                 .await?
                 .into_inner();
-            println!("{:<24} {:>12}  rules", "name", "policy_id");
+            println!(
+                "{:<24} {:>12}  {:<14} {:<15} rules",
+                "name", "policy_id", "default_action", "inbound_default"
+            );
             for g in resp.groups {
-                println!("{:<24} {:>12}  {}", g.name, g.policy_id, g.rules.len());
+                let inbound = match (g.inbound_default(), g.egress_default_drop) {
+                    (ProtoInbound::Unspecified, true) => "drop (implied)",
+                    (_, true) => "drop",
+                    (_, false) => "allow",
+                };
+                println!(
+                    "{:<24} {:>12}  {:<14} {:<15} {}",
+                    g.name,
+                    g.policy_id,
+                    match g.default_action() {
+                        Action::Pass => "pass",
+                        Action::Drop => "drop",
+                    },
+                    inbound,
+                    g.rules.len()
+                );
             }
         }
         OrchAction::BindPort { port, group, clear } => {
@@ -3246,6 +3379,15 @@ async fn orch(args: OrchArgs) -> Result<()> {
     Ok(())
 }
 
+/// `pass` or `drop`, as the command line spells a default action.
+fn parse_default_action(text: &str) -> Result<Action> {
+    match text {
+        "pass" => Ok(Action::Pass),
+        "drop" => Ok(Action::Drop),
+        other => bail!("unknown default_action {other:?} (use pass or drop)"),
+    }
+}
+
 /// Parse a CLI rule spec `proto:port` (e.g. `tcp:80`) into a proto [`PortRule`]
 /// with the given action.
 fn parse_cli_rule(spec: &str, action: Action) -> Result<PortRule> {
@@ -3280,6 +3422,102 @@ fn parse_cli_rule(spec: &str, action: Action) -> Result<PortRule> {
         limit: 0,
         burst: 0,
     })
+}
+
+/// Creating a port in its security group, and what the log says once.
+#[cfg(test)]
+mod port_group_tests {
+    use velstra_raft::TopoRequest;
+
+    use super::*;
+
+    fn group(name: &str, default_action: ActionName) -> TopoRequest {
+        TopoRequest::AddSecurityGroup(velstra_raft::SecurityGroupSpec {
+            name: name.into(),
+            default_action,
+            inbound_default: None,
+            egress_default_drop: false,
+            drop_icmp: false,
+            stateful: false,
+            blocklist: Vec::new(),
+            rules: Vec::new(),
+        })
+    }
+
+    async fn shared() -> Shared {
+        let shared = Shared::new(None, None);
+        {
+            let mut topo = shared.topology.write().await;
+            topo.add_host(velstra_orchestrator::Host {
+                id: "h1".into(),
+                vtep_ip: "192.0.2.1".parse().unwrap(),
+                underlay_iface: "eth0".into(),
+                underlay_mac: [2, 0, 0, 0, 0, 1],
+                encap: Default::default(),
+                udp_port: None,
+                underlay_mtu: None,
+                srv6_locator: None,
+            })
+            .unwrap();
+        }
+        for request in [
+            TopoRequest::AddNetwork(velstra_raft::NetworkSpec {
+                vni: 7,
+                name: "blue".into(),
+                subnet: "198.51.100.0/24".into(),
+                default_action: ActionName::Pass,
+                inbound_default: None,
+                drop_icmp: false,
+            }),
+            group("web", ActionName::Drop),
+            group("db", ActionName::Pass),
+        ] {
+            assert!(propose(&shared, request).await.unwrap().ok);
+        }
+        shared
+    }
+
+    #[tokio::test]
+    async fn a_port_is_in_its_group_from_the_start() {
+        let shared = shared().await;
+        let policy = port_policy(&shared, None, Some("web")).await.unwrap();
+        let port = propose(
+            &shared,
+            TopoRequest::CreatePort {
+                vni: 7,
+                host: "h1".into(),
+                tap: "tap0".into(),
+                ip: None,
+                policy,
+                mac: None,
+            },
+        )
+        .await
+        .unwrap()
+        .port
+        .unwrap();
+        assert!(check_port_group(&shared, &port.id, "web").await.is_ok());
+        // The port exists: another group is an error, not a silent "yes".
+        assert!(check_port_group(&shared, &port.id, "db").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_contradicting_group_is_refused() {
+        let shared = shared().await;
+        assert!(port_policy(&shared, None, Some("nope")).await.is_err());
+        assert!(port_policy(&shared, Some(1), Some("web")).await.is_err());
+        assert_eq!(port_policy(&shared, Some(1), None).await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_group_closed_by_its_default_action_is_named_once() {
+        let shared = shared().await;
+        let named = shared.closed_by_default.read().await.clone();
+        assert_eq!(
+            named.into_iter().collect::<Vec<_>>(),
+            [r#"security group "web""#]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3377,6 +3615,8 @@ mod cli_tests {
             "false",
             "--default-action",
             "drop",
+            "--inbound-default",
+            "allow",
         ]) else {
             panic!("expected security group");
         };
@@ -3385,6 +3625,7 @@ mod cli_tests {
         assert_eq!(group.block, ["198.51.100.0/24"]);
         assert!(group.stateful && !group.drop_icmp);
         assert_eq!(group.default_action, "drop");
+        assert_eq!(group.inbound_default, Some(InboundDefault::Allow));
     }
 
     #[test]
