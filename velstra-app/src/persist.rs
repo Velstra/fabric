@@ -7,7 +7,7 @@
 //!
 //! With `[state] persist = true` the agent pins, under [`ROOT`] in bpffs:
 //!
-//! * every XDP link and TC egress link, so a dead agent leaves the last policy
+//! * every XDP and TC link, so a dead agent leaves the last policy
 //!   **enforcing**, and the next agent swaps its programs in with one atomic
 //!   `bpf_link_update` per link instead of detaching and re-attaching;
 //! * the connection-state maps (`CONNTRACK`, `FW_FLOWS`, `SYN_FLOWS` and the
@@ -18,10 +18,20 @@
 //! interface-to-policy assignment gives a different directory, the old one is
 //! removed, and the agent starts with empty tables and says so. A pinned map is
 //! also checked against the expected kernel definition before it is reused.
+//!
+//! One agent at a time owns the directory, by a lock that ends with its
+//! process. A start that fails detaches nothing: hooks are only taken away once
+//! the agent has all of its own in place (see [`Persist::settle`]).
 
 use std::{
+    fs::File,
     io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -168,8 +178,21 @@ impl Fnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkRole {
     Xdp(XdpModeName),
+    /// The egress firewall.
     Egress,
+    /// Replication of broadcasts to the other nodes.
+    Bum,
+    /// The two EVPN multihoming hooks.
+    SegmentMark,
+    SegmentEgress,
 }
+
+const TC_ROLES: [(LinkRole, &str); 4] = [
+    (LinkRole::Egress, "egress-"),
+    (LinkRole::Bum, "bum-"),
+    (LinkRole::SegmentMark, "esmark-"),
+    (LinkRole::SegmentEgress, "esegress-"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpModeName {
@@ -201,14 +224,19 @@ impl XdpModeName {
 pub fn link_file(role: LinkRole, iface: &str) -> String {
     match role {
         LinkRole::Xdp(mode) => format!("xdp-{}-{iface}", mode.as_str()),
-        LinkRole::Egress => format!("egress-{iface}"),
+        role => {
+            let prefix = TC_ROLES.iter().find(|(known, _)| *known == role);
+            format!("{}{iface}", prefix.expect("every TC role has a prefix").1)
+        }
     }
 }
 
 /// The role and interface a pin file name stands for, if it is one of ours.
 pub fn parse_link_file(file: &str) -> Option<(LinkRole, &str)> {
-    if let Some(iface) = file.strip_prefix("egress-") {
-        return valid_iface(iface).then_some((LinkRole::Egress, iface));
+    for (role, prefix) in TC_ROLES {
+        if let Some(iface) = file.strip_prefix(prefix) {
+            return valid_iface(iface).then_some((role, iface));
+        }
     }
     let rest = file.strip_prefix("xdp-")?;
     let (mode, iface) = rest.split_once('-')?;
@@ -224,6 +252,9 @@ fn valid_iface(name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Persist {
     root: PathBuf,
+    /// Whether dropping a hook detaches it.
+    settled: Arc<AtomicBool>,
+    _lock: Arc<File>,
 }
 
 /// The outcome of preparing the state directory.
@@ -246,9 +277,40 @@ impl Persist {
         );
         std::fs::create_dir_all(root.join(LINKS))
             .with_context(|| format!("creating {}", root.display()))?;
+        let lock = lock(root)?;
         Ok(Self {
             root: root.to_path_buf(),
+            settled: Arc::default(),
+            _lock: Arc::new(lock),
         })
+    }
+
+    /// From now on a hook the agent drops is one it no longer wants. Before
+    /// this, and after [`Self::unsettle`], dropping one means that the agent
+    /// ends, and the hook stays.
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn unsettle(&self) {
+        self.settled.store(false, Ordering::SeqCst);
+    }
+
+    /// Shared with every hook, which asks it when dropped.
+    pub fn settled(&self) -> Arc<AtomicBool> {
+        self.settled.clone()
+    }
+
+    /// The configuration now assigns interfaces to policies as `tag` says, and
+    /// the state in `dir` was written under it. The next agent looks there.
+    pub fn retag_state(&self, dir: &mut PathBuf, tag: &str) -> Result<()> {
+        let wanted = self.root.join(tag);
+        if *dir != wanted {
+            std::fs::rename(&*dir, &wanted)
+                .with_context(|| format!("renaming {}", dir.display()))?;
+            *dir = wanted;
+        }
+        Ok(())
     }
 
     /// Pick the state directory for `maps` under `tag`, removing every other
@@ -362,13 +424,29 @@ impl Persist {
         Ok(())
     }
 
-    /// Detach every pinned link and drop every pinned state map.
+    /// Detach every pinned link and drop every pinned state map. Refused while
+    /// an agent uses them.
     pub fn release(root: &Path) -> Result<()> {
         if root.exists() {
+            let _lock = lock(root)?;
             remove_tree(root)?;
         }
         Ok(())
     }
+}
+
+/// Take `root` for this process. The kernel gives it back when the process ends.
+fn lock(root: &Path) -> Result<File> {
+    let dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
+    // SAFETY: a plain system call on a descriptor that is open.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            bail!("another running agent uses {}", root.display());
+        }
+        return Err(error).with_context(|| format!("locking {}", root.display()));
+    }
+    Ok(dir)
 }
 
 fn read_dir(path: &Path) -> Result<Vec<std::fs::DirEntry>> {
@@ -500,12 +578,27 @@ mod tests {
     }
 
     #[test]
+    fn only_one_process_owns_the_directory() {
+        let root = std::env::temp_dir().join(format!("velstra-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let held = lock(&root).unwrap();
+        let error = Persist::release(&root).unwrap_err();
+        assert!(error.to_string().contains("another running agent"));
+        drop(held);
+        Persist::release(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn link_pin_names_round_trip_and_reject_foreign_files() {
         for (role, iface) in [
             (LinkRole::Xdp(XdpModeName::Driver), "wan0"),
             (LinkRole::Xdp(XdpModeName::Skb), "lan0.10"),
             (LinkRole::Xdp(XdpModeName::Hardware), "eth-x"),
             (LinkRole::Egress, "ppp0"),
+            (LinkRole::Bum, "tap-egress-1"),
+            (LinkRole::SegmentMark, "eth0"),
+            (LinkRole::SegmentEgress, "eth0"),
         ] {
             let file = link_file(role, iface);
             assert_eq!(parse_link_file(&file), Some((role, iface)), "{file}");

@@ -50,4 +50,8 @@ For a deployment outside the plaintext lab, supply client and server identities 
 
 The [lab PKI helper](https://github.com/Velstra/fabric/blob/main/deploy/k8s/tls/gen-pki.sh) generates example secrets; adapt its shared sample identities to your actual authorization model. Restrict listeners to known node/control networks, since host-networked agents can appear to originate at node addresses.
 
+## Remove the agent
+
+The agent leaves its filters in the kernel when its pod ends, so that an update does not open the node. After deleting the DaemonSet, remove them on each node with `velstra release-datapath`, from a privileged container of the agent image that has the host's `/sys/fs/bpf` mounted.
+
 [Manifests](https://github.com/Velstra/fabric/tree/main/deploy/k8s) · [CNI integration test](TESTING.md)

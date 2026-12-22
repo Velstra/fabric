@@ -61,6 +61,41 @@ Agents ask the controllers in an order that depends on the node ID, so they spre
 
 At its start the agent waits until a controller has a configuration for its node ID, and attaches nothing before that. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
 
+### While no agent runs
+
+With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent waits for its configuration, replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing.
+
+This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
+
+To take the filters away for good, stop the agent and run `velstra release-datapath`.
+
+Not covered:
+
+- A guest interface created while no agent runs has no filter until the agent is back.
+- The first start after an agent that kept nothing, for example one of an earlier version, finds nothing to take over.
+- SPB ports (`[spb]`) are not kept.
+
+### Start guests after the agent
+
+After a boot nothing filters a guest until the agent is there. The agent tells systemd that it is ready (`Type=notify`) once every interface its configuration names and that exists has its hooks. Order whatever starts guests after it:
+
+```ini
+# velstra-agent.service
+[Service]
+Type=notify
+ExecStart=/usr/bin/velstra run --iface eth0 --controller https://10.0.0.1:50051 ...
+Restart=always
+# The agent waits for a controller as long as it takes.
+TimeoutStartSec=infinity
+
+# the unit that starts guests
+[Unit]
+Requires=velstra-agent.service
+After=velstra-agent.service
+```
+
+With `Requires=` guests do not start if the agent fails to. systemd then also stops or restarts that unit when someone stops or restarts the agent by hand, so it should be one that can restart without stopping its guests.
+
 ### When a controller does not answer
 
 A controller gives out a configuration only if it knows it to be current:

@@ -28,6 +28,7 @@ mod ipfix;
 mod local_destination;
 mod logwriter;
 mod mapping;
+mod notify;
 mod packet_events;
 mod parallel_load;
 mod persist;
@@ -182,6 +183,12 @@ struct RunArgs {
     /// than defaulting one from the other.
     #[arg(long)]
     srv6_locator: Option<String>,
+
+    /// Keep the filters in place while no agent runs, and hand connections to
+    /// the next one. On by default with `--controller`; a local `--config` says
+    /// so in `[state] persist`. `velstra release-datapath` removes them.
+    #[arg(long, action = clap::ArgAction::Set, requires = "controllers")]
+    persist: Option<bool>,
 
     /// XDP attach mode.
     #[arg(long, value_enum, default_value_t = AttachMode::Auto)]
@@ -370,13 +377,14 @@ async fn run(args: RunArgs) -> Result<()> {
             "connecting to controller(s) {:?} as node {node_id:?}",
             args.controllers
         );
+        notify::status("Waiting for a configuration from a controller");
         let feed = feed.insert(ConfigFeed::new(
             args.controllers.clone(),
             node_id,
             tls.clone(),
         ));
         tokio::select! {
-            first = feed.next() => velstra_config::runtime_from_proto(&first)?,
+            first = first_config(feed) => on_this_host(first, persist_hooks(args.persist)),
             stop = shutdown_signal() => return stop,
         }
     } else if let Some(path) = &args.config {
@@ -417,7 +425,65 @@ async fn run(args: RunArgs) -> Result<()> {
         args.xdp_mode,
         &initial,
         args.egress,
+        args.auto_attach
+            .as_deref()
+            .map(|pattern| (attach_prefix(pattern), args.auto_policy)),
     )?));
+    let served = enforce(&args, initial, tls, &firewall, ha_state, feed).await;
+    // Whatever ended it, a persisting agent leaves its pinned hooks enforcing
+    // for the next one rather than detaching them (DP-12).
+    firewall.lock().await.keep_attached_for_restart();
+    served?;
+
+    match firewall.lock().await.read_stats() {
+        Ok(stats) => {
+            write_statistics("Final", &stats);
+        }
+        Err(error) => warn!("could not read final statistics: {error:#}"),
+    }
+    info!("Exiting.");
+    Ok(())
+}
+
+/// The first configuration this version can use.
+async fn first_config(feed: &mut ConfigFeed) -> RuntimeConfig {
+    loop {
+        match velstra_config::runtime_from_proto(&feed.next().await) {
+            Ok(config) => return config,
+            Err(e) => error!("controller sent an invalid config: {e:#}; waiting for another"),
+        }
+    }
+}
+
+/// Whether hooks stay while no agent runs, with a controller.
+fn persist_hooks(wanted: Option<bool>) -> bool {
+    wanted.unwrap_or_else(|| {
+        let usable = persist::Persist::open(std::path::Path::new(persist::ROOT));
+        if let Err(error) = &usable {
+            warn!("nothing filters this node while the agent is down: {error:#}");
+        }
+        usable.is_ok()
+    })
+}
+
+/// A controller's configuration with what only this host decides.
+fn on_this_host(config: RuntimeConfig, persist: bool) -> RuntimeConfig {
+    let state = velstra_config::StateTables {
+        persist,
+        ..config.state
+    };
+    RuntimeConfig { state, ..config }
+}
+
+/// Everything that runs while the datapath is attached.
+async fn enforce(
+    args: &RunArgs,
+    initial: RuntimeConfig,
+    tls: Option<controller_client::TlsOptions>,
+    firewall: &Arc<Mutex<Firewall>>,
+    ha_state: ha::Shared,
+    feed: Option<ConfigFeed>,
+) -> Result<()> {
     let _ha_lifetime = ha::register_agent(initial.ha.is_some())?;
     for (iface, mode) in &firewall.lock().await.attached {
         info!("attached to {iface} in {mode:?} mode");
@@ -497,7 +563,7 @@ async fn run(args: RunArgs) -> Result<()> {
     // In controller mode, apply pushed updates in the background — reconnecting
     // (and failing over to another controller) whenever the stream breaks.
     if let Some(feed) = feed {
-        tokio::spawn(watch_updates(firewall.clone(), feed));
+        tokio::spawn(watch_updates(firewall.clone(), feed, initial.state.persist));
     }
 
     // B4b: local MAC learning → EVPN advertise. When a local Wren control socket
@@ -572,7 +638,7 @@ async fn run(args: RunArgs) -> Result<()> {
     // loaded or attached.
     if let Some(spb) = &initial.spb {
         spb::start(
-            &firewall,
+            firewall,
             spb,
             args.wren_socket.as_deref(),
             args.stats_interval,
@@ -663,20 +729,27 @@ async fn run(args: RunArgs) -> Result<()> {
         None
     };
 
-    let served = serve(&firewall, args.stats_interval, reporter).await;
-    // Whatever ended the serve loop, a persisting agent leaves its pinned
-    // hooks enforcing for the next one rather than detaching them (DP-12).
-    firewall.lock().await.keep_attached_for_restart();
-    served?;
+    tokio::spawn(report_ready(firewall.clone()));
+    serve(firewall, args.stats_interval, reporter).await
+}
 
-    match firewall.lock().await.read_stats() {
-        Ok(stats) => {
-            write_statistics("Final", &stats);
+/// Tell the service manager once every interface is filtered. The loops above
+/// attach what the start could not.
+async fn report_ready(firewall: Arc<Mutex<Firewall>>) {
+    let mut before = std::collections::BTreeSet::new();
+    loop {
+        let unfiltered = firewall.lock().await.unfiltered_interfaces();
+        if unfiltered.is_empty() {
+            return notify::ready();
         }
-        Err(error) => warn!("could not read final statistics: {error:#}"),
+        if unfiltered != before {
+            let names = Vec::from_iter(unfiltered.iter().map(String::as_str)).join(", ");
+            error!("not ready: nothing filters {names}");
+            notify::status(&format!("Nothing filters {names}"));
+            before = unfiltered;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    info!("Detaching XDP program and exiting.");
-    Ok(())
 }
 
 /// Log a one-line summary of a config's scale.
@@ -695,14 +768,14 @@ fn log_policy(label: &str, cfg: &RuntimeConfig) {
 /// Background task: re-apply each config the controllers push. The agent keeps
 /// running on its last-applied config the whole time no controller is
 /// reachable, so a controller outage never interrupts the data plane.
-async fn watch_updates(firewall: Arc<Mutex<Firewall>>, mut feed: ConfigFeed) {
+async fn watch_updates(firewall: Arc<Mutex<Firewall>>, mut feed: ConfigFeed, persist: bool) {
     let mut backoff = Backoff::new();
     loop {
         // Every reconnect repeats the config. `reconfigure` leaves the datapath
         // alone if nothing has changed.
         let node_config = feed.next().await;
         let cfg = match velstra_config::runtime_from_proto(&node_config) {
-            Ok(cfg) => cfg,
+            Ok(cfg) => on_this_host(cfg, persist),
             Err(e) => {
                 warn!("controller sent an invalid config: {e:#}");
                 continue;
@@ -743,6 +816,11 @@ fn list_interfaces() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The interface name prefix an `--auto-attach` pattern stands for.
+fn attach_prefix(pattern: &str) -> &str {
+    pattern.trim_end_matches('*')
+}
+
 /// Background task: every few seconds, reconcile auto-attach against the live
 /// interface list so interfaces matching `pattern` are picked up as they appear
 /// and dropped as they go.
@@ -774,7 +852,7 @@ async fn auto_attach_loop(
     mode: AttachMode,
     default_policy: u32,
 ) {
-    let prefix = pattern.trim_end_matches('*').to_string();
+    let prefix = attach_prefix(&pattern);
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     loop {
         ticker.tick().await;
@@ -782,7 +860,7 @@ async fn auto_attach_loop(
         firewall
             .lock()
             .await
-            .reconcile_auto_attach(&present, &prefix, mode, default_policy);
+            .reconcile_auto_attach(&present, prefix, mode, default_policy);
     }
 }
 

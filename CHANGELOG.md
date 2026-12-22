@@ -25,8 +25,25 @@
   instructions are unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
   end-to-end check is `tests/e2e/spb.sh`.
 
+- **Filters stay in place while no agent runs, now with a controller too.** With
+  `--controller` the agent keeps its hooks and the connection state in the
+  kernel by default (`--persist false` switches it off; `velstra
+  release-datapath` removes them). Until now only a local `--config` could ask
+  for that. Broadcast replication and the EVPN multihoming hooks are kept as
+  well. Kubernetes: run `velstra release-datapath` on each node after removing
+  the agent.
+- **The agent reports its readiness to systemd** (`Type=notify`) once its hooks
+  are in place, so that guests can be started after it. See
+  [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).
+
 ### Fixed
 
+- **A restart no longer opens interfaces or ends connections.** An agent with
+  persistence that failed during its start detached the hooks it had already
+  taken over. One with `--auto-attach` detached those of all guests at every
+  start and attached them again within seconds. Connections ended at a restart
+  if interfaces had changed since the start before. Taking over a guest's hook
+  no longer closes the packet gate.
 - **An agent leaves a controller that goes silent.** A controller that lost its
   power or its network resets no connection, and the agent only listens on its
   config stream, so it stayed there for good. A guest created after the loss

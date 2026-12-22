@@ -5,7 +5,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -626,13 +629,35 @@ impl AttachMode {
     }
 }
 
+/// The two hooks of the firewall. An interface without one it needs is not
+/// filtered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HookKind {
+    Ingress,
+    Egress,
+    /// Moves broadcasts, filters nothing.
+    Replication,
+}
+
+impl HookKind {
+    fn of(role: crate::persist::LinkRole) -> Self {
+        use crate::persist::LinkRole;
+        match role {
+            LinkRole::Xdp(_) => Self::Ingress,
+            LinkRole::Egress => Self::Egress,
+            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress => Self::Replication,
+        }
+    }
+}
+
 /// An attachment owns its kernel link instead of leaving it in Aya's program
 /// collection. Removing a stale interface drops the link and closes its FD.
 ///
 /// A **pinned** attachment (`[state] persist`) outlives the process: closing
 /// the FD leaves it attached. Dropping one therefore also removes its pin —
-/// that is what retiring a hook means — unless the agent is shutting down for
-/// a restart, when [`Self::keep_pinned`] leaves the last policy enforcing.
+/// that is what retiring a hook means — but only while the agent is settled
+/// (see [`crate::persist::Persist::settle`]): one that ends, or whose start
+/// fails, leaves the last policy enforcing.
 struct InterfaceLink<L> {
     ifindex: u32,
     pin: Option<LinkPin>,
@@ -644,10 +669,14 @@ struct InterfaceLink<L> {
 struct LinkPin {
     path: std::path::PathBuf,
     link_id: u32,
+    settled: Arc<AtomicBool>,
 }
 
 impl LinkPin {
     fn release(self) {
+        if !self.settled.load(Ordering::SeqCst) {
+            return;
+        }
         let current = aya::programs::links::PinnedLink::from_pin(&self.path)
             .ok()
             .map(aya::programs::links::FdLink::from)
@@ -688,11 +717,6 @@ impl<L> InterfaceLink<L> {
             bail!("interface {iface:?} changed while attaching its datapath");
         }
         Ok(this)
-    }
-
-    /// Leave this attachment in the kernel when the agent exits.
-    fn keep_pinned(&mut self) {
-        self.pin = None;
     }
 
     fn pin_path(&self) -> Option<&std::path::Path> {
@@ -751,6 +775,8 @@ pub struct Firewall {
     state_adopted: bool,
     /// The bpffs pin directory when `[state] persist` is on (DP-12, DP-27).
     persist: Option<crate::persist::Persist>,
+    /// Where the connection state is pinned, when persisting.
+    state_dir: Option<std::path::PathBuf>,
     /// Where this agent's tail-call program arrays are pinned, when persisting.
     program_arrays: Option<std::path::PathBuf>,
     /// Consecutive polls whose host inventory was torn by a concurrent change
@@ -949,6 +975,7 @@ impl Firewall {
         mode: AttachMode,
         cfg: &RuntimeConfig,
         egress: bool,
+        auto_attach: Option<(&str, PolicyId)>,
     ) -> Result<Self> {
         ensure_reader_barrier_supported()?;
         bump_memlock_rlimit();
@@ -963,20 +990,17 @@ impl Firewall {
         let root = std::path::Path::new(crate::persist::ROOT);
         let (persist, state_dir) = if cfg.state.persist {
             let persist = crate::persist::Persist::open(root)?;
-            let identity: Vec<(String, u32)> = cfg
-                .interfaces
-                .iter()
-                .map(|i| (i.name.clone(), i.policy))
-                .collect();
-            let tag = crate::persist::layout_tag(&state_maps, &identity);
+            let tag = crate::persist::layout_tag(&state_maps, &interface_policies(cfg));
             let dir = persist.prepare_state(&tag, &state_maps)?;
             (Some(persist), Some(dir))
         } else {
             // Persistence was switched off: what an earlier agent pinned would
             // keep enforcing (and refuse this agent's XDP attach) forever.
             if root.exists() {
-                log::info!("releasing the datapath pinned by a previous agent");
-                crate::persist::Persist::release(root)?;
+                match crate::persist::Persist::release(root) {
+                    Ok(()) => log::info!("released the datapath pinned by a previous agent"),
+                    Err(error) => warn!("keeping the pinned datapath: {error:#}"),
+                }
             }
             (None, None)
         };
@@ -1193,6 +1217,10 @@ impl Firewall {
         )?
         .set(0, CONFIG_READY, 0)
         .context("opening the datapath gate before attaching")?;
+        let inherited = match &persist {
+            Some(persist) => inherited_interfaces(&ebpf, cfg, persist)?,
+            None => Vec::new(),
+        };
         let program: &mut Xdp = ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
@@ -1208,6 +1236,20 @@ impl Firewall {
             let (chosen, link) = attach_with_fallback(program, iface, mode, persist.as_ref())?;
             xdp_links.insert(iface.clone(), link);
             attached.push((iface.clone(), chosen));
+        }
+        // The same for the guests of the previous agent. `reconcile_links` would
+        // close the gate for them, as for an interface that is new.
+        for iface in inherited {
+            if xdp_links.contains_key(&iface) {
+                continue;
+            }
+            match attach_with_fallback(program, &iface, mode, persist.as_ref()) {
+                Ok((chosen, link)) => {
+                    xdp_links.insert(iface.clone(), link);
+                    attached.push((iface, chosen));
+                }
+                Err(error) => warn!("taking over {iface} failed: {error:#}"),
+            }
         }
 
         // Which interfaces need the TC egress hook, and why — see
@@ -1267,39 +1309,55 @@ impl Firewall {
             sizing,
             state_adopted: state_dir.as_ref().is_some_and(|dir| dir.adopted),
             persist,
+            state_dir: state_dir.map(|dir| dir.path),
             program_arrays,
             runtime_blocks: BTreeMap::new(),
             portal_sessions: BTreeMap::new(),
             runtime_mappings: BTreeMap::new(),
         };
         fw.sync_bum_attachments(cfg);
-        fw.es_hooks.sync(&mut fw.ebpf, cfg);
+        fw.es_hooks.sync(&mut fw.ebpf, cfg, fw.persist.as_ref());
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
+        if let Some((prefix, policy)) = auto_attach {
+            fw.reconcile_auto_attach(&kernel_interfaces()?, prefix, mode, policy);
+            fw.sync_egress_attachments(cfg)?;
+        }
         fw.sweep_unheld_pins();
+        if let Some(persist) = &fw.persist {
+            persist.settle();
+        }
         Ok(fw)
     }
 
     /// Remove every link pin no current attachment holds: hooks the previous
-    /// agent had on interfaces this configuration no longer filters.
+    /// agent had on interfaces this configuration no longer filters. A hook that
+    /// this agent needs and could not take over stays, because the old policy is
+    /// better than none.
     fn sweep_unheld_pins(&self) {
         let Some(persist) = &self.persist else {
             return;
         };
-        let held: HashSet<&std::path::Path> = self
-            .xdp_links
-            .values()
+        let held: HashSet<&std::path::Path> = (self.xdp_links.values())
             .filter_map(InterfaceLink::pin_path)
             .chain(
-                self.egress_attached
-                    .values()
+                (self.egress_attached.values())
+                    .chain(self.bum_attached.values())
+                    .chain(self.es_hooks.links())
                     .filter_map(InterfaceLink::pin_path),
             )
             .collect();
+        let missing = self.missing_hooks();
+        let mut kept = false;
         match persist.link_pins() {
             Ok(pins) => {
-                for (_, iface, path) in pins {
+                for (role, iface, path) in pins {
                     if held.contains(path.as_path()) {
+                        continue;
+                    }
+                    if missing.contains(&(HookKind::of(role), iface.clone())) {
+                        warn!("{iface}: the previous agent's hook stays until it can be replaced");
+                        kept = true;
                         continue;
                     }
                     log::info!(
@@ -1310,31 +1368,54 @@ impl Firewall {
                     }
                 }
             }
-            Err(error) => warn!("listing pinned hooks: {error:#}"),
+            Err(error) => {
+                warn!("listing pinned hooks: {error:#}");
+                kept = true;
+            }
         }
-        if let Some(keep) = &self.program_arrays
+        // A hook that stays still needs the programs it calls.
+        if !kept
+            && let Some(keep) = &self.program_arrays
             && let Err(error) = persist.sweep_program_arrays(keep)
         {
             warn!("removing the previous agent's program arrays: {error:#}");
         }
     }
 
+    /// The firewall hooks that present interfaces need and do not have.
+    fn missing_hooks(&self) -> HashSet<(HookKind, String)> {
+        let present = |name: &String| if_nametoindex(name).is_ok();
+        let named = (self.applied.interfaces.iter().map(|i| &i.name))
+            .chain(&self.primary)
+            .filter(|name| !self.xdp_links.contains_key(*name) && present(name))
+            .map(|name| (HookKind::Ingress, name.clone()));
+        let egress = egress_interfaces(&self.applied, &self.egress_candidates(&self.applied), true)
+            .into_iter()
+            .filter(|name| !self.egress_attached.contains_key(name) && present(name))
+            .map(|name| (HookKind::Egress, name));
+        named.chain(egress).collect()
+    }
+
+    /// The present interfaces that this configuration filters and that lack a
+    /// hook. The agent is ready once there are none.
+    pub fn unfiltered_interfaces(&self) -> BTreeSet<String> {
+        (self.missing_hooks().into_iter())
+            .map(|(_, name)| name)
+            .collect()
+    }
+
     /// Leave every pinned hook attached and enforcing when this process exits,
     /// so the next agent adopts them instead of a link forwarding unfiltered
     /// in between (DP-12). A no-op unless persisting.
-    pub fn keep_attached_for_restart(&mut self) {
-        if self.persist.is_none() {
+    pub fn keep_attached_for_restart(&self) {
+        let Some(persist) = &self.persist else {
             return;
-        }
-        let mut kept = 0;
-        for link in self.xdp_links.values_mut() {
-            kept += usize::from(link.pin.is_some());
-            link.keep_pinned();
-        }
-        for link in self.egress_attached.values_mut() {
-            kept += usize::from(link.pin.is_some());
-            link.keep_pinned();
-        }
+        };
+        persist.unsettle();
+        let kept = (self.xdp_links.values())
+            .filter_map(InterfaceLink::pin_path)
+            .chain((self.egress_attached.values()).filter_map(InterfaceLink::pin_path))
+            .count();
         log::info!("leaving {kept} pinned hook(s) enforcing for the next agent");
     }
 
@@ -1534,6 +1615,7 @@ impl Firewall {
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>(),
+            self.persist.as_ref(),
         ) {
             Ok(links) => self.bum_attached.extend(links),
             Err(e) => warn!("BUM replication attach failed: {e:#}"),
@@ -2423,7 +2505,8 @@ impl Firewall {
                         self.write_block(&cidr, true)?;
                     }
                     self.sync_bum_attachments(&previous);
-                    self.es_hooks.sync(&mut self.ebpf, &previous);
+                    self.es_hooks
+                        .sync(&mut self.ebpf, &previous, self.persist.as_ref());
                     self.retire_egress_attachments(&previous);
                     Ok(())
                 })();
@@ -2470,8 +2553,10 @@ impl Firewall {
         self.runtime_mappings
             .retain(|key, _| retained_mappings.contains(key));
         self.sync_bum_attachments(&merged);
-        self.es_hooks.sync(&mut self.ebpf, &merged);
+        self.es_hooks
+            .sync(&mut self.ebpf, &merged, self.persist.as_ref());
         self.retire_egress_attachments(&merged);
+        self.retag_state(&merged);
         self.applied = merged;
         self.route_ifindices = prepared.route_ifindices.clone();
         self.applied_host = prepared;
@@ -2488,6 +2573,19 @@ impl Firewall {
             log::warn!("could not end the connections the new policy refuses ({error:#})");
         }
         Ok(())
+    }
+
+    /// The pinned connection state now belongs to `cfg`. If the next agent could
+    /// not tell, it would end every connection.
+    fn retag_state(&mut self, cfg: &RuntimeConfig) {
+        let (Some(persist), Some(dir)) = (&self.persist, &mut self.state_dir) else {
+            return;
+        };
+        let maps = crate::persist::state_maps(&self.sizing);
+        let tag = crate::persist::layout_tag(&maps, &interface_policies(cfg));
+        if let Err(error) = persist.retag_state(dir, &tag) {
+            warn!("a restart will not keep connections: {error:#}");
+        }
     }
 
     /// Whether `merged` on `prepared` is exactly what the datapath already
@@ -6653,6 +6751,37 @@ fn startup_programs(egress: bool) -> Vec<&'static str> {
     names
 }
 
+/// The configured interfaces that a previous agent left a hook on and whose maps
+/// are complete. One that has appeared since they were written has to wait.
+fn inherited_interfaces(
+    ebpf: &Ebpf,
+    cfg: &RuntimeConfig,
+    persist: &crate::persist::Persist,
+) -> Result<Vec<String>> {
+    let pinned: HashSet<String> = (persist.link_pins()?.into_iter())
+        .filter(|(role, ..)| matches!(role, crate::persist::LinkRole::Xdp(_)))
+        .map(|(_, iface, _)| iface)
+        .collect();
+    let policies: HashMap<_, u32, PolicyId> = HashMap::try_from(
+        ebpf.map("IFACE_POLICY")
+            .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+    )?;
+    let complete = |name: &str, policy: PolicyId| {
+        if_nametoindex(name).is_ok_and(|index| policies.get(&index, 0).ok() == Some(policy))
+    };
+    Ok((cfg.interfaces.iter())
+        .filter(|i| pinned.contains(&i.name) && complete(&i.name, i.policy))
+        .map(|i| i.name.clone())
+        .collect())
+}
+
+/// Which policy each interface has. Connection state is only valid under it.
+fn interface_policies(cfg: &RuntimeConfig) -> Vec<(String, PolicyId)> {
+    (cfg.interfaces.iter())
+        .map(|i| (i.name.clone(), i.policy))
+        .collect()
+}
+
 /// The interfaces start-up attaches the egress hook to: those
 /// [`egress_interfaces`] asks for that exist right now.
 fn present_egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Vec<String> {
@@ -6760,10 +6889,13 @@ fn attach_egress(
     }
     let mut links = BTreeMap::new();
     for iface in ifaces {
-        let ifindex = if_nametoindex(iface)?;
-        // Idempotent: a pre-existing clsact qdisc is fine.
-        let _ = qdisc_add_clsact(iface);
-        let link = attach_egress_one(program, iface, ifindex, persist)?;
+        let role = crate::persist::LinkRole::Egress;
+        let link = attach_tc(program, iface, role, persist, |program| {
+            let id = program
+                .attach(iface, TcAttachType::Egress)
+                .with_context(|| format!("attaching TC egress program to {iface}"))?;
+            program.take_link(id).context("owning TC egress attachment")
+        })?;
         links.insert(iface.clone(), link);
         log::info!("attached egress firewall to {iface}");
     }
@@ -6771,34 +6903,37 @@ fn attach_egress(
     Ok(links)
 }
 
-/// One egress hook: adopt the previous agent's pinned one when persisting,
-/// else attach (and pin when persisting). A TCX interface takes several
+/// One TC hook: adopt the previous agent's pinned one when persisting, else
+/// `attach` it (and pin it when persisting). A TCX interface takes several
 /// programs, so a pin that is not adopted must be removed before attaching —
 /// two egress firewalls in a row would enforce the old policy and the new one.
-fn attach_egress_one(
+fn attach_tc(
     program: &mut SchedClassifier,
     iface: &str,
-    ifindex: u32,
+    role: crate::persist::LinkRole,
     persist: Option<&crate::persist::Persist>,
+    attach: impl Fn(&mut SchedClassifier) -> Result<SchedClassifierLink>,
 ) -> Result<InterfaceLink<SchedClassifierLink>> {
-    let attach = |program: &mut SchedClassifier| -> Result<SchedClassifierLink> {
-        let id = program
-            .attach(iface, TcAttachType::Egress)
-            .with_context(|| format!("attaching TC egress program to {iface}"))?;
-        program.take_link(id).context("owning TC egress attachment")
-    };
+    let ifindex = if_nametoindex(iface)?;
+    // Idempotent: a pre-existing clsact qdisc is fine.
+    let _ = qdisc_add_clsact(iface);
     let Some(persist) = persist else {
         return InterfaceLink::new(iface, ifindex, attach(program)?);
     };
-    let path = persist.link_path(crate::persist::LinkRole::Egress, iface);
+    let path = persist.link_path(role, iface);
     if path.exists() {
         match swap_pinned::<SchedClassifierLink>(&path, |link| {
             let id = program.attach_to_link(link)?;
             Ok(program.take_link(id)?)
         }) {
             Ok((link, link_id)) => {
-                log::info!("adopted the pinned egress firewall on {iface}");
-                let pin = LinkPin { path, link_id };
+                log::info!("adopted the pinned {role:?} hook on {iface}");
+                let settled = persist.settled();
+                let pin = LinkPin {
+                    path,
+                    link_id,
+                    settled,
+                };
                 return InterfaceLink::with_pin(iface, ifindex, link, Some(pin));
             }
             Err(error) => {
@@ -6812,13 +6947,13 @@ fn attach_egress_one(
     }
     let link = attach(program)?;
     if <&aya::programs::links::FdLink>::try_from(&link).is_err() {
-        warn!("{iface}: the egress hook is a netlink tc filter (no TCX); it cannot be pinned");
+        warn!("{iface}: the {role:?} hook is a netlink tc filter (no TCX); it cannot be pinned");
         return InterfaceLink::new(iface, ifindex, link);
     }
-    match pin_link::<SchedClassifierLink>(link, &path) {
+    match pin_link::<SchedClassifierLink>(link, &path, persist) {
         Ok((link, pin)) => InterfaceLink::with_pin(iface, ifindex, link, Some(pin)),
         Err(error) => {
-            warn!("{iface}: {error:#}; this egress hook will not survive the agent");
+            warn!("{iface}: {error:#}; this {role:?} hook will not survive the agent");
             InterfaceLink::new(iface, ifindex, attach(program)?)
         }
     }
@@ -6835,6 +6970,7 @@ fn attach_egress_one(
 fn attach_bum_ingress(
     ebpf: &mut Ebpf,
     ifaces: &[String],
+    persist: Option<&crate::persist::Persist>,
 ) -> Result<BTreeMap<String, InterfaceLink<SchedClassifierLink>>> {
     let program: &mut SchedClassifier = ebpf
         .program_mut("velstra_bum")
@@ -6856,14 +6992,14 @@ fn attach_bum_ingress(
     }
     let mut links = BTreeMap::new();
     for iface in ifaces {
-        let ifindex = if_nametoindex(iface)?;
-        // Idempotent: a pre-existing clsact qdisc is fine.
-        let _ = qdisc_add_clsact(iface);
-        let id = program
-            .attach(iface, TcAttachType::Ingress)
-            .with_context(|| format!("attaching TC BUM-replication program to {iface}"))?;
-        let link = program.take_link(id).context("owning TC BUM attachment")?;
-        links.insert(iface.clone(), InterfaceLink::new(iface, ifindex, link)?);
+        let role = crate::persist::LinkRole::Bum;
+        let link = attach_tc(program, iface, role, persist, |program| {
+            let id = program
+                .attach(iface, TcAttachType::Ingress)
+                .with_context(|| format!("attaching TC BUM-replication program to {iface}"))?;
+            program.take_link(id).context("owning TC BUM attachment")
+        })?;
+        links.insert(iface.clone(), link);
         log::info!("attached BUM head-end replication (ingress) to {iface}");
     }
     Ok(links)
@@ -6888,7 +7024,7 @@ fn attach_with_fallback(
     }
     let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
     let path = persist.link_path(crate::persist::LinkRole::Xdp(xdp_mode_name(chosen)), iface);
-    match pin_link::<XdpLink>(link, &path) {
+    match pin_link::<XdpLink>(link, &path, persist) {
         Ok((link, pin)) => Ok((
             chosen,
             InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
@@ -6947,7 +7083,12 @@ fn adopt_xdp(
             }) {
                 Ok((link, link_id)) => {
                     log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
-                    let pin = LinkPin { path, link_id };
+                    let settled = persist.settled();
+                    let pin = LinkPin {
+                        path,
+                        link_id,
+                        settled,
+                    };
                     return Ok(Some((
                         chosen,
                         InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
@@ -6980,7 +7121,11 @@ where
 
 /// Pin a freshly attached `link` at `path`. Consumes it: on failure the
 /// attachment is gone and the caller must attach again.
-fn pin_link<L>(link: L, path: &std::path::Path) -> Result<(L, LinkPin)>
+fn pin_link<L>(
+    link: L,
+    path: &std::path::Path,
+    persist: &crate::persist::Persist,
+) -> Result<(L, LinkPin)>
 where
     L: TryFrom<aya::programs::links::FdLink, Error = aya::programs::links::LinkError>,
     aya::programs::links::FdLink: TryFrom<L, Error = aya::programs::links::LinkError>,
@@ -7000,6 +7145,7 @@ where
         LinkPin {
             path: path.to_path_buf(),
             link_id,
+            settled: persist.settled(),
         },
     ))
 }

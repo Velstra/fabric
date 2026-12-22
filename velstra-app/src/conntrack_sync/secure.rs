@@ -2067,7 +2067,7 @@ mod tests {
     async fn kernel_authenticated_transport_applies_deltas_and_fences_policy_changes() {
         let initial = RuntimeConfig::passthrough();
         let mut fw =
-            Firewall::load_and_attach(&[], crate::firewall::AttachMode::Skb, &initial, false)
+            Firewall::load_and_attach(&[], crate::firewall::AttachMode::Skb, &initial, false, None)
                 .unwrap();
         let nat = fw.conntrack_handle().unwrap();
         let flows = fw.fw_flows_handle().unwrap();
