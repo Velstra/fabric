@@ -129,6 +129,20 @@ agent_stop() {
   wait "$LAST_PID" 2>/dev/null || true
 }
 
+# The id of a BPF map the most-recently-started agent holds. Map names are not
+# unique and no namespace separates them: any other agent on this kernel has maps
+# of the same names, and asking bpftool by name reads those as well.
+agent_map() { # name
+  local id
+  while read -r id; do
+    if bpftool -j map show id "$id" 2>/dev/null | grep -q "\"name\":\"$1\""; then
+      echo "$id"
+      return 0
+    fi
+  done < <(sed -n 's/^map_id:[[:space:]]*//p' "/proc/$LAST_PID"/fdinfo/* 2>/dev/null | sort -un)
+  return 1
+}
+
 # --- assertions -------------------------------------------------------------
 # Read the latest value of a named counter from an agent log (0 if absent).
 counter() {
