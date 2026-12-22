@@ -356,6 +356,8 @@ jobs:
         run: sudo -E ./tests/e2e/controller-failover.sh
       - name: Run the controller state suite
         run: sudo -E ./tests/e2e/controller-state.sh
+      - name: Run the agent restart suite
+        run: sudo -E ./tests/e2e/agent-restart.sh
 
   # Keep GitHub release creation in the same dependency graph as container
   # publication. A separate tag workflow could publish before verification.

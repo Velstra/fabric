@@ -4,10 +4,15 @@
   probe.py serve PORT               answer TCP and UDP on PORT
   probe.py ask PORT ADDRESS...      try both on every address until SIGTERM,
                                     then print "<proto> <address> <answers>"
+  probe.py tick PORT                send whoever connects one byte every 0.1 s
+  probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
+  probe.py notified PATH COMMAND... be the service manager at PATH: print its
+                                    messages, and run COMMAND when it is ready
 """
 import select
 import signal
 import socket
+import subprocess
 import sys
 import time
 
@@ -68,7 +73,40 @@ def ask(port, addresses):
         print(proto, address, count)
 
 
-if sys.argv[1] == "serve":
-    serve(int(sys.argv[2]))
-else:
-    ask(int(sys.argv[2]), sys.argv[3:])
+def tick(port):
+    peer = socket.create_server(("0.0.0.0", port)).accept()[0]
+    while True:
+        peer.sendall(b".")
+        time.sleep(0.1)
+
+
+def follow(port, address):
+    peer = socket.create_connection((address, port))
+    while data := peer.recv(64):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def notified(path, command):
+    manager = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    manager.bind(path)
+    while True:
+        message = manager.recv(1024).decode()
+        print(message, flush=True)
+        if "READY=1" in message:
+            subprocess.run(command, check=False)
+
+
+match sys.argv[1:]:
+    case ["serve", port]:
+        serve(int(port))
+    case ["ask", port, *addresses]:
+        ask(int(port), addresses)
+    case ["tick", port]:
+        tick(int(port))
+    case ["follow", port, address]:
+        follow(int(port), address)
+    case ["notified", path, *command]:
+        notified(path, command)
+    case _:
+        sys.exit(__doc__)
