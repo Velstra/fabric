@@ -7,7 +7,7 @@
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py notified PATH COMMAND... be the service manager at PATH: print its
-                                    messages, and run COMMAND when it is ready
+                                    messages, after COMMAND when it is ready
 """
 import select
 import signal
@@ -92,9 +92,9 @@ def notified(path, command):
     manager.bind(path)
     while True:
         message = manager.recv(1024).decode()
-        print(message, flush=True)
         if "READY=1" in message:
             subprocess.run(command, check=False)
+        print(message, flush=True)
 
 
 match sys.argv[1:]:

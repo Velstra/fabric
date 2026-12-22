@@ -103,7 +103,7 @@ overlay() {
   fi
   nse node ip route del blackhole 10.99.0.1/32
   wait_for 30 live || { bad "agent start"; return; }
-  if wait_for 10 grep -q READY "$ready" && grep -A9 READY "$ready" | grep -q xdp; then
+  if wait_for 10 grep -q READY "$ready" && grep -q xdp "$ready"; then
     ok "it is ready once its hooks are in place"
   else
     bad "ready before the hooks are in place"
