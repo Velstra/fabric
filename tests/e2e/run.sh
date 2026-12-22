@@ -774,7 +774,7 @@ scenario_local_mac_learn() {
   settle
   # A populated LOCAL_MACS (≥1 key) proves the tenant's src MAC/IP was learned.
   local keys
-  keys="$(bpftool map dump name LOCAL_MACS 2>/dev/null | grep -c 'key')"
+  keys="$(bpftool map dump id "$(agent_map LOCAL_MACS)" 2>/dev/null | grep -c 'key')"
   if [ "${keys:-0}" -ge 1 ] 2>/dev/null; then
     ok "tenant src MAC/IP learned into LOCAL_MACS [keys=$keys ≥ 1]"
   else
