@@ -6578,12 +6578,14 @@ fn egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Ve
 /// `VELSTRA_PROGS` slots of the XDP stages loaded after the gate and the
 /// datapath (slots 0, 1 and 6 are `velstra_forward`, `velstra_main` and
 /// `velstra_guest_delivery`).
-const XDP_TAIL_PROGRAMS: [(u32, &str); 5] = [
+const XDP_TAIL_PROGRAMS: [(u32, &str); 7] = [
     (2, "velstra_v6"),
     (3, "velstra_local"),
     (4, "velstra_v6_state"),
     (5, "velstra_icmp_nat"),
     (7, "velstra_related"),
+    (8, "velstra_guest_v6"),
+    (9, "velstra_guest_v6_state"),
 ];
 
 /// `V4_STATE_PROGS` slots: the IPv4 state-admission continuation and its
@@ -6607,7 +6609,7 @@ const EGRESS_TAIL_PROGRAMS: [(u32, &str); 9] = [
 ];
 
 /// The XDP entry points `verify-ebpf` verifies.
-const VERIFIED_XDP: [&str; 11] = [
+const VERIFIED_XDP: [&str; 13] = [
     "velstra",
     "velstra_main",
     "velstra_v4_state",
@@ -6619,6 +6621,8 @@ const VERIFIED_XDP: [&str; 11] = [
     "velstra_v6_state",
     "velstra_icmp_nat",
     "velstra_related",
+    "velstra_guest_v6",
+    "velstra_guest_v6_state",
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
@@ -7098,6 +7102,7 @@ mod tests {
         let mut expected = vec!["velstra_forward", "velstra_main", "velstra_guest_delivery"];
         expected.extend(["velstra_v6", "velstra_local", "velstra_v6_state"]);
         expected.extend(["velstra_icmp_nat", "velstra_related"]);
+        expected.extend(["velstra_guest_v6", "velstra_guest_v6_state"]);
         expected.extend(["velstra_v4_state", "velstra_v4_verdict", "velstra"]);
         assert_eq!(names, expected);
     }

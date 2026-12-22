@@ -832,9 +832,9 @@ struct V6EgressDecision {
     rule: u64,
     ifindex: u32,
     counter: u32,
-    control: u32,
     flags: u32,
-    /// The walked upper-layer offset, for the RELATED check of an ICMPv6 error.
+    /// The walked upper-layer offset: where the state stage reads what it adds
+    /// to the key, and the RELATED check the quote of an ICMPv6 error.
     off: u32,
 }
 const V6_EGRESS_STATEFUL: u32 = 1;
@@ -844,6 +844,11 @@ const V6_EGRESS_LOG: u32 = 8;
 const V6_EGRESS_READY: u32 = 16;
 #[map]
 static V6_EGRESS_DECISION: PerCpuArray<V6EgressDecision> = PerCpuArray::with_max_entries(1, 0);
+/// The same decision for a frame XDP delivers into a port itself, between
+/// [`velstra_guest_v6`] and [`velstra_guest_v6_state`]. A slot of its own: the
+/// TC stages own the one above.
+#[map]
+static GUEST_V6_DECISION: PerCpuArray<V6EgressDecision> = PerCpuArray::with_max_entries(1, 0);
 
 /// Stateful-firewall connection table: a flow (both directions) that the
 /// firewall allowed, so replies are permitted even under deny-by-default. An LRU
@@ -1113,22 +1118,30 @@ fn local_destination(vni: u32, mac: [u8; 6]) -> u32 {
     }
 }
 
+/// The policy of a port an XDP stage is about to deliver into. `None` when the
+/// port has no policy assigned or the assigned one is not programmed: what the
+/// port allows is then unknown, and the caller must refuse the frame. The
+/// permissive fallback other stages use would open the port instead.
+#[inline(always)]
+fn guest_policy(target: u32) -> Option<(PolicyId, GlobalConfig)> {
+    let policy_id = unsafe { IFACE_POLICY.get(&target) }.copied()?;
+    let cfg = unsafe { CONFIG.get(&policy_id) }.copied()?;
+    Some((policy_id, cfg))
+}
+
 /// XDP devmap delivery does not traverse the destination tap's TC egress
 /// classifier. Apply its guest-ingress policy after overlay decapsulation and
 /// before redirecting the inner frame into that tap.
 #[inline(always)]
 fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
-    let policy_id = unsafe { IFACE_POLICY.get(&target) }.copied().unwrap_or(0);
-    let cfg = unsafe { CONFIG.get(&policy_id) }
-        .copied()
-        .unwrap_or(GlobalConfig::DEFAULT);
+    let Some((policy_id, cfg)) = guest_policy(target) else {
+        return Ok(false);
+    };
     let eth = unsafe { &*ptr_at::<EthHdr>(ctx, 0)? };
     let ethertype = u16::from_be(eth.ether_type);
     if ethertype == ETHERTYPE_IPV6 {
-        // The IPv6 rule trie is not available on this path yet. A group that
-        // asks for default-deny must fail closed rather than admit IPv6 around
-        // the IPv4-only policy evaluator.
-        return Ok(!cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
+        // `velstra_guest_delivery` hands IPv6 to its own stages first.
+        return Ok(false);
     }
     if ethertype != ETHERTYPE_IPV4 {
         return Ok(true); // ARP and other link control remain usable.
@@ -1246,10 +1259,9 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
     }
     // Native XDP redirect bypasses the destination's TC egress hook. Apply
     // that hook's policy here before a frame can reach the guest.
-    let policy_id = unsafe { IFACE_POLICY.get(&target) }.copied().unwrap_or(0);
-    let cfg = unsafe { CONFIG.get(&policy_id) }
-        .copied()
-        .unwrap_or(GlobalConfig::DEFAULT);
+    let Some((policy_id, cfg)) = guest_policy(target) else {
+        return Ok(Some(xdp_action::XDP_DROP));
+    };
     let blocklisted = BLOCKLIST
         .get(Key::new(
             ScopedAddr::FULL_PREFIX,
@@ -1549,7 +1561,7 @@ static PORT_LIMITS: HashMap<u32, RateBucket> = HashMap::with_max_entries(4096, 0
 /// Tail-call jump table. Slot [`PROG_FORWARD`] holds [`velstra_forward`]; the
 /// control plane populates it at load time (see `firewall.rs`).
 #[map]
-static VELSTRA_PROGS: ProgramArray = ProgramArray::with_max_entries(8, 0);
+static VELSTRA_PROGS: ProgramArray = ProgramArray::with_max_entries(10, 0);
 
 /// Index of [`velstra_forward`] in [`VELSTRA_PROGS`].
 const PROG_FORWARD: u32 = 0;
@@ -1559,6 +1571,9 @@ const PROG_MAIN: u32 = 1;
 const PROG_RELATED: u32 = 7;
 
 const PROG_GUEST_DELIVERY: u32 = 6;
+/// The IPv6 rule and state stages behind [`velstra_guest_delivery`].
+const PROG_GUEST_V6: u32 = 8;
+const PROG_GUEST_V6_STATE: u32 = 9;
 const NEED_GUEST_DELIVERY: u32 = u32::MAX - 1;
 
 #[xdp]
@@ -1572,10 +1587,102 @@ pub fn velstra_guest_delivery(ctx: XdpContext) -> u32 {
     let Some(target) = GUEST_DELIVERY_TARGET.get(0).copied() else {
         return xdp_action::XDP_DROP;
     };
-    if target == 0 || !matches!(admit_decapped_guest(&ctx, target), Ok(true)) {
+    if target == 0 {
+        return xdp_action::XDP_DROP;
+    }
+    if let Ok(eth) = unsafe { ptr_at::<EthHdr>(&ctx, 0) }
+        && u16::from_be(unsafe { (*eth).ether_type }) == ETHERTYPE_IPV6
+    {
+        unsafe { VELSTRA_PROGS.tail_call(&ctx, PROG_GUEST_V6) };
+        return xdp_action::XDP_DROP;
+    }
+    if !matches!(admit_decapped_guest(&ctx, target), Ok(true)) {
         return xdp_action::XDP_DROP;
     }
     if !epoch::unchanged(epoch::snapshot()) {
+        return xdp_action::XDP_DROP;
+    }
+    ha_redirect(target)
+}
+
+/// The rule stage for an IPv6 frame delivered into a local port after
+/// decapsulation: the same [`egress_rules_v6`] the port's TC egress hook runs,
+/// because the redirect skips that hook. Anything it cannot decide is refused.
+#[xdp]
+pub fn velstra_guest_v6(ctx: XdpContext) -> u32 {
+    if !ha_permits(ctx.ingress_ifindex() as u32)
+        || !configuration_ready()
+        || !epoch::unchanged(epoch::snapshot())
+    {
+        return xdp_action::XDP_DROP;
+    }
+    let Some(target) = GUEST_DELIVERY_TARGET.get(0).copied() else {
+        return xdp_action::XDP_DROP;
+    };
+    match guest_rules_v6(&ctx, target) {
+        Ok(true) => ha_redirect(target),
+        Ok(false) => {
+            unsafe { VELSTRA_PROGS.tail_call(&ctx, PROG_GUEST_V6_STATE) };
+            xdp_action::XDP_DROP
+        }
+        Err(()) => xdp_action::XDP_DROP,
+    }
+}
+
+/// Fill the decision for [`velstra_guest_v6_state`]. `Ok(true)`: neighbour
+/// discovery, which passes without one.
+#[inline(always)]
+fn guest_rules_v6(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
+    let decision = GUEST_V6_DECISION.get_ptr_mut(0).ok_or(())?;
+    // No earlier packet's decision can be consumed after a parse failure.
+    unsafe { (*decision).flags = 0 };
+    let (policy_id, cfg) = guest_policy(target).ok_or(())?;
+    let source = unsafe { ptr_at::<[u8; Ipv6Hdr::LEN]>(ctx, EthHdr::LEN)? };
+    let slot = V6_HDR_SCRATCH.get_ptr_mut(0).ok_or(())?;
+    // SAFETY: a bounds-checked packet read into this CPU's own map slot. The
+    // outer header an SRv6 decapsulation left there is no longer needed.
+    unsafe { *slot = *source };
+    let hdr = unsafe { &*slot };
+    let key = CT_INGRESS6_KEY.get_ptr_mut(0).ok_or(())?;
+    egress_rules_v6(
+        ctx.data(),
+        ctx.data_end(),
+        hdr,
+        target,
+        policy_id,
+        &cfg,
+        unsafe { &mut *key },
+        unsafe { &mut *decision },
+    )
+}
+
+/// The state stage behind [`velstra_guest_v6`], and the only one of the two
+/// that delivers a policed IPv6 frame.
+#[xdp]
+pub fn velstra_guest_v6_state(ctx: XdpContext) -> u32 {
+    let before = epoch::snapshot();
+    if !ha_permits(ctx.ingress_ifindex() as u32) || !epoch::unchanged(before) {
+        return xdp_action::XDP_DROP;
+    }
+    let (Some(target), Some(slot), Some(key)) = (
+        GUEST_DELIVERY_TARGET.get(0).copied(),
+        GUEST_V6_DECISION.get_ptr_mut(0),
+        CT_INGRESS6_KEY.get_ptr_mut(0),
+    ) else {
+        return xdp_action::XDP_DROP;
+    };
+    let decision = unsafe { core::ptr::read(slot) };
+    // A decision is single-use and tied to the port it was made for.
+    unsafe { (*slot).flags = 0 };
+    if decision.flags & V6_EGRESS_READY == 0 || decision.ifindex != target {
+        return xdp_action::XDP_DROP;
+    }
+    let key = unsafe { &mut *key };
+    let policy = key.policy;
+    let allowed = egress_state_v6(&decision, key, ctx.data(), ctx.data_end(), || {
+        icmp_related::related_v6_xdp(&ctx, policy, decision.off, target)
+    });
+    if !allowed || !epoch::unchanged(before) {
         return xdp_action::XDP_DROP;
     }
     ha_redirect(target)
@@ -5121,19 +5228,71 @@ fn try_egress_v6_inner(ctx: &TcContext) -> Result<i32, ()> {
         *slot = *source;
     }
     let hdr = unsafe { &*slot };
+    let ifindex = unsafe { (*ctx.skb.skb).ifindex };
+    // A departing SYN advertises the link's MSS ceiling, as on IPv4. It may
+    // rewrite the packet, so it runs before the rule stage takes its pointers.
+    clamp_mss_egress_v6(ctx, hdr[6], ifindex);
+    let policy_id = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
+    let cfg = unsafe { CONFIG.get(&policy_id) }
+        .copied()
+        .unwrap_or(GlobalConfig::DEFAULT);
+    let key = CT_EGRESS6_KEY.get_ptr_mut(0).ok_or(())?;
+    let link_control = egress_rules_v6(
+        ctx.data(),
+        ctx.data_end(),
+        hdr,
+        ifindex,
+        policy_id,
+        &cfg,
+        unsafe { &mut *key },
+        unsafe { &mut *decision_slot },
+    )?;
+    if link_control {
+        return Ok(TC_ACT_OK as i32);
+    }
+    if !epoch::unchanged(epoch::egress_snapshot()) {
+        return Ok(TC_ACT_SHOT as i32);
+    }
+    let _ = unsafe { EGRESS_PROGS.tail_call(ctx, 5) };
+    Ok(TC_ACT_SHOT as i32)
+}
+
+/// The rules an IPv6 packet leaving `ifindex` has to satisfy, written to
+/// `decision` and `key` for the state stage. `Ok(true)` means neighbour
+/// discovery or MLD, which passes without a decision.
+///
+/// Shared by the TC egress hook and by the XDP delivery that skips it, so that
+/// a port has one IPv6 policy whichever way a packet reaches it.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn egress_rules_v6(
+    data: usize,
+    end: usize,
+    hdr: &[u8; 40],
+    ifindex: u32,
+    policy_id: PolicyId,
+    cfg: &GlobalConfig,
+    fwkey: &mut FirewallKey,
+    decision: &mut V6EgressDecision,
+) -> Result<bool, ()> {
     if hdr[0] >> 4 != 6 {
         return Err(());
     }
-    let upper = walk_ipv6_ext_raw(ctx.data(), ctx.data_end(), hdr[6]);
+    let upper = walk_ipv6_ext_raw(data, end, hdr[6]);
     let proto = upper.proto;
     let (mut src_port, mut dst_port) = (0u16, 0u16);
     let mut icmp_type = 0u8;
     if upper.l4_present && matches!(proto, ip_proto::TCP | ip_proto::UDP) {
-        let ports = unsafe { *ptr_at_tc::<[u8; 4]>(ctx, upper.off)? };
+        let ports = (data + upper.off) as *const [u8; 4];
+        if ports as usize + 4 > end {
+            return Err(());
+        }
+        // SAFETY: the four bytes were just proven to lie inside the frame.
+        let ports = unsafe { *ports };
         src_port = u16::from_be_bytes([ports[0], ports[1]]);
         dst_port = u16::from_be_bytes([ports[2], ports[3]]);
     } else if upper.l4_present && proto == ip_proto::ICMPV6 {
-        let head = conntrack::read_head4(ctx.data(), ctx.data_end(), upper.off);
+        let head = conntrack::read_head4(data, end, upper.off);
         if head == u64::MAX {
             return Err(());
         }
@@ -5142,26 +5301,17 @@ fn try_egress_v6_inner(ctx: &TcContext) -> Result<i32, ()> {
         // copy rather than copied onto this frame.
         let src = unsafe { &*(hdr.as_ptr().add(8) as *const [u8; 16]) };
         if icmpv6_link_control(head as u8, (head >> 8) as u8, hdr[7], src) {
-            return Ok(TC_ACT_OK as i32);
+            return Ok(true);
         }
         icmp_type = icmp_type_probe(head as u8);
     }
-    let ifindex = unsafe { (*ctx.skb.skb).ifindex };
-    // A departing SYN advertises the link's MSS ceiling, as on IPv4. It may
-    // rewrite the packet, so it runs after every packet read above; the rest of
-    // this function reads the header copy and re-derives packet offsets.
-    clamp_mss_egress_v6(ctx, hdr[6], ifindex);
-    let policy_id = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
-    let cfg = unsafe { CONFIG.get(&policy_id) }
-        .copied()
-        .unwrap_or(GlobalConfig::DEFAULT);
     let destination: [u8; 16] = [
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31], hdr[32], hdr[33],
         hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
     ];
     // DP-15: an ingress-only blocklist names sources, never destinations.
     let blocklisted = blocklist_refuses_egress(
-        &cfg,
+        cfg,
         BLOCKLIST6
             .get(Key::new(
                 ScopedAddr6::FULL_PREFIX,
@@ -5193,14 +5343,10 @@ fn try_egress_v6_inner(ctx: &TcContext) -> Result<i32, ()> {
         dst_port,
         u16::from_be_bytes([hdr[4], hdr[5]]),
     );
-    let verdict = decide_egress(&meta, &cfg, blocklisted, rule_action);
+    let verdict = decide_egress(&meta, cfg, blocklisted, rule_action);
     let stateful = cfg.has_flag(ConfigFlags::STATEFUL)
         && upper.l4_present
         && matches!(proto, ip_proto::TCP | ip_proto::UDP | ip_proto::ICMPV6);
-    let Some(key_slot) = CT_EGRESS6_KEY.get_ptr_mut(0) else {
-        return Ok(TC_ACT_SHOT as i32);
-    };
-    let fwkey = unsafe { &mut *key_slot };
     fwkey.policy = policy_id;
     fwkey.src = [
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17],
@@ -5215,53 +5361,59 @@ fn try_egress_v6_inner(ctx: &TcContext) -> Result<i32, ()> {
     fwkey.proto = proto;
     fwkey.family = 6;
     fwkey._pad = [0; 2];
-    ct_key6(fwkey, ctx.data(), ctx.data_end(), upper.off);
-    let control = ct_control(ctx.data(), ctx.data_end(), upper.off, proto);
-    unsafe {
-        (*decision_slot).rule = rule;
-        (*decision_slot).ifindex = ifindex;
-        (*decision_slot).counter = verdict.counter as u32;
-        (*decision_slot).control = control as u32;
-        (*decision_slot).off = upper.off as u32;
-        (*decision_slot).flags = V6_EGRESS_READY
-            | if stateful { V6_EGRESS_STATEFUL } else { 0 }
-            | if verdict.action == Action::Pass {
-                V6_EGRESS_PASS
-            } else {
-                0
-            }
-            | if verdict.counter == Counter::DroppedDefault {
-                V6_EGRESS_DEFAULT_DROP
-            } else {
-                0
-            }
-            | if cfg.has_flag(ConfigFlags::LOG) || port_rule_logs(rule) {
-                V6_EGRESS_LOG
-            } else {
-                0
-            };
-    }
-    if !epoch::unchanged(epoch::egress_snapshot()) {
-        return Ok(TC_ACT_SHOT as i32);
-    }
-    let _ = unsafe { EGRESS_PROGS.tail_call(ctx, 5) };
-    Ok(TC_ACT_SHOT as i32)
+    decision.rule = rule;
+    decision.ifindex = ifindex;
+    decision.counter = verdict.counter as u32;
+    decision.off = upper.off as u32;
+    // Arithmetic instead of branches: every `if` here would double the paths
+    // the verifier follows out of the rule lookups above.
+    decision.flags = V6_EGRESS_READY
+        | (stateful as u32 * V6_EGRESS_STATEFUL)
+        | ((verdict.action as u32 == Action::Pass as u32) as u32 * V6_EGRESS_PASS)
+        | ((verdict.counter as u32 == Counter::DroppedDefault as u32) as u32
+            * V6_EGRESS_DEFAULT_DROP)
+        | ((cfg.has_flag(ConfigFlags::LOG) | port_rule_logs(rule)) as u32 * V6_EGRESS_LOG);
+    Ok(false)
 }
 
 #[inline(always)]
 fn try_egress_v6_state(ctx: &TcContext) -> Result<i32, ()> {
     let slot = V6_EGRESS_DECISION.get_ptr_mut(0).ok_or(())?;
     let decision = unsafe { core::ptr::read(slot) };
-    let flags = decision.flags;
     // A decision is single-use and tied to this physical egress interface.
     unsafe { (*slot).flags = 0 };
     let ifindex = unsafe { (*ctx.skb.skb).ifindex };
-    if flags & V6_EGRESS_READY == 0 || decision.ifindex != ifindex {
+    if decision.flags & V6_EGRESS_READY == 0 || decision.ifindex != ifindex {
         return Err(());
     }
-    let key_slot = CT_EGRESS6_KEY.get_ptr(0).ok_or(())?;
-    let fwkey = unsafe { &*key_slot };
-    let control = decision.control as u8;
+    let key_slot = CT_EGRESS6_KEY.get_ptr_mut(0).ok_or(())?;
+    let fwkey = unsafe { &mut *key_slot };
+    let policy = fwkey.policy;
+    let allowed = egress_state_v6(&decision, fwkey, ctx.data(), ctx.data_end(), || {
+        icmp_related::related_v6_tc(ctx, policy, decision.off, ifindex)
+    });
+    if !allowed {
+        return Ok(TC_ACT_SHOT as i32);
+    }
+    npt66_egress_v6(ctx)
+}
+
+/// Whether the packet behind `decision` may leave, once connection state is
+/// known, recording and accounting it. Shared like [`egress_rules_v6`];
+/// `is_related` asks whether it is an ICMPv6 error about a tracked connection.
+#[inline(always)]
+fn egress_state_v6(
+    decision: &V6EgressDecision,
+    fwkey: &mut FirewallKey,
+    data: usize,
+    end: usize,
+    is_related: impl FnOnce() -> bool,
+) -> bool {
+    let flags = decision.flags;
+    // Read here rather than in the rule stage, where the reads multiplied with
+    // every rule lookup's outcome and took the verifier past its limit.
+    ct_key6(fwkey, data, end, decision.off as usize);
+    let control = ct_control(data, end, decision.off as usize, fwkey.proto);
     let stateful = flags & V6_EGRESS_STATEFUL != 0;
     let ct = if stateful {
         ct_classify(fwkey, control)
@@ -5278,7 +5430,7 @@ fn try_egress_v6_state(ctx: &TcContext) -> Result<i32, ()> {
         && ct != 1
         && fwkey.proto == ip_proto::ICMPV6
         && (1..=4).contains(&fwkey.dst_port)
-        && icmp_related::related_v6_tc(ctx, fwkey.policy, decision.off, ifindex);
+        && is_related();
     let allowed = ct != 2
         && (flags & V6_EGRESS_PASS != 0
             || (ct == 1 && flags & V6_EGRESS_DEFAULT_DROP != 0)
@@ -5293,7 +5445,7 @@ fn try_egress_v6_state(ctx: &TcContext) -> Result<i32, ()> {
     };
     observe(
         fwkey,
-        ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        ((decision.ifindex as u64) << 32) | (end - data) as u64,
         decision.rule,
         (!allowed as u64)
             | (((flags & V6_EGRESS_LOG != 0) as u64) << 8)
@@ -5302,9 +5454,8 @@ fn try_egress_v6_state(ctx: &TcContext) -> Result<i32, ()> {
     );
     if !allowed {
         bump(Counter::EgressDropped);
-        return Ok(TC_ACT_SHOT as i32);
     }
-    npt66_egress_v6(ctx)
+    allowed
 }
 
 /// NPTv6 (RFC 6296) **ingress** destination translation on the XDP hook: if this
