@@ -271,7 +271,9 @@ message SecurityGroupSpec {
   repeated string blocklist = 5;
   repeated PortRule rules = 6;
   // Tenant taps may allow outbound guest traffic (XDP ingress) while denying
-  // unsolicited traffic entering the guest (TC egress).
+  // unsolicited traffic entering the guest (TC egress): default_action pass with
+  // this set. A default_action of drop or reject covers both directions and
+  // needs no second statement.
   bool egress_default_drop = 7;
 }
 
@@ -801,6 +803,9 @@ message Policy {
   bool stateful = 8;
   SourceValidation source_validation = 9;
   bool egress_default_drop = 10;
+  // Apply drop_icmp to traffic leaving the interface as well. On a tenant tap
+  // that is traffic entering the guest.
+  bool egress_drop_icmp = 11;
 }
 
 // Maps an interface to a policy id and (optionally) an overlay segment (VNI).

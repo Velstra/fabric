@@ -480,9 +480,16 @@ struct AddHostArgs {
 struct AddSecurityGroupArgs {
     #[arg(long)]
     name: String,
-    /// Default action for unmatched traffic: `pass` (default) or `drop`.
+    /// Default action for unmatched traffic, into and out of the guest: `pass`
+    /// (default) or `drop`.
     #[arg(long, default_value = "pass")]
     default_action: String,
+    /// With `--default-action pass`: still drop unmatched traffic into the
+    /// guest, so that it may open connections but not be reached. Combine with
+    /// `--stateful true`, or the answers are dropped too.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
+    egress_default_drop: bool,
+    /// Drop all ICMP, into and out of the guest.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
     drop_icmp: bool,
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
@@ -2882,6 +2889,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
         OrchAction::AddSecurityGroup(AddSecurityGroupArgs {
             name,
             default_action,
+            egress_default_drop,
             drop_icmp,
             stateful,
             allow,
@@ -2904,7 +2912,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 .add_security_group(SecurityGroupSpec {
                     name: name.clone(),
                     default_action: default_action as i32,
-                    egress_default_drop: false,
+                    egress_default_drop,
                     drop_icmp,
                     stateful,
                     blocklist: block,

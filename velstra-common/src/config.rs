@@ -57,6 +57,11 @@ impl ConfigFlags {
     /// address starts — and every packet of a connection it started before it
     /// was listed — is refused as before.
     pub const BLOCKLIST_INGRESS_ONLY: u32 = 1 << 7;
+    /// [`Self::DROP_ICMP`] also holds for traffic leaving an interface. Used by
+    /// tenant taps, like [`Self::EGRESS_DEFAULT_DROP`] and for the same reason:
+    /// what leaves the interface enters the guest. Without it a policy that
+    /// only refuses ICMP refused what the guest sends and nothing it receives.
+    pub const EGRESS_DROP_ICMP: u32 = 1 << 8;
 
     /// Mask of all defined flags; used to reject unknown bits.
     pub const ALL: u32 = Self::DROP_ICMP
@@ -66,7 +71,8 @@ impl ConfigFlags {
         | Self::RPF_STRICT
         | Self::PORTAL
         | Self::EGRESS_DEFAULT_DROP
-        | Self::BLOCKLIST_INGRESS_ONLY;
+        | Self::BLOCKLIST_INGRESS_ONLY
+        | Self::EGRESS_DROP_ICMP;
 }
 
 /// Global firewall configuration shared kernel <-> user space.

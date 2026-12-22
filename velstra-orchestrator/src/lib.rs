@@ -147,10 +147,21 @@ pub struct Network {
     pub name: String,
     /// Tenant subnet that IPAM allocates port addresses from.
     pub subnet: Cidr4,
-    /// Default firewall action for the network's policy.
+    /// Default firewall action for the network's policy, in both directions.
     pub default_action: ActionName,
-    /// Whether the network's policy drops ICMP.
+    /// Whether the network's policy drops ICMP, in both directions.
     pub drop_icmp: bool,
+}
+
+/// Whether a default action refuses what no rule matches.
+///
+/// The agent applies `default_action` to what an interface receives. On a
+/// tenant tap that is what the guest *sends*; what the guest receives leaves the
+/// tap and has its own default, `egress_default_drop`. A policy that belongs to
+/// guests must therefore state both, or "drop by default" leaves every port
+/// open to its neighbours and to other hosts.
+fn refuses(default_action: ActionName) -> bool {
+    matches!(default_action, ActionName::Drop | ActionName::Reject)
 }
 
 /// A dual-stack CIDR: a subnet is either IPv4 or IPv6. Wraps the shared
@@ -378,11 +389,13 @@ pub fn security_group_policy_id(name: &str) -> PolicyId {
 pub struct SecurityGroup {
     /// Unique group name; also the sole input to its `policy_id`.
     pub name: String,
-    /// Verdict for traffic matching no rule.
+    /// Verdict for traffic matching no rule. `drop` and `reject` refuse it in
+    /// both directions.
     pub default_action: ActionName,
-    /// Deny unmatched packets entering a guest through the tap's TC egress.
+    /// With `default_action` `pass`: still deny unmatched packets entering the
+    /// guest, so that it may open connections but not be reached.
     pub egress_default_drop: bool,
-    /// Drop all ICMP under this group.
+    /// Drop all ICMP under this group, in both directions.
     pub drop_icmp: bool,
     /// Track connections and allow established flows (stateful firewall).
     pub stateful: bool,
@@ -1761,8 +1774,9 @@ impl Topology {
                 id: *vni,
                 name: Some(net.name.clone()),
                 default_action: net.default_action,
-                egress_default_drop: false,
+                egress_default_drop: refuses(net.default_action),
                 drop_icmp: net.drop_icmp,
+                egress_drop_icmp: net.drop_icmp,
                 log: false,
                 stateful: false,
                 // A tenant network's own uRPF is B12's per-port MAC/IP binding,
@@ -1828,8 +1842,9 @@ impl Topology {
                     id: pid,
                     name: Some(sg.name.clone()),
                     default_action: sg.default_action,
-                    egress_default_drop: sg.egress_default_drop,
+                    egress_default_drop: sg.egress_default_drop || refuses(sg.default_action),
                     drop_icmp: sg.drop_icmp,
+                    egress_drop_icmp: sg.drop_icmp,
                     log: false,
                     stateful: sg.stateful,
                     source_validation: SourceValidationName::Disable,
@@ -2991,6 +3006,90 @@ mod tests {
             t.add_network(network(EVPN_RESERVED_VNI_BASE - 1, "ok", "10.3.0.0/24"))
                 .is_ok()
         );
+    }
+
+    /// The policy the port `tapA` of host `h1` is derived with.
+    fn port_policy(t: &Topology) -> PolicyFile {
+        let cfg = t.derive("h1").unwrap();
+        cfg.resolve().expect("derived config must be valid");
+        let port = cfg.interfaces.iter().find(|i| i.name == "tapA").unwrap();
+        let id = port.policy;
+        cfg.policies.into_iter().find(|p| p.id == id).unwrap()
+    }
+
+    fn one_port() -> (Topology, String) {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.10.0.1", 0x11)).unwrap();
+        t.add_network(network(5000, "blue", "192.168.100.0/24"))
+            .unwrap();
+        let port = t.create_port(5000, "h1", "tapA", None, None, None).unwrap();
+        (t, port.id)
+    }
+
+    #[test]
+    fn a_groups_default_drop_also_covers_traffic_into_the_guest() {
+        for (action, inbound_drop) in [
+            (ActionName::Pass, false),
+            (ActionName::Drop, true),
+            (ActionName::Reject, true),
+        ] {
+            let (mut t, port) = one_port();
+            t.add_security_group(SecurityGroup {
+                default_action: action,
+                ..sg("sg", vec![])
+            })
+            .unwrap();
+            t.set_port_security_group(&port, Some("sg")).unwrap();
+            let policy = port_policy(&t);
+            assert_eq!(policy.default_action, action);
+            assert_eq!(policy.egress_default_drop, inbound_drop, "{action:?}");
+            assert!(!policy.egress_drop_icmp);
+        }
+    }
+
+    #[test]
+    fn a_group_can_deny_inbound_and_leave_outbound_open() {
+        let (mut t, port) = one_port();
+        t.add_security_group(SecurityGroup {
+            default_action: ActionName::Pass,
+            egress_default_drop: true,
+            ..sg("sg", vec![])
+        })
+        .unwrap();
+        t.set_port_security_group(&port, Some("sg")).unwrap();
+        let policy = port_policy(&t);
+        assert_eq!(policy.default_action, ActionName::Pass);
+        assert!(policy.egress_default_drop);
+    }
+
+    #[test]
+    fn drop_icmp_covers_both_directions_of_a_guest() {
+        let (mut t, port) = one_port();
+        t.add_security_group(SecurityGroup {
+            default_action: ActionName::Pass,
+            drop_icmp: true,
+            ..sg("sg", vec![])
+        })
+        .unwrap();
+        t.set_port_security_group(&port, Some("sg")).unwrap();
+        let policy = port_policy(&t);
+        assert!(policy.drop_icmp && policy.egress_drop_icmp);
+        assert!(!policy.egress_default_drop);
+    }
+
+    #[test]
+    fn a_networks_own_policy_covers_both_directions() {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.10.0.1", 0x11)).unwrap();
+        t.add_network(Network {
+            default_action: ActionName::Drop,
+            drop_icmp: true,
+            ..network(5000, "blue", "192.168.100.0/24")
+        })
+        .unwrap();
+        t.create_port(5000, "h1", "tapA", None, None, None).unwrap();
+        let policy = port_policy(&t);
+        assert!(policy.egress_default_drop && policy.egress_drop_icmp);
     }
 
     #[test]

@@ -714,6 +714,10 @@ pub struct PolicyFile {
     pub egress_default_drop: bool,
     #[serde(default)]
     pub drop_icmp: bool,
+    /// `drop_icmp` also for traffic leaving the interface, which on a tenant tap
+    /// is traffic entering the guest. Implied by `egress_default_drop`.
+    #[serde(default)]
+    pub egress_drop_icmp: bool,
     /// Log every packet this policy drops or rejects, with the reason. Never
     /// the packets of flows it admitted: forwarding, NAT and encapsulation are
     /// counted, not logged. Per-rule `log` adds a line for each new flow an
@@ -2042,6 +2046,7 @@ fn resolve_firewall(
     default_action: ActionName,
     egress_default_drop: bool,
     drop_icmp: bool,
+    egress_drop_icmp: bool,
     log: bool,
     stateful: bool,
     source_validation: SourceValidationName,
@@ -2056,6 +2061,9 @@ fn resolve_firewall(
     }
     if drop_icmp {
         flags |= ConfigFlags::DROP_ICMP;
+    }
+    if egress_drop_icmp {
+        flags |= ConfigFlags::EGRESS_DROP_ICMP;
     }
     if log {
         flags |= ConfigFlags::LOG;
@@ -2318,6 +2326,7 @@ impl FileConfig {
             self.default_action,
             false,
             self.drop_icmp,
+            false,
             self.log,
             self.stateful,
             self.source_validation,
@@ -2338,6 +2347,7 @@ impl FileConfig {
                 policy.default_action,
                 policy.egress_default_drop,
                 policy.drop_icmp,
+                policy.egress_drop_icmp,
                 policy.log,
                 policy.stateful,
                 policy.source_validation,
@@ -3096,10 +3106,12 @@ impl fmt::Display for RuntimeConfig {
             };
             writeln!(
                 f,
-                "  policy {} : default={default}, drop_icmp={}, stateful={}, log={}, \
-                 source_validation={}",
+                "  policy {} : default={default}, egress_default_drop={}, drop_icmp={}, \
+                 egress_drop_icmp={}, stateful={}, log={}, source_validation={}",
                 policy.id,
+                policy.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP),
                 policy.global.has_flag(ConfigFlags::DROP_ICMP),
+                policy.global.has_flag(ConfigFlags::EGRESS_DROP_ICMP),
                 policy.global.has_flag(ConfigFlags::STATEFUL),
                 policy.global.has_flag(ConfigFlags::LOG),
                 match policy.global.source_validation() {

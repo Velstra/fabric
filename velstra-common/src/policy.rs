@@ -756,9 +756,10 @@ pub fn decide_egress(
 /// solicitations, so IPv6 on a dual-stack WAN died once the neighbour cache
 /// expired (audit DP-C07/DP-10).
 ///
-/// The one interface whose accepting face *is* the egress hook is a tenant tap
-/// ([`ConfigFlags::EGRESS_DEFAULT_DROP`]): what leaves the hook there enters the
-/// guest. That is the only place the flag keeps its egress meaning.
+/// The one interface whose accepting face *is* the egress hook is a tenant tap:
+/// what leaves the hook there enters the guest. A tap's policy says so with
+/// [`ConfigFlags::EGRESS_DEFAULT_DROP`] or [`ConfigFlags::EGRESS_DROP_ICMP`], and
+/// only there does the flag keep its egress meaning.
 ///
 /// Branch-free on purpose: the IPv4 egress program sits close to the
 /// verifier's one-million-instruction limit on 6.18, and an `if` here became a
@@ -766,8 +767,10 @@ pub fn decide_egress(
 /// `velstra_egress_v4` went from passing to `processed 1000001 insns`).
 #[inline(always)]
 pub const fn egress_posture(cfg: &GlobalConfig) -> GlobalConfig {
-    // DROP_ICMP survives only where EGRESS_DEFAULT_DROP is also set.
-    let tap = (cfg.flags / ConfigFlags::EGRESS_DEFAULT_DROP) & 1;
+    // DROP_ICMP survives only where one of the two tap flags is also set.
+    let tap = ((cfg.flags / ConfigFlags::EGRESS_DEFAULT_DROP)
+        | (cfg.flags / ConfigFlags::EGRESS_DROP_ICMP))
+        & 1;
     let keep = ConfigFlags::DROP_ICMP * tap;
     GlobalConfig {
         default_action: cfg.default_action,
@@ -1068,6 +1071,21 @@ mod tests {
         assert_eq!(
             decide_egress(&ping, &tap_no_icmp, false, None).counter,
             Counter::DroppedIcmp
+        );
+        // A tap whose default is open can still refuse ICMP alone.
+        let tap_only_icmp = GlobalConfig::new(
+            Action::Pass,
+            ConfigFlags::EGRESS_DROP_ICMP | ConfigFlags::DROP_ICMP,
+        );
+        for refused in [&ping, &ping6] {
+            assert_eq!(
+                decide_egress(refused, &tap_only_icmp, false, None).counter,
+                Counter::DroppedIcmp
+            );
+        }
+        assert_eq!(
+            decide_egress(&meta, &tap_only_icmp, false, None).action,
+            Action::Pass
         );
         // Ingress is unchanged: block-icmp still refuses a new ping.
         assert_eq!(

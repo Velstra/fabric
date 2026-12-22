@@ -6490,6 +6490,12 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
     parse_mac(text.trim()).map_err(|e| anyhow!("MAC of {iface}: {e}"))
 }
 
+/// Whether a policy states what may enter the guest behind its interfaces.
+fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
+    policy.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+        || policy.has_flag(ConfigFlags::EGRESS_DROP_ICMP)
+}
+
 /// The interfaces the TC **egress** hook has to be attached to.
 ///
 /// The XDP ingress hook is attached to every configured interface; this one is
@@ -6502,9 +6508,9 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
 /// * a policy carrying a rule scoped to the way **out** — otherwise the rule
 ///   loads, matches nothing and says nothing, and the operator who wrote
 ///   `direction out` gets silence;
-/// * a policy with **egress default drop**. On a guest tap this hook sees
-///   packets entering the guest, so omitting it makes a cloud security group
-///   look active while every inbound packet passes;
+/// * a policy with **egress default drop** or **egress ICMP drop**. On a guest
+///   tap this hook sees packets entering the guest, so omitting it makes a cloud
+///   security group look active while every inbound packet passes;
 /// * a **stateful** policy that does not pass by default. The ingress hook
 ///   records a flow when it admits one, so a reply to something that *arrived*
 ///   is covered — but a connection the box itself starts never crosses that hook
@@ -6548,7 +6554,7 @@ fn egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Ve
         let drops_egress = cfg
             .policies
             .iter()
-            .any(|p| p.id == i.policy && p.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
+            .any(|p| p.id == i.policy && restricts_guest_inbound(&p.global));
         if out_scoped.contains(&i.policy) || needs_reply_state.contains(&i.policy) || drops_egress {
             push(&i.name, &mut out);
         }
