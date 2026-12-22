@@ -25,10 +25,18 @@
   instructions are unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
   end-to-end check is `tests/e2e/spb.sh`.
 
-- `velstra-controller orch add-security-group --egress-default-drop true`: deny
-  unmatched traffic into the guest while it may open connections itself.
+- **`inbound_default` for security groups and networks**: `allow` or `drop` for
+  traffic into the guest that no rule matches, in the API, the topology file and
+  the `orch` command line. Without it, that direction follows `default_action`.
+- `orch create-port --group`, and `security_group` in `CreatePort` and
+  `POST /v1/ports`, create a port in its security group. `orch add-network`
+  takes `--default-action`.
+- `guest = true` on an agent's `[[interface]]`: a guest is behind it. The
+  controller sets it on every port.
 - `tests/e2e/port-policy.sh` checks a port's policy on every path into it. It
-  and `tests/e2e/srv6-controller.sh` now run in CI on every pull request.
+  and `tests/e2e/srv6-controller.sh` now run in CI on every pull request, and so
+  does `tests/e2e/port-state.sh`, which checks whose connection state counts at
+  which port.
 
 ### Fixed
 
@@ -37,37 +45,41 @@
   only grow, so a host that had started enough guests could no longer apply
   its configuration, and its agent could not start.
 
-- **A tenant port's policy covers traffic into the guest again.** Three gaps, independent of each other:
+- **A tenant port's policy covers traffic into the guest again.**
   - A security group or network with `default_action = drop` refused only what
-    the guest sent. The default for what the guest receives is a separate
-    setting, `egress_default_drop`, which the `velstra-controller` command line
-    could not set and networks never set. The controller now derives both
-    directions from a default of `drop` or `reject`. `drop_icmp` had the same
-    gap on ports without an inbound default drop and covers both directions
-    again. Groups that already set `egress_default_drop` were not affected.
+    the guest sent. The default for what the guest receives was a separate
+    setting, `egress_default_drop`, which the command line could not set and
+    networks never set. It now follows `default_action` unless
+    `inbound_default` states it. `drop_icmp` covers both directions again.
   - IPv6 frames arriving from another host over VXLAN or Geneve were delivered
     without evaluating the port's IPv6 rules, blocklist or connection state. An
     explicit deny rule had no effect, and an inbound default drop refused all
-    IPv6, including what a rule allowed. They now pass the same rule and state
-    stages as the tap's TC hook.
-  - Two ports of one host in the same stateful group with an inbound default
-    drop reached each other on every port, on IPv4 and IPv6. Connection state is
-    kept per policy, so the state of a packet leaving one port admitted it at
-    the other. State now overrides the inbound default only for a connection the
-    receiving guest opened or, for UDP, has itself sent on. Ports in different
-    groups and traffic from other hosts were not affected.
+    IPv6, including what a rule allowed.
+  - Ports of one host in the same stateful group with an inbound default drop
+    could reach each other on every port, because connection state is shared by
+    the ports of a policy. State now admits a packet only to a guest that has
+    sent on the connection.
+  - A rule without a direction and the blocklist had no effect on traffic into
+    the guest where nothing else attached the tap's egress hook.
+  - Frames the policy cannot judge (IP behind a VLAN tag, other non-IP
+    protocols, unresolvable IPv6 extension headers) are dropped on a port whose
+    policy can refuse something, except link control.
+  - A port is held to its IPv6 addresses like to its IPv4 address, and may not
+    claim others in ARP or neighbour discovery.
+  - A port whose policy is not programmed receives nothing, instead of being
+    treated as open.
 
-  The XDP stages that deliver into a local port also refuse a frame when the
-  port's policy is not programmed, instead of treating it as open.
+  Affected: 0.5.0 and 0.6.0. **Before upgrading, read
+  [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-060-or-earlier)**:
+  groups and networks with `default_action = drop` close to unmatched inbound
+  traffic, members of one group on one host need a rule to reach each other, and
+  a guest may use only the link-local address formed from its MAC. A transfer on
+  which a guest only receives while its agent is replaced can stall. Controllers
+  and agents both need the upgrade.
 
-  Affected: 0.5.0 and 0.6.0. **Check before upgrading:**
-  - A group with `default_action = drop` and no `egress_default_drop` now drops
-    unmatched inbound traffic. Add rules for the services the guest offers, and
-    one for UDP port 68 if it uses DHCP.
-  - Members of one group on the same host need a rule to reach each other, as
-    members on different hosts always did.
-  - Upgrade agents as well as controllers. The last two gaps are in the agent,
-    and an older agent ignores the inbound part of `drop_icmp`.
+- ICMP errors about a guest's own packets, and answers to its DHCP requests,
+  pass an inbound default drop, so path MTU discovery and address renewal work
+  without a rule.
 
 ## [0.6.0] — 2026-12-17
 

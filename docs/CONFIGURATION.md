@@ -51,17 +51,56 @@ flowchart LR
 
 A security group, or the network's own policy for a port without a group, decides traffic in both directions: what the guest sends and what is sent to it.
 
-| `default_action` | `egress_default_drop` | Unmatched traffic from the guest | Unmatched traffic into the guest |
+| `default_action` | `inbound_default` | Unmatched traffic from the guest | Unmatched traffic into the guest |
 |---|---|---|---|
-| `pass` | `false` | passes | passes |
-| `pass` | `true` | passes | dropped |
-| `drop` or `reject` | either | refused | dropped |
+| `pass` | not set | passes | passes |
+| `pass` | `drop` | passes | dropped |
+| `drop` or `reject` | not set | refused | dropped |
+| `drop` or `reject` | `allow` | refused | passes |
 
-`egress_default_drop` is named after the hook: what leaves the tap enters the guest. Add `stateful = true` to let answers through a default drop. `drop_icmp = true` refuses ICMP in both directions. A rule without a `direction` applies both ways.
+`inbound_default` is a setting of `[[security_group]]` and `[[network]]`, of the API and of `orch add-security-group` and `orch add-network`. The older `egress_default_drop = true` means the same as `inbound_default = "drop"`. `egress_default_drop = false` states nothing.
 
-The result does not depend on where the packet comes from: another port of the same host, a routed subnet or another host over the overlay. A port whose policy is not programmed yet receives nothing over the redirect paths. When a port is bound to another group, its connections are judged again by the new one.
+Where unmatched traffic into the guest is dropped, the port tracks connections even if `stateful` is not set. The guest then still gets:
 
-In a node's own `[[policy]]`, `default_action` covers only what an interface receives, because a firewall zone's default is about what the box accepts. There, `egress_default_drop` and `egress_drop_icmp` state the other direction.
+- packets on connections it has sent on, and answers to its DHCP requests;
+- ICMP errors about packets it sent, which path MTU discovery needs. `drop_icmp = true` refuses other ICMP in both directions and leaves these errors alone;
+- neighbour discovery and ARP.
+
+A rule without a `direction` applies both ways. A default drop also drops every fragment of a packet but the first, even if a rule or a connection admits the first: later fragments carry no port numbers. Keep the guests' MTU at or below that of the path.
+
+The result does not depend on where the packet comes from: another port of the same host, a routed subnet or another host over the overlay. Two ports in one group need a rule to reach each other, on one host as on two. A port whose policy is not programmed yet receives nothing over the redirect paths. When a port is bound to another group, its connections are judged again by the new one. Name the group when you create the port (`orch create-port --group`), and there is no moment without it.
+
+On a port whose policy can refuse something, frames the policy cannot judge are dropped in both directions: IP behind a VLAN tag, other non-IP protocols, and IPv6 with an extension header chain that cannot be followed to its end. ARP, LLDP, 802.1X, LACP and the other slow protocols, spanning tree and IS-IS pass. A port whose policy refuses nothing carries every frame.
+
+A port may send only from its own addresses: the one it was created with, its floating addresses, those its subnets gave it, and the IPv6 link-local address formed from its MAC (RFC 4291 appendix A). It may claim no others in ARP or neighbour discovery. A guest that forms its link-local address another way, as with stable privacy addresses (RFC 7217), needs that turned off.
+
+In a node's own `[[policy]]`, `default_action` covers only what an interface receives, because a firewall zone's default is about what the box accepts. There, `egress_default_drop` and `egress_drop_icmp` state the other direction. The rules of this section about guests hold for interfaces with `guest = true`, which the controller sets on every port, and not for a router's zones.
+
+#### Before upgrading from 0.6.0 or earlier
+
+Those versions let unmatched traffic into guests of a group or network whose `default_action` is `drop`, unless `egress_default_drop` was set. The upgrade closes them. List them on the running controller, with its REST listener enabled and the credentials it asks for:
+
+```sh
+curl -fsS http://127.0.0.1:9500/v1/security-groups |
+  jq -r '.[] | select(.default_action != "pass" and .egress_default_drop == false) | .name'
+curl -fsS http://127.0.0.1:9500/v1/networks |
+  jq -r '.[] | select(.default_action != "pass") | .name'
+```
+
+Add rules for what those guests serve before you upgrade. To leave a group open, set `inbound_default = "allow"` afterwards. The upgraded controller names each of them in its log once.
+
+Upgrade all controllers of a cluster before you set `inbound_default`, because an older one drops the setting, and then the agents. In between:
+
+| Controller | Agent | Effect |
+|---|---|---|
+| new | old | Default drops apply into the guest for traffic the agent judged before. The gaps in the agent stay: IPv6 from other hosts, ports of one group on one host, the inbound part of `drop_icmp`. |
+| old | new | The gaps in the agent are closed for groups with `egress_default_drop`. Groups with `default_action = "drop"` alone stay open inbound. Groups without either get the handling of tagged frames, and all ports that of IPv6 and ARP addresses, only with the new controller. |
+
+Connections that exist when a group closes: if the group was stateful, those the guest opened continue. Those opened by others need a rule. If it was not stateful, no connection is known, and open TCP connections have to be made again.
+
+Connections that exist when an agent is replaced, on a port that drops unmatched inbound traffic: without `[state] persist = true` every agent restart ends them, as before. With it, the new agent takes the state over, but state of 0.6.0 or earlier does not say which port sent. Until the guest sends its next packet on a connection, what comes in on it is dropped, unless a rule allows it. For most connections that is not noticeable. **A connection on which the guest only receives, such as a running download, stalls** until the guest sends something, for example a keepalive, or its application gives up and connects again. Replace the agent when no such transfer is running, or repeat the transfer. Restarts of the new agent keep these connections.
+
+`drop_icmp` refuses ICMP in both directions again. Unlike before 0.5.0, ICMP errors about a guest's own packets and neighbour discovery pass even where it is set.
 
 ## Northbound API
 

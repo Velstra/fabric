@@ -47,7 +47,7 @@ Other integration fixtures target different layers:
 
 - [Controller-driven CNI](https://github.com/Velstra/fabric/blob/main/tests/e2e/cni-controller.sh) exercises allocation and attachment in a disposable namespace. The [Kubernetes guide](kubernetes.md) covers a cluster deployment.
 - [Live reconciliation](https://github.com/Velstra/fabric/blob/main/tests/e2e/reconcile.sh) exercises a policy update pushed by the controller to a running agent; install `bpftool` for its map checks.
-- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along every path into a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. `MODES` and `ENCAPS` narrow it.
+- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along every path into a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. It also covers tagged frames, extension headers, fragments, ICMP errors, DHCP answers and packets in another port's name. `MODES`, `ENCAPS` and `POLICIES` narrow it.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.
