@@ -195,7 +195,7 @@ jobs:
     # Match the explicit build/datapath baseline; do not migrate the tool
     # packaging and verifier kernel implicitly when ubuntu-latest moves.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -207,7 +207,7 @@ jobs:
       - name: Install verifier and packet-probe tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler iproute2 python3 util-linux linux-tools-common linux-tools-generic
+          sudo apt-get install -y protobuf-compiler iproute2 ethtool python3 util-linux linux-tools-common linux-tools-generic
           # The distro wrapper selects by uname, which need not match the
           # installed generic tools on hosted kernels. Use the packaged binary
           # directly; map/program inspection does not need a matching kernel.
@@ -227,8 +227,8 @@ jobs:
         run: |
           uname -a
           grep -E "^BPF|BPF_SYSCALL|^CONFIG_XDP" /boot/config-"$(uname -r)" 2>/dev/null || true
-      - name: Build the agent (release, embeds the eBPF object via build.rs)
-        run: cargo build --release --locked -p velstra
+      - name: Build the agent and the controller (release, embeds the eBPF object via build.rs)
+        run: cargo build --release --locked -p velstra -p velstra-controller
       - name: Load-check (root) — the verifier must accept the datapath
         # `-E` keeps the invoking env (PATH, CARGO_*); the script finds the tree
         # from its own path, so it needs no VELSTRA_ROOT here.
@@ -237,6 +237,12 @@ jobs:
         run: sudo ./target/release/velstra verify-ebpf
       - name: IPv4 handoff faults and stateful packet regression (root)
         run: sudo env "PATH=$PATH" python3 -B tests/v4_state_handoff_probe.py --binary ./target/release/velstra
+      # Before a merge rather than nightly: a gap here opens guests to traffic
+      # their security group refuses, and no other check notices.
+      - name: A tenant port's policy on every path into it (root)
+        run: sudo ./tests/e2e/port-policy.sh
+      - name: Security groups from the controller over SRv6 (root)
+        run: sudo ./tests/e2e/srv6-controller.sh
 
   # The same verifier, over the object as Velstra Sentinel builds it. Sentinel
   # compiles this source with its own pinned toolchain (an older nightly

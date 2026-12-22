@@ -83,6 +83,37 @@ wait_srv6_applied() { # log
   return 1
 }
 
+# No echo request may reach `localvm`, from the flow that ran before the group
+# was bound or from a new one.
+denied_echo() { # what
+  nse localvm python3 - <<'PY_PACKET' >"$WORKDIR/local-deny.txt" &
+import socket, time
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+sock.bind(("eth0", 0))
+sock.settimeout(0.25)
+until = time.monotonic() + 4
+while time.monotonic() < until:
+    try:
+        frame = sock.recv(65535)
+    except socket.timeout:
+        continue
+    if len(frame) > 34 and frame[12:14] == b'\x08\x00' and frame[23] == 1:
+        offset = 14 + (frame[14] & 15) * 4
+        if len(frame) > offset and frame[offset] == 8:
+            print("leaked echo request")
+            raise SystemExit(1)
+print("blocked before guest delivery")
+PY_PACKET
+  local capture=$!
+  sleep 0.2
+  nse vm ping -c2 -W1 192.168.100.12 >/dev/null 2>&1 || true
+  if wait "$capture"; then
+    ok "$1 blocks colocated traffic before it reaches the guest"
+  else
+    bad "$1 let colocated traffic reach the guest"
+  fi
+}
+
 main() {
   require_root
   require_bin
@@ -264,34 +295,28 @@ PYARP
     bad "colocated reverse path failed"
   fi
 
-  orch add-security-group --name local-deny --default-action drop --drop-icmp true >/dev/null
+  # Two groups that refuse unsolicited traffic into the guest: by the default
+  # action alone, and by the inbound default with the guest's own connections
+  # left open. No ICMP switch: the default has to do it.
+  orch add-security-group --name local-deny --default-action drop >/dev/null
+  orch add-security-group --name local-outbound --egress-default-drop true \
+    --stateful true >/dev/null
+  # A flow that was admitted before the group was bound and keeps sending.
+  nse vm ping -i 0.2 -w 14 192.168.100.12 >/dev/null 2>&1 &
+  local old_flow=$!
+  settle 1
   orch bind-port --port "$local_port" --group local-deny >/dev/null
   settle 3
-  nse localvm python3 - <<'PY_PACKET' >"$WORKDIR/local-deny.txt" &
-import socket, time
-sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-sock.bind(("eth0", 0))
-sock.settimeout(0.25)
-until = time.monotonic() + 4
-while time.monotonic() < until:
-    try:
-        frame = sock.recv(65535)
-    except socket.timeout:
-        continue
-    if len(frame) > 34 and frame[12:14] == b'\x08\x00' and frame[23] == 1:
-        offset = 14 + (frame[14] & 15) * 4
-        if len(frame) > offset and frame[offset] == 8:
-            print("leaked echo request")
-            raise SystemExit(1)
-print("blocked before guest delivery")
-PY_PACKET
-  local deny_capture=$!
-  sleep 0.2
-  nse vm ping -c2 -W1 192.168.100.12 >/dev/null 2>&1 || true
-  if wait "$deny_capture"; then
-    ok "colocated traffic is blocked before reaching a denied destination"
+  denied_echo "a group with default action drop"
+  orch bind-port --port "$local_port" --group local-outbound >/dev/null
+  settle 3
+  denied_echo "a group with an inbound default drop"
+  kill "$old_flow" 2>/dev/null
+  wait "$old_flow" 2>/dev/null
+  if nse localvm ping -c3 -W2 192.168.100.10 >/dev/null 2>&1; then
+    ok "the guest's own connections still work under the inbound default drop"
   else
-    bad "colocated forwarding bypassed the destination policy"
+    bad "the inbound default drop also refuses answers to the guest"
   fi
 
   section "  migration — stale learned MACs must not keep delivery local"
