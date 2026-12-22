@@ -88,11 +88,11 @@ peer.sendall(str(size).encode())
 ' &
   _AGENTS+=("$!")
   sleep 1
-  seconds=$(nse pod timeout 20 python3 -c '
+  seconds=$(nse pod timeout 5 python3 -c '
 import socket, sys, time
 start = time.monotonic()
 peer = socket.create_connection((sys.argv[1], 7000), 5)
-peer.settimeout(20)
+peer.settimeout(5)
 size = 50_000_000
 peer.sendall(bytes(size))
 peer.shutdown(socket.SHUT_WR)
@@ -102,7 +102,7 @@ print(round(time.monotonic() - start, 1))
   if [ -n "$seconds" ]; then
     ok "50 MB over TCP from pod to pod in $seconds s"
   else
-    bad "50 MB over TCP from pod to pod do not arrive within 20 s"
+    bad "50 MB over TCP from pod to pod do not arrive within 5 s"
     tail -1 "$WORKDIR/tcp.err" | sed 's/^/    /' >&2
   fi
   nse host env CNI_COMMAND=DEL CNI_CONTAINERID=pod2 CNI_NETNS=/var/run/netns/pod2 \

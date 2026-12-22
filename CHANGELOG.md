@@ -32,7 +32,9 @@
   transfers ran at a few Mbit/s. In controller mode `velstra-cni` now makes the
   pod compute its checksums. The DaemonSet in `deploy/k8s` runs the agent with
   `--xdp-mode skb`, because in native mode pods did not reach each other at all.
-  Existing pods get the fix when they are created again.
+  This applies to the network card of the node as well, whose traffic gets
+  slower. Pull the new image, since the manifest keeps one that a node already
+  has, and create existing pods again.
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
   only grow, so a host that had started enough guests could no longer apply
