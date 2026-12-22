@@ -9,6 +9,7 @@ Choose the check that answers your question. Use a disposable Linux host for pri
 | Will the object load as Velstra Sentinel builds it? | `./tests/appliance-verifier.sh 6-12` | Sentinel's own verifier check accepts this tree, compiled with Sentinel's toolchain, in a 6.12 VM (Nix with flakes and `/dev/kvm`; `6-18` builds the appliance kernel). |
 | Does a policy affect traffic? | `sudo ./tests/e2e/run.sh fw_pass fw_icmp` | The namespace cases compare allowed traffic and the expected ICMP drop. |
 | Did both overlay endpoints process a frame? | `sudo ./tests/e2e/run.sh srv6_roundtrip` | Sender encapsulation and receiver decapsulation counters advance. |
+| Does a port's policy hold on every path into it? | `sudo ./tests/e2e/port-policy.sh` | The same probes arrive or are refused from the same host (bridged, routed, redirected) and from another host over each overlay. |
 | Does the CNI create a controller-managed port? | `sudo ./tests/e2e/cni-controller.sh` | CNI, the controller and the node agent agree on the allocated port and interface. |
 
 ## Run a focused dataplane check
@@ -46,6 +47,7 @@ Other integration fixtures target different layers:
 
 - [Controller-driven CNI](https://github.com/Velstra/fabric/blob/main/tests/e2e/cni-controller.sh) exercises allocation and attachment in a disposable namespace. The [Kubernetes guide](kubernetes.md) covers a cluster deployment.
 - [Live reconciliation](https://github.com/Velstra/fabric/blob/main/tests/e2e/reconcile.sh) exercises a policy update pushed by the controller to a running agent; install `bpftool` for its map checks.
+- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along every path into a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. `MODES` and `ENCAPS` narrow it.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.

@@ -43,9 +43,25 @@ flowchart LR
 | `[[network]]` | VNI, name, optional IPv4 allocation subnet and default action | On a port without a separate policy, the VNI supplies the default policy ID. |
 | `[[subnet]]` | ID, VNI, CIDR and optional gateway/pool bounds | Supports IPv4 and IPv6. Gateway and bounds must lie inside the prefix. |
 | `[[port]]` | Network, host, tap, optional IP, security group and ESI | Omitting the IP requests allocation; migrating a port preserves its assigned identity. Ports of several hosts with the same `esi` form one [EVPN Ethernet Segment](overlay.md#evpn-multihoming). |
-| `[[security_group]]` | Name, default action, optional statefulness and rules | Bind by name from the port. Rules can match a source prefix as well as protocol and port. |
+| `[[security_group]]` | Name, default action, optional statefulness and rules | Bind by name from the port. Rules can match a source prefix as well as protocol and port. See [which direction a default covers](#default-actions-of-a-tenant-port). |
 | `[[ip_vrf]]` | L3 VNI, anycast gateway MAC and member network VNIs | A network belongs to at most one VRF. Learned EVPN routes feed its routed context. |
 | `[[load_balancer]]` | VNI, VIP, TCP/UDP port and member ports | Refer to members by host/tap in TOML and port ID in the API. The VIP and members must belong to the intended network. |
+
+### Default actions of a tenant port
+
+A security group, or the network's own policy for a port without a group, decides traffic in both directions: what the guest sends and what is sent to it.
+
+| `default_action` | `egress_default_drop` | Unmatched traffic from the guest | Unmatched traffic into the guest |
+|---|---|---|---|
+| `pass` | `false` | passes | passes |
+| `pass` | `true` | passes | dropped |
+| `drop` or `reject` | either | refused | dropped |
+
+`egress_default_drop` is named after the hook: what leaves the tap enters the guest. Add `stateful = true` to let answers through a default drop. `drop_icmp = true` refuses ICMP in both directions. A rule without a `direction` applies both ways.
+
+The result does not depend on where the packet comes from: another port of the same host, a routed subnet or another host over the overlay. A port whose policy is not programmed yet receives nothing over the redirect paths. When a port is bound to another group, its connections are judged again by the new one.
+
+In a node's own `[[policy]]`, `default_action` covers only what an interface receives, because a firewall zone's default is about what the box accepts. There, `egress_default_drop` and `egress_drop_icmp` state the other direction.
 
 ## Northbound API
 

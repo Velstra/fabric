@@ -48,8 +48,9 @@ Each box is an XDP program, chained by tail call through `VELSTRA_PROGS`; TC egr
 
 1. The ingress interface selects a firewall policy and, for a tenant interface, a VNI. A security group can share a policy across several VNIs.
 2. A tenant IP packet goes through policy and forwarding. A matching IPv4 service can translate a VIP to a backend and record the reverse mapping for replies; both directions must reach hooks sharing those maps.
-3. Overlay lookups can hand a frame to a remote host. Protocol-specific shortcuts include [local ARP and Neighbor Discovery](overlay.md#local-neighbor-discovery).
-4. Traffic that requires a kernel route continues through the host networking stack. IPv4 fast-path forwarding, dual-stack packet filtering and SRv6 tenant transport have different coverage.
+3. A frame for a port of the same host is redirected into its tap by XDP, directly (`velstra_local`) or after decapsulation (`velstra_guest_delivery`, for IPv6 `velstra_guest_v6` and `velstra_guest_v6_state`). A redirect skips the tap's TC egress hook, so these stages apply that hook's policy themselves and refuse the frame when the port's policy is unknown. Everything the kernel delivers, bridged or routed, passes the TC hook.
+4. Overlay lookups can hand a frame to a remote host. Protocol-specific shortcuts include [local ARP and Neighbor Discovery](overlay.md#local-neighbor-discovery).
+5. Traffic that requires a kernel route continues through the host networking stack. IPv4 fast-path forwarding, dual-stack packet filtering and SRv6 tenant transport have different coverage.
 
 ## The map ABI
 
