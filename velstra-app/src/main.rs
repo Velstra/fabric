@@ -347,24 +347,38 @@ async fn run(args: RunArgs) -> Result<()> {
             domain: args.tls_domain.clone(),
         });
 
-    // Resolve the initial config. In controller mode, fetch it from the first
-    // reachable controller; the background watch loop (re)connects on its own.
-    let mut initial_controller = 0;
+    // Self-register this node as a VTEP host so the orchestrator can place ports
+    // on it (the agent side of the Kubernetes CNI flow). Before the first
+    // config, because the controller has none for a host it does not know.
+    if !args.orchestrators.is_empty() {
+        let spec = build_host_spec(&args)?;
+        info!("self-registering host {:?} (vtep {})", spec.id, spec.vtep);
+        tokio::spawn(register_host_loop(
+            args.orchestrators.clone(),
+            tls.clone(),
+            spec,
+        ));
+    }
+
+    // Resolve the initial config. In controller mode this waits until some
+    // controller has one for this node. Hooks a previous agent left attached
+    // stay in force meanwhile.
+    let mut feed = None;
     let initial = if !args.controllers.is_empty() {
         let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
         info!(
             "connecting to controller(s) {:?} as node {node_id:?}",
             args.controllers
         );
-        let (mut stream, index) =
-            controller_client::watch_any(&args.controllers, 0, &node_id, &tls).await?;
-        info!("got initial config from {}", args.controllers[index]);
-        initial_controller = index;
-        let first = stream
-            .message()
-            .await?
-            .ok_or_else(|| anyhow!("controller closed the stream before sending a config"))?;
-        velstra_config::runtime_from_proto(&first)?
+        let feed = feed.insert(ConfigFeed::new(
+            args.controllers.clone(),
+            node_id,
+            tls.clone(),
+        ));
+        tokio::select! {
+            first = feed.next() => velstra_config::runtime_from_proto(&first)?,
+            stop = shutdown_signal() => return stop,
+        }
     } else if let Some(path) = &args.config {
         velstra_config::load_file(path)?
     } else {
@@ -480,31 +494,10 @@ async fn run(args: RunArgs) -> Result<()> {
         tokio::spawn(config_attach_loop(firewall.clone(), args.xdp_mode));
     }
 
-    // Self-register this node as a VTEP host so the orchestrator can place ports
-    // on it (the agent side of the Kubernetes CNI flow).
-    if !args.orchestrators.is_empty() {
-        let spec = build_host_spec(&args)?;
-        info!("self-registering host {:?} (vtep {})", spec.id, spec.vtep);
-        tokio::spawn(register_host_loop(
-            args.orchestrators.clone(),
-            tls.clone(),
-            spec,
-        ));
-    }
-
     // In controller mode, apply pushed updates in the background — reconnecting
     // (and failing over to another controller) whenever the stream breaks.
-    if !args.controllers.is_empty() {
-        let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
-        tokio::spawn(watch_updates(
-            firewall.clone(),
-            ConfigFeed::new(
-                args.controllers.clone(),
-                node_id,
-                tls.clone(),
-                initial_controller,
-            ),
-        ));
+    if let Some(feed) = feed {
+        tokio::spawn(watch_updates(firewall.clone(), feed));
     }
 
     // B4b: local MAC learning → EVPN advertise. When a local Wren control socket
@@ -704,20 +697,10 @@ fn log_policy(label: &str, cfg: &RuntimeConfig) {
 /// reachable, so a controller outage never interrupts the data plane.
 async fn watch_updates(firewall: Arc<Mutex<Firewall>>, mut feed: ConfigFeed) {
     let mut backoff = Backoff::new();
-    let mut in_force = None;
     loop {
+        // Every reconnect repeats the config. `reconfigure` leaves the datapath
+        // alone if nothing has changed.
         let node_config = feed.next().await;
-        // Every reconnect repeats the config. Applying it closes the packet
-        // gate for a moment, on all nodes at once when a controller is lost.
-        // The version is counted per controller and says nothing here.
-        let content = velstra_proto::NodeConfig {
-            version: 0,
-            ..node_config.clone()
-        };
-        if in_force.as_ref() == Some(&content) {
-            info!("the controller's config is already in force");
-            continue;
-        }
         let cfg = match velstra_config::runtime_from_proto(&node_config) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -725,13 +708,10 @@ async fn watch_updates(firewall: Arc<Mutex<Firewall>>, mut feed: ConfigFeed) {
                 continue;
             }
         };
-        // A failed apply may leave parts of either config behind.
-        in_force = None;
         let applied = firewall.lock().await.reconfigure(&cfg);
         match applied {
             Ok(()) => {
                 backoff.reset();
-                in_force = Some(content);
                 log_policy(
                     &format!("applied controller update v{}", node_config.version),
                     &cfg,

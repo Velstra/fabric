@@ -6,15 +6,17 @@
 //! connection; this module leaves a dead one and asks the next controller.
 
 use std::{
-    hash::{BuildHasher, RandomState},
+    collections::hash_map::DefaultHasher,
+    hash::{BuildHasher, BuildHasherDefault, RandomState},
     time::Duration,
 };
 
 use log::{info, warn};
+use tokio::time::timeout;
 use tonic::Streaming;
-use velstra_proto::NodeConfig;
+use velstra_proto::{FabricMark, NodeConfig};
 
-use crate::controller_client::{TlsOptions, watch_any};
+use crate::controller_client::{CALL_TIMEOUT, TlsOptions, watch_any};
 
 /// Pauses between rounds in which no controller answered: doubled, capped.
 const BACKOFF_FLOOR: Duration = Duration::from_millis(500);
@@ -32,6 +34,8 @@ pub struct ConfigFeed {
     next: usize,
     stream: Option<Open>,
     backoff: Backoff,
+    /// The mark of the last config returned.
+    held: Option<FabricMark>,
 }
 
 struct Open {
@@ -43,49 +47,61 @@ struct Open {
 }
 
 impl ConfigFeed {
-    /// `first` is the index of the controller to ask first, normally the one
-    /// that served the initial config.
-    pub fn new(
-        endpoints: Vec<String>,
-        node_id: String,
-        tls: Option<TlsOptions>,
-        first: usize,
-    ) -> Self {
+    pub fn new(endpoints: Vec<String>, node_id: String, tls: Option<TlsOptions>) -> Self {
         Self {
-            endpoints,
+            endpoints: in_order_of(&node_id, endpoints),
             node_id,
             tls,
-            next: first,
+            next: 0,
             stream: None,
             backoff: Backoff::new(),
+            held: None,
         }
     }
 
     /// Wait for the next config. The first one after every (re)connect is
-    /// returned even if nothing changed. Waits for as long as no controller
-    /// answers; the caller's last config stays in force meanwhile.
+    /// returned even if nothing changed. Waits for as long as no controller has
+    /// one to give; the caller's last config stays in force meanwhile. A config
+    /// that would take the node back is never returned.
     pub async fn next(&mut self) -> NodeConfig {
         loop {
             let Some(open) = self.stream.as_mut() else {
                 self.connect().await;
                 continue;
             };
-            match open.messages.message().await {
-                Ok(Some(config)) => {
-                    self.backoff.reset();
-                    if open.version == Some(config.version) {
-                        continue; // the same config again
+            let useful = open.version.is_some();
+            // A live connection on which the first config does not arrive.
+            let patience = if useful { Duration::MAX } else { CALL_TIMEOUT };
+            let received = match timeout(patience, open.messages.message()).await {
+                Ok(received) => received.map_err(|status| status.to_string()),
+                Err(_) => Err("no config in time".into()),
+            };
+            match received {
+                Ok(Some(config)) if open.version == Some(config.version) => continue,
+                Ok(Some(config)) => match admit(&mut self.held, &config) {
+                    Ok(()) => {
+                        self.backoff.reset();
+                        open.version = Some(config.version);
+                        return config;
                     }
-                    open.version = Some(config.version);
-                    return config;
-                }
+                    Err(reason) => warn!(
+                        "not applying the config from {}, keeping the last one: {reason}",
+                        open.endpoint
+                    ),
+                },
                 Ok(None) => warn!("{} closed the config stream; reconnecting", open.endpoint),
                 Err(e) => warn!("lost controller {}: {e}; reconnecting", open.endpoint),
             }
             self.stream = None;
             // Ask this one again only after all others.
             self.next = (self.next + 1) % self.endpoints.len();
-            tokio::time::sleep(random_part(MOVE_SPREAD)).await;
+            // A connection that brought nothing is a failed attempt.
+            let pause = if useful {
+                random_part(MOVE_SPREAD)
+            } else {
+                self.backoff.next()
+            };
+            tokio::time::sleep(pause).await;
         }
     }
 
@@ -110,13 +126,49 @@ impl ConfigFeed {
             Err(e) => {
                 let pause = self.backoff.next();
                 warn!(
-                    "no controller reachable ({e:#}); retrying in {:.1}s, keeping the last config",
+                    "no controller has a config for this node ({e:#}); asking again in {:.1}s",
                     pause.as_secs_f32()
                 );
                 tokio::time::sleep(pause).await;
             }
         }
     }
+}
+
+/// Accept `config` in place of one with the mark `held`, or say why not.
+fn admit(held: &mut Option<FabricMark>, config: &NodeConfig) -> Result<(), String> {
+    // A controller of an earlier version sends this for every node it does not
+    // know, or does not know yet.
+    if config.is_without_content() && !config.intentionally_empty {
+        return Err("it is empty, and does not say that this is meant".into());
+    }
+    match (&held, &config.mark) {
+        (Some(held), Some(new)) if (new.epoch, new.index) < (held.epoch, held.index) => {
+            return Err(format!(
+                "it is older ({}/{}, this node has {}/{}). If the cluster was restored \
+                 from a backup, run `velstra-controller orch adopt-restored-state`",
+                new.epoch, new.index, held.epoch, held.index
+            ));
+        }
+        (Some(_), None) => {
+            return Err(
+                "it does not say how old it is. If this controller replaces a \
+                 cluster, or an upgrade was undone, restart this agent"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    *held = config.mark;
+    Ok(())
+}
+
+/// The controllers in an order that differs from node to node, so that the
+/// agents of a lost controller spread over all the others.
+fn in_order_of(node_id: &str, mut endpoints: Vec<String>) -> Vec<String> {
+    let hash = BuildHasherDefault::<DefaultHasher>::default();
+    endpoints.sort_by_cached_key(|endpoint| hash.hash_one((node_id, endpoint)));
+    endpoints
 }
 
 /// Doubling pauses, each shortened by up to half at random.
@@ -148,14 +200,118 @@ fn random_part(limit: Duration) -> Duration {
 mod tests {
     use std::time::Instant;
 
-    use tokio::time::timeout;
-
     use super::*;
-    use crate::controller_client::fake::Controller;
+    use crate::controller_client::fake::{Controller, config};
 
+    /// A feed that asks the controllers in the order given.
     fn feed(controllers: &[&Controller]) -> ConfigFeed {
-        let endpoints = controllers.iter().map(|c| c.url.clone()).collect();
-        ConfigFeed::new(endpoints, "node".into(), None, 0)
+        let endpoints: Vec<_> = controllers.iter().map(|c| c.url.clone()).collect();
+        let mut feed = ConfigFeed::new(endpoints.clone(), "node".into(), None);
+        feed.endpoints = endpoints;
+        feed
+    }
+
+    fn marked(version: u64, epoch: u64, index: u64) -> NodeConfig {
+        NodeConfig {
+            mark: Some(FabricMark { epoch, index }),
+            ..config(version)
+        }
+    }
+
+    async fn nothing_arrives(feed: &mut ConfigFeed) {
+        let received = timeout(Duration::from_secs(3), feed.next()).await;
+        assert!(received.is_err(), "applied {received:?}");
+    }
+
+    /// What a controller of an earlier version sends before it knows the node.
+    #[tokio::test]
+    async fn an_empty_config_is_never_applied_unless_it_is_meant() {
+        let controller = Controller::start(1).await;
+        controller.publish_config(NodeConfig::default());
+        let mut feed = feed(&[&controller]);
+        nothing_arrives(&mut feed).await;
+
+        controller.publish(2);
+        assert_eq!(feed.next().await.version, 2);
+        controller.publish_config(NodeConfig {
+            version: 3,
+            ..Default::default()
+        });
+        nothing_arrives(&mut feed).await;
+        controller.publish_config(NodeConfig {
+            version: 4,
+            intentionally_empty: true,
+            ..Default::default()
+        });
+        assert_eq!(feed.next().await.version, 4);
+    }
+
+    #[tokio::test]
+    async fn an_older_config_is_not_applied_and_another_controller_is_asked() {
+        let (first, second) = (Controller::start(1).await, Controller::start(1).await);
+        first.publish_config(marked(1, 0, 20));
+        second.publish_config(marked(7, 0, 19));
+        let mut feed = feed(&[&first, &second]);
+        assert_eq!(feed.next().await.version, 1);
+        first.silence();
+        let received = timeout(Duration::from_secs(20), feed.next()).await;
+        assert!(received.is_err(), "went back to {received:?}");
+        assert!(second.watches() >= 1);
+
+        // The other one has caught up; nothing else about its config changed.
+        second.publish_config(marked(7, 0, 20));
+        let caught_up = timeout(Duration::from_secs(30), feed.next()).await;
+        assert_eq!(caught_up.expect("stayed away").version, 7);
+    }
+
+    #[test]
+    fn only_an_operator_takes_a_node_back() {
+        let mut held = None;
+        for (config, accepted) in [
+            (config(1), true),        // a controller without marks
+            (marked(1, 0, 50), true), // the upgrade
+            (marked(1, 0, 50), true),
+            (marked(1, 0, 49), false),
+            (config(1), false),
+            (marked(1, 1_700_000_000, 3), true), // adopt-restored-state
+            (marked(1, 0, 60), false),
+            (marked(1, 1_700_000_000, 4), true),
+        ] {
+            let admitted = admit(&mut held, &config);
+            assert_eq!(admitted.is_ok(), accepted, "{:?} {admitted:?}", config.mark);
+        }
+    }
+
+    #[test]
+    fn nodes_ask_the_controllers_in_different_orders() {
+        let controllers = ["a", "b", "c"].map(|c| format!("http://{c}:50051"));
+        let orders: Vec<_> = (0..60)
+            .map(|n| in_order_of(&format!("n{n}"), controllers.to_vec()))
+            .collect();
+        assert_eq!(orders[0], in_order_of("n0", controllers.to_vec()));
+        for lost in &controllers {
+            for heir in controllers.iter().filter(|c| *c != lost) {
+                let moved = orders.iter().filter(|order| {
+                    let at = order.iter().position(|c| c == lost).unwrap();
+                    order[(at + 1) % order.len()] == *heir
+                });
+                assert!(moved.count() >= 10, "few nodes go from {lost} to {heir}");
+            }
+        }
+    }
+
+    /// A controller that ends every stream at once must not be asked in a loop.
+    #[tokio::test]
+    async fn a_controller_without_a_config_is_asked_ever_more_rarely() {
+        let controller = Controller::start(1).await;
+        controller.refuse(true);
+        let mut feed = feed(&[&controller]);
+        nothing_arrives(&mut feed).await;
+        let asked = controller.watches();
+        assert!((2..=6).contains(&asked), "asked {asked} times in 3 s");
+        controller.refuse(false);
+        let config = timeout(Duration::from_secs(8), feed.next()).await;
+        assert_eq!(config.expect("gave up").version, 1);
     }
 
     /// The case that kept agents on a controller without power: the connection

@@ -3,7 +3,7 @@
 
 use std::{future::Future, path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::time::timeout;
 use tonic::{
     Streaming,
@@ -19,8 +19,9 @@ use crate::firewall::Stats;
 
 /// Longest wait for a connection, TLS and HTTP/2 set-up included.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Longest wait for the answer to a call; for `WatchConfig`, for its start.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the answer to a call; for `WatchConfig`, for its start and
+/// again for the first config.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection on which nothing arrived for `KEEP_ALIVE_INTERVAL` is probed
 /// with an HTTP/2 ping and closed if the answer takes `KEEP_ALIVE_TIMEOUT`.
 /// The agent only reads from its config stream, so without the ping TCP never
@@ -95,7 +96,7 @@ pub async fn watch_any(
     node_id: &str,
     tls: &Option<TlsOptions>,
 ) -> Result<(Streaming<NodeConfig>, usize)> {
-    let mut last_err = None;
+    let mut refusals = Vec::new();
     for index in (0..endpoints.len()).map(|offset| (first + offset) % endpoints.len()) {
         let endpoint = &endpoints[index];
         let opened = async {
@@ -107,10 +108,13 @@ pub async fn watch_any(
         };
         match opened.await {
             Ok(stream) => return Ok((stream, index)),
-            Err(e) => last_err = Some(e),
+            Err(e) => refusals.push(format!("{e:#}")),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("no controller endpoints configured")))
+    if refusals.is_empty() {
+        bail!("no controller endpoints configured");
+    }
+    Err(anyhow!(refusals.join("; ")))
 }
 
 /// Register (or replace) this node's Host (VTEP) with the controller, trying

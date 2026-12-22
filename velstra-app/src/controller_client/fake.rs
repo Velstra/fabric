@@ -16,16 +16,26 @@ use tokio::{
     net::{TcpListener, TcpStream, tcp},
     sync::watch,
 };
-use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, transport::Server};
 use velstra_proto::{
     Ack, NodeConfig, NodeRequest, StatsReport,
     velstra_control_server::{VelstraControl, VelstraControlServer},
 };
 
+/// A config with some content.
+pub fn config(version: u64) -> NodeConfig {
+    NodeConfig {
+        version,
+        drop_icmp: true,
+        ..Default::default()
+    }
+}
+
 pub struct Controller {
     pub url: String,
-    version: watch::Sender<u64>,
+    config: watch::Sender<NodeConfig>,
+    refusing: watch::Sender<bool>,
     silent: watch::Sender<bool>,
     watches: Arc<AtomicUsize>,
     reports: Arc<AtomicUsize>,
@@ -34,11 +44,13 @@ pub struct Controller {
 impl Controller {
     /// Serve a config of `version`, reached through a relay.
     pub async fn start(version: u64) -> Self {
-        let (version, versions) = watch::channel(version);
+        let (config, configs) = watch::channel(config(version));
+        let (refusing, refusal) = watch::channel(false);
         let (silent, silence) = watch::channel(false);
         let (watches, reports) = (Arc::default(), Arc::default());
         let service = Service {
-            versions,
+            configs,
+            refusal,
             watches: Arc::clone(&watches),
             reports: Arc::clone(&reports),
         };
@@ -69,7 +81,8 @@ impl Controller {
         });
         Self {
             url,
-            version,
+            config,
+            refusing,
             silent,
             watches,
             reports,
@@ -77,7 +90,16 @@ impl Controller {
     }
 
     pub fn publish(&self, version: u64) {
-        self.version.send_replace(version);
+        self.publish_config(config(version));
+    }
+
+    pub fn publish_config(&self, config: NodeConfig) {
+        self.config.send_replace(config);
+    }
+
+    /// Open streams, but end them without a config.
+    pub fn refuse(&self, refuse: bool) {
+        self.refusing.send_replace(refuse);
     }
 
     /// Pass nothing on any more, and close nothing.
@@ -112,7 +134,8 @@ async fn pump(
 }
 
 struct Service {
-    versions: watch::Receiver<u64>,
+    configs: watch::Receiver<NodeConfig>,
+    refusal: watch::Receiver<bool>,
     watches: Arc<AtomicUsize>,
     reports: Arc<AtomicUsize>,
 }
@@ -130,23 +153,19 @@ impl VelstraControl for Service {
         _: Request<NodeRequest>,
     ) -> Result<Response<Self::WatchConfigStream>, Status> {
         self.watches.fetch_add(1, Ordering::SeqCst);
-        let mut versions = self.versions.clone();
-        versions.mark_changed();
+        let mut configs = self.configs.clone();
+        configs.mark_changed();
+        let refusing = *self.refusal.borrow();
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {
-            while versions.changed().await.is_ok() {
-                let version = *versions.borrow_and_update();
-                if sender.send(version).await.is_err() {
+            while !refusing && configs.changed().await.is_ok() {
+                let config = configs.borrow_and_update().clone();
+                if sender.send(Ok(config)).await.is_err() {
                     return;
                 }
             }
         });
-        let configs = ReceiverStream::new(receiver).map(|version| {
-            Ok(NodeConfig {
-                version,
-                ..Default::default()
-            })
-        });
+        let configs = ReceiverStream::new(receiver);
         Ok(Response::new(Box::pin(configs)))
     }
 
