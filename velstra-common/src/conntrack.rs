@@ -364,6 +364,21 @@ impl FirewallState {
         self.reply == 1 && self.classify(proto, control, now, timeouts) == 1
     }
 
+    /// Whether a live packet of this connection may enter a guest whose policy
+    /// drops unmatched inbound traffic: only if that guest takes part in it.
+    ///
+    /// State is kept per policy, and two ports of one host can share a policy.
+    /// The packet a guest sends its neighbour is then recorded when it leaves
+    /// the first port and found again at the second, so its mere presence says
+    /// nothing about what the second guest wants. Direction does: a packet in
+    /// the responder's direction answers a connection the receiver opened. UDP
+    /// has no opener once both sides have sent, so there a packet the receiver
+    /// sent on the same tuple counts as well.
+    #[inline(always)]
+    pub fn receiver_takes_part(&self, proto: u8) -> bool {
+        self.reply == 1 || (proto == ip_proto::UDP && self.phase == Self::ESTABLISHED)
+    }
+
     /// Validate a protocol transition without materializing a second full
     /// state. eBPF uses this scalar result with map-backed working state.
     #[inline(always)]
@@ -735,6 +750,36 @@ mod tests {
             assert!(state.expired(proto, end, custom));
             assert!(!state.expired(proto, 99, custom));
         }
+    }
+
+    #[test]
+    fn a_connection_enters_a_guest_only_if_that_guest_takes_part_in_it() {
+        for (proto, opener) in [
+            (ip_proto::TCP, tcp_flags::SYN),
+            (ip_proto::UDP, 0),
+            (ip_proto::ICMP, 8),
+            (58, 128),
+        ] {
+            let sent = FirewallState::new(proto, opener, 1).unwrap();
+            assert!(!sent.receiver_takes_part(proto), "{proto}: the opener");
+            assert!(
+                sent.reverse().receiver_takes_part(proto),
+                "{proto}: the answer"
+            );
+        }
+        // TCP: progress of the handshake does not turn the opener's direction
+        // into an answer.
+        let tcp = FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 0);
+        assert!(!tcp.receiver_takes_part(ip_proto::TCP));
+        // UDP: both peers send first. The second one's packet is recorded as
+        // the answer, and from then on both directions are wanted.
+        let first = FirewallState::new(ip_proto::UDP, 0, 1).unwrap();
+        let second = first.reverse().observe(ip_proto::UDP, 0, 2, T).unwrap();
+        assert!(second.receiver_takes_part(ip_proto::UDP));
+        assert!(second.reverse().receiver_takes_part(ip_proto::UDP));
+        // Repeating the first packet is not taking part.
+        let repeated = first.observe(ip_proto::UDP, 0, 2, T).unwrap();
+        assert!(!repeated.receiver_takes_part(ip_proto::UDP));
     }
 
     #[test]

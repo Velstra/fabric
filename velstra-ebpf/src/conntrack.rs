@@ -403,6 +403,26 @@ fn scratch_key4(key: &mut FirewallKey, flow: &FlowKey) {
 /// expiry still denies stale state; physical reclamation needs a writer fence.
 #[inline(never)]
 pub(super) fn ct_classify(key: &FirewallKey, control: u8) -> u8 {
+    classify(key, control, false)
+}
+
+/// A valid tracked packet that the guest it is about to enter never asked for.
+pub(super) const CT_NOT_ASKED_FOR: u8 = 3;
+
+/// [`ct_classify`] for a packet about to leave an interface: a tracked packet
+/// the receiving side takes no part in is [`CT_NOT_ASKED_FOR`] instead of 1. It
+/// is still valid, so a rule can admit it, but it cannot override an inbound
+/// default drop. See [`FirewallState::receiver_takes_part`].
+///
+/// A router-NAT identity stays 1: a configured forward created it, and that is
+/// the permission.
+#[inline(never)]
+pub(super) fn ct_classify_egress(key: &FirewallKey, control: u8) -> u8 {
+    classify(key, control, true)
+}
+
+#[inline(always)]
+fn classify(key: &FirewallKey, control: u8, egress: bool) -> u8 {
     let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
         // DP-37: scans and malformed flag combinations never belong to a
         // connection. Port zero marks a non-first fragment (no TCP header).
@@ -418,9 +438,16 @@ pub(super) fn ct_classify(key: &FirewallKey, control: u8) -> u8 {
     };
     let now = unsafe { bpf_ktime_get_ns() };
     let timeouts = timeouts();
-    let verdict = state.classify(key.proto, control, now, timeouts);
+    let mut verdict = state.classify(key.proto, control, now, timeouts);
     if verdict == 1 && key.proto == ip_proto::TCP && control & tcp_flags::RST != 0 {
-        return reset_verdict(state, control);
+        verdict = reset_verdict(state, control);
+    }
+    if egress
+        && verdict == 1
+        && key.policy != ROUTER_NAT_POLICY
+        && !state.receiver_takes_part(key.proto)
+    {
+        return CT_NOT_ASKED_FOR;
     }
     verdict
 }

@@ -79,9 +79,9 @@ mod segment;
 mod telemetry;
 use aya_log_ebpf::info;
 use conntrack::{
-    ct_classify, ct_control, ct_cookie_admitted, ct_is_answer, ct_is_routed_reply, ct_key4,
-    ct_key6, ct_record, ct_record_wire4, ct_router_normalize, ct_router_open, ct_seed_reply,
-    ct_synproxy_acked, ct_verify_reset,
+    ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_is_answer,
+    ct_is_routed_reply, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
+    ct_router_open, ct_seed_reply, ct_synproxy_acked, ct_verify_reset,
 };
 use network_types::{
     eth::EthHdr,
@@ -1208,7 +1208,7 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
         && ip.frag_offset() == 0;
     let control = ct_control(ctx.data(), ctx.data_end(), EthHdr::LEN + ihl, proto);
     let ct = if stateful {
-        ct_classify(key, control)
+        ct_classify_egress(key, control)
     } else {
         0
     };
@@ -1317,7 +1317,7 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
         s.proto,
     );
     let ct = if stateful {
-        ct_classify(key, control)
+        ct_classify_egress(key, control)
     } else {
         0
     };
@@ -2786,7 +2786,7 @@ fn try_egress_v4_state(ctx: &TcContext) -> Result<i32, ()> {
     ct_router_normalize(&mut fwkey);
     let control = ct_control(ctx.data(), ctx.data_end(), EthHdr::LEN + ihl_bytes, proto);
     let ct = if stateful {
-        ct_classify(&fwkey, control)
+        ct_classify_egress(&fwkey, control)
     } else {
         0
     };
@@ -5416,7 +5416,7 @@ fn egress_state_v6(
     let control = ct_control(data, end, decision.off as usize, fwkey.proto);
     let stateful = flags & V6_EGRESS_STATEFUL != 0;
     let ct = if stateful {
-        ct_classify(fwkey, control)
+        ct_classify_egress(fwkey, control)
     } else {
         0
     };
