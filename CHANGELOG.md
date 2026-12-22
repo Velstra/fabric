@@ -27,6 +27,25 @@
 
 ### Fixed
 
+- **An agent leaves a controller that goes silent.** A controller that lost its
+  power or its network resets no connection, and the agent only listens on its
+  config stream, so it stayed there for good. A guest created after the loss
+  had no network. The agent now probes the connection, gives it up after at
+  most 10 seconds without a sign of life, and asks the other controllers
+  before it asks that one again. Connection attempts and calls have deadlines,
+  and agents move at slightly different times. Statistics move to another
+  controller as well; before, they went only to the one that answered at start.
+- **A change of controller no longer interrupts traffic.** Every reconnect
+  applied the unchanged configuration again, which stops packets for a moment,
+  on every node at once. The agent now recognises a configuration that is
+  already in force.
+- **A controller drops nodes that went silent**, and a config stream's task ends
+  with its connection instead of at the next change.
+- **A controller whose network comes back rejoins its cluster at once.** The
+  leader kept using the old connection to it, on which TCP retries ever more
+  rarely: after an outage of a minute it took up to 48 seconds, now under 3.
+- **`velstra-controller admin` and `orch` give up on a silent controller**
+  instead of waiting for ever.
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
   only grow, so a host that had started enough guests could no longer apply

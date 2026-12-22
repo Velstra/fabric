@@ -16,6 +16,7 @@ mod btf;
 mod capacity;
 mod conntrack_sync;
 mod controller_client;
+mod controller_watch;
 mod dplog;
 mod firewall;
 mod flow_revocation;
@@ -50,6 +51,7 @@ use velstra_config::RuntimeConfig;
 
 use crate::{
     controller_client::Reporter,
+    controller_watch::{Backoff, ConfigFeed},
     firewall::{AttachMode, Firewall},
 };
 
@@ -347,21 +349,21 @@ async fn run(args: RunArgs) -> Result<()> {
 
     // Resolve the initial config. In controller mode, fetch it from the first
     // reachable controller; the background watch loop (re)connects on its own.
-    let mut initial_version = 0;
+    let mut initial_controller = 0;
     let initial = if !args.controllers.is_empty() {
         let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
         info!(
             "connecting to controller(s) {:?} as node {node_id:?}",
             args.controllers
         );
-        let (mut stream, endpoint) =
-            controller_client::watch_any(&args.controllers, &node_id, &tls).await?;
-        info!("got initial config from {endpoint}");
+        let (mut stream, index) =
+            controller_client::watch_any(&args.controllers, 0, &node_id, &tls).await?;
+        info!("got initial config from {}", args.controllers[index]);
+        initial_controller = index;
         let first = stream
             .message()
             .await?
             .ok_or_else(|| anyhow!("controller closed the stream before sending a config"))?;
-        initial_version = first.version;
         velstra_config::runtime_from_proto(&first)?
     } else if let Some(path) = &args.config {
         velstra_config::load_file(path)?
@@ -496,10 +498,12 @@ async fn run(args: RunArgs) -> Result<()> {
         let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
         tokio::spawn(watch_updates(
             firewall.clone(),
-            args.controllers.clone(),
-            node_id,
-            tls.clone(),
-            initial_version,
+            ConfigFeed::new(
+                args.controllers.clone(),
+                node_id,
+                tls.clone(),
+                initial_controller,
+            ),
         ));
     }
 
@@ -657,9 +661,11 @@ async fn run(args: RunArgs) -> Result<()> {
     // In controller mode, also report statistics back periodically.
     let reporter = if !args.controllers.is_empty() && args.stats_interval > 0 {
         let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
-        Reporter::connect_any(&args.controllers, node_id, &tls)
-            .await
-            .ok()
+        Some(Reporter::new(
+            args.controllers.clone(),
+            node_id,
+            tls.clone(),
+        ))
     } else {
         None
     };
@@ -693,92 +699,54 @@ fn log_policy(label: &str, cfg: &RuntimeConfig) {
     );
 }
 
-/// Background task: re-apply each config the controller pushes, reconnecting to
-/// any reachable controller whenever the stream breaks. The agent keeps running
-/// on its last-applied config the whole time a controller is unreachable, so a
-/// controller outage never interrupts the data plane.
-async fn watch_updates(
-    firewall: Arc<Mutex<Firewall>>,
-    endpoints: Vec<String>,
-    node_id: String,
-    tls: Option<controller_client::TlsOptions>,
-    mut last_version: u64,
-) {
-    // Backoff between reconnect attempts, capped — reset to the floor on success.
-    const BACKOFF_FLOOR: Duration = Duration::from_millis(500);
-    const BACKOFF_CEIL: Duration = Duration::from_secs(10);
-    let mut backoff = BACKOFF_FLOOR;
-
+/// Background task: re-apply each config the controllers push. The agent keeps
+/// running on its last-applied config the whole time no controller is
+/// reachable, so a controller outage never interrupts the data plane.
+async fn watch_updates(firewall: Arc<Mutex<Firewall>>, mut feed: ConfigFeed) {
+    let mut backoff = Backoff::new();
+    let mut in_force = None;
     loop {
-        let mut stream = match controller_client::watch_any(&endpoints, &node_id, &tls).await {
-            Ok((stream, endpoint)) => {
-                info!("watching config from {endpoint}");
-                stream
-            }
+        let node_config = feed.next().await;
+        // Every reconnect repeats the config. Applying it closes the packet
+        // gate for a moment, on all nodes at once when a controller is lost.
+        // The version is counted per controller and says nothing here.
+        let content = velstra_proto::NodeConfig {
+            version: 0,
+            ..node_config.clone()
+        };
+        if in_force.as_ref() == Some(&content) {
+            info!("the controller's config is already in force");
+            continue;
+        }
+        let cfg = match velstra_config::runtime_from_proto(&node_config) {
+            Ok(cfg) => cfg,
             Err(e) => {
-                warn!(
-                    "no controller reachable ({e:#}); retrying in {}s, keeping the last config",
-                    backoff.as_secs_f32()
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(BACKOFF_CEIL);
+                warn!("controller sent an invalid config: {e:#}");
                 continue;
             }
         };
-
-        // Version numbers are per-controller, so they are not comparable across
-        // a failover. Always apply the first config after a (re)connect — even if
-        // its version collides with the last one we saw from another controller —
-        // and only use the dedup to skip identical re-sends on the same stream.
-        // `reconfigure` is idempotent, so a redundant apply is harmless.
-        let mut fresh_connection = true;
-
-        // Drain this stream until it breaks, then loop to reconnect/fail over.
-        loop {
-            match stream.message().await {
-                Ok(Some(node_config)) => {
-                    if !fresh_connection && node_config.version == last_version {
-                        continue; // same config re-sent on this stream; nothing to do
-                    }
-                    match velstra_config::runtime_from_proto(&node_config) {
-                        Ok(cfg) => {
-                            let mut fw = firewall.lock().await;
-                            match fw.reconfigure(&cfg) {
-                                Ok(()) => {
-                                    drop(fw);
-                                    fresh_connection = false;
-                                    last_version = node_config.version;
-                                    backoff = BACKOFF_FLOOR;
-                                    log_policy(
-                                        &format!("applied controller update v{last_version}"),
-                                        &cfg,
-                                    );
-                                }
-                                Err(e) => {
-                                    drop(fw);
-                                    error!(
-                                        "failed to apply controller update: {e:#}; retrying in {}s",
-                                        backoff.as_secs_f32()
-                                    );
-                                    tokio::time::sleep(backoff).await;
-                                    backoff = (backoff * 2).min(BACKOFF_CEIL);
-                                    // Reconnect for the latest desired state, even if
-                                    // its version has not changed since this failure.
-                                    break;
-                                }
-                            }
-                        }
-                        Err(e) => warn!("controller sent an invalid config: {e:#}"),
-                    }
-                }
-                Ok(None) => {
-                    warn!("controller closed the config stream; reconnecting");
-                    break;
-                }
-                Err(e) => {
-                    warn!("controller config stream error: {e}; reconnecting");
-                    break;
-                }
+        // A failed apply may leave parts of either config behind.
+        in_force = None;
+        let applied = firewall.lock().await.reconfigure(&cfg);
+        match applied {
+            Ok(()) => {
+                backoff.reset();
+                in_force = Some(content);
+                log_policy(
+                    &format!("applied controller update v{}", node_config.version),
+                    &cfg,
+                );
+            }
+            Err(e) => {
+                let pause = backoff.next();
+                error!(
+                    "failed to apply controller update: {e:#}; retrying in {:.1}s",
+                    pause.as_secs_f32()
+                );
+                tokio::time::sleep(pause).await;
+                // Ask for the latest desired state, even if its version has
+                // not changed since this failure.
+                feed.restart();
             }
         }
     }

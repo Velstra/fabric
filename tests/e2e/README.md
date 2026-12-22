@@ -22,6 +22,9 @@ The suite covers firewall rules, egress filtering, routing, load balancing and
 overlay behavior. Routing/LB counter assertions do not prove a complete
 round trip; verify the backend application and the return path separately. See [packet verification](../../docs/TESTING.md).
 
+Controller failover has its own script, which also needs `ss` and takes about
+three minutes: `sudo ./tests/e2e/controller-failover.sh`.
+
 Shortest Path Bridging has its own script, which also needs a wren with SPB:
 `sudo WREN_BIN=/path/to/wren ./tests/e2e/spb.sh` (see [the handbook page](../../docs/spb.md)).
 

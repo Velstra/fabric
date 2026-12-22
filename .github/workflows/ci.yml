@@ -352,6 +352,8 @@ jobs:
         run: cargo build --release --locked
       - name: Run the end-to-end datapath suite
         run: sudo -E ./tests/e2e/run.sh
+      - name: Run the controller failover suite
+        run: sudo -E ./tests/e2e/controller-failover.sh
 
   # Keep GitHub release creation in the same dependency graph as container
   # publication. A separate tag workflow could publish before verification.

@@ -57,4 +57,8 @@ A route forwards in XDP only when its out-interface has nothing to do on the way
 
 Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints and configure `--tls-ca`, `--tls-cert` and `--tls-key`. The agent retains the last-applied config while reconnecting.
 
+The agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in the list, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
+
+A controller that still answers but is cut off from the other controllers is not left: it keeps serving the configuration it last saw.
+
 [Controller setup](quickstart.md) · [Mutual TLS in Kubernetes](kubernetes.md#mtls)

@@ -939,8 +939,13 @@ impl VelstraControl for ControlSvc {
                         break; // agent disconnected
                     }
                 }
-                if notify.changed().await.is_err() {
-                    break; // controller shutting down
+                tokio::select! {
+                    changed = notify.changed() => if changed.is_err() {
+                        break; // controller shutting down
+                    },
+                    // Without this, an agent that left would keep its task
+                    // until the next change.
+                    _ = tx.closed() => break,
                 }
             }
         });
@@ -2379,6 +2384,20 @@ fn rest_tls(args: &ServeArgs) -> Result<Option<Arc<rustls::ServerConfig>>> {
     )
 }
 
+/// A peer from which nothing arrived for this long is probed with an HTTP/2
+/// ping, and its connection is closed if no answer comes within the timeout. A
+/// config stream may be quiet for days, so without the probe a node that lost
+/// power would stay connected.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The base of every gRPC server of this process.
+fn grpc_server() -> Server {
+    Server::builder()
+        .http2_keepalive_interval(Some(KEEP_ALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(KEEP_ALIVE_TIMEOUT))
+}
+
 async fn serve(args: ServeArgs) -> Result<()> {
     if args.config_dir.is_none() && args.topology.is_none() && args.node_id.is_none() {
         bail!("provide --config-dir, --topology, or --node-id (cluster mode)");
@@ -2426,7 +2445,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         let svc = node.service();
         tokio::spawn(async move {
             info!("raft peer service listening on {raft_addr}");
-            let mut builder = Server::builder();
+            let mut builder = grpc_server();
             if let Some(tls) = server_tls {
                 match builder.tls_config(tls) {
                     Ok(b) => builder = b,
@@ -2561,7 +2580,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let admin_shared = shared.clone();
     tokio::spawn(async move {
         info!("admin/orchestrator API listening on {admin_addr}");
-        let mut builder = Server::builder();
+        let mut builder = grpc_server();
         if let Some(tls) = admin_tls {
             match builder.tls_config(tls) {
                 Ok(b) => builder = b,
@@ -2661,7 +2680,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .listen
         .parse()
         .with_context(|| format!("invalid listen address {:?}", args.listen))?;
-    let mut builder = Server::builder();
+    let mut builder = grpc_server();
     if let Some(tls) = server_tls(&args)? {
         builder = builder.tls_config(tls).context("configuring TLS")?;
     }
@@ -2707,10 +2726,18 @@ async fn shutdown_signal() {
     }
 }
 
+/// Longest wait of a command for its connection, TLS included.
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval and timeout of the probe while a command waits for its answer.
+const CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(5);
+
 /// Build a channel to the admin/orchestrator endpoint, with optional (m)TLS.
 async fn client_channel(endpoint: &str, tls: &ClientTls) -> Result<Channel> {
-    let mut ep: Endpoint =
-        Channel::from_shared(endpoint.to_string()).context("invalid endpoint")?;
+    // A controller that went silent must end the command, not hang it.
+    let mut ep: Endpoint = Channel::from_shared(endpoint.to_string())
+        .context("invalid endpoint")?
+        .http2_keep_alive_interval(CLIENT_KEEP_ALIVE)
+        .keep_alive_timeout(CLIENT_KEEP_ALIVE);
     if let Some(ca) = &tls.tls_ca {
         let ca = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
         let mut cfg = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca));
@@ -2725,8 +2752,9 @@ async fn client_channel(endpoint: &str, tls: &ClientTls) -> Result<Channel> {
         }
         ep = ep.tls_config(cfg).context("client TLS config")?;
     }
-    ep.connect()
+    tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, ep.connect())
         .await
+        .with_context(|| format!("connecting to {endpoint} timed out"))?
         .with_context(|| format!("connecting to {endpoint}"))
 }
 
