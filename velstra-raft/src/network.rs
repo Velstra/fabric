@@ -3,7 +3,7 @@
 //! client side (openraft calls it to reach peers); [`RaftServer`] is the server
 //! side (it hands incoming RPCs to the local [`Raft`]).
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use openraft::{
@@ -146,6 +146,14 @@ pub fn service(
 
 // --- Client side ------------------------------------------------------------
 
+/// Longest wait for a TCP connection to a peer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// openraft gives up on a call to a silent peer, but the cached connection
+/// stays, and TCP retries on it ever more rarely. The probe closes it, so a
+/// peer whose network comes back is reached over a new connection at once.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Creates a [`Network`] client per peer on demand. Carries the optional client
 /// TLS config so peer connections use the **same** TLS/mTLS as the agent/admin
 /// channels instead of plaintext (C5).
@@ -196,7 +204,12 @@ impl Network {
             // AppendEntries/Vote/InstallSnapshot can't be injected in the clear.
             let scheme = if self.tls.is_some() { "https" } else { "http" };
             let endpoint = format!("{scheme}://{}", self.addr);
-            let mut ep = Channel::from_shared(endpoint).map_err(unreachable)?;
+            let mut ep = Channel::from_shared(endpoint)
+                .map_err(unreachable)?
+                .connect_timeout(CONNECT_TIMEOUT)
+                .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+                .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+                .keep_alive_while_idle(true);
             if let Some(tls) = &self.tls {
                 ep = ep.tls_config(tls.clone()).map_err(unreachable)?;
             }
