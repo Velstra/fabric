@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
+use prost::Message;
 use tonic::{Code, transport::Channel};
 use velstra_proto::{
     NodeConfig, NodeRequest, SetConfigRequest, velstra_admin_client::VelstraAdminClient,
@@ -173,7 +175,7 @@ async fn an_override_that_cannot_be_kept_is_refused() {
 /// Agents keep what they have while no controller answers. One that forgot an
 /// override would give them a weaker configuration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_file_keeps_the_controller_from_starting() {
+async fn a_file_that_is_not_right_keeps_the_controller_from_starting() {
     let mut controller = Controller::new("damaged");
     controller.start();
     controller.quarantine("a").await.unwrap();
@@ -181,7 +183,31 @@ async fn a_damaged_file_keeps_the_controller_from_starting() {
     let file = std::fs::read_dir(&controller.state).unwrap().next();
     let path = file.unwrap().unwrap().path();
     let text = std::fs::read_to_string(&path).unwrap();
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
     std::fs::write(&path, &text[..text.len() / 2]).unwrap();
     controller.start();
     assert!(!controller.ended().await.success());
+    // Another setting, number 1000, as a later version would have it.
+    let mut later = NodeConfig {
+        drop_icmp: true,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    later.extend([0xc0, 0x3e, 1]);
+    let later = BASE64_STANDARD.encode(later);
+    let entry = format!("format = 1\n[overrides]\na = \"{later}\"\n");
+    std::fs::write(&path, entry).unwrap();
+    controller.start();
+    assert!(!controller.ended().await.success());
+
+    std::fs::write(&path, &text).unwrap();
+    set_mode(0o666);
+    controller.start();
+    assert!(!controller.ended().await.success());
+    set_mode(0o600);
+    controller.start();
+    assert!(controller.quarantined("a").await);
 }

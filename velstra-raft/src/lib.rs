@@ -294,6 +294,15 @@ impl RaftNode {
         Ok(known.answer)
     }
 
+    /// Whether this member, or as the leader itself, lacks settings that others
+    /// have, and would give agents a config without them. The next reports bring
+    /// them.
+    pub async fn lacks_settings(&self, confirmed: &Confirmed) -> bool {
+        let (settings, applied) = self.sm.settings().await;
+        settings::missed_a_change(&settings, applied, confirmed)
+            || (self.is_leader() && settings::lacks_some(&settings, &self.member.reports.recent()))
+    }
+
     /// As the leader, give every member the newest settings, and the cluster its
     /// random ID once all members can take it. Returns the members it waits for
     /// before it can give the ID.

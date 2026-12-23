@@ -188,6 +188,10 @@ async fn confirm(shared: &Shared, raft: &RaftNode, id_by: Instant) -> Option<Ins
     while asked.elapsed() < VALIDITY {
         let served = shared.state.read().await.mark;
         if let Some(mark) = served.filter(|mark| mark.index >= confirmed.index) {
+            if raft.lacks_settings(&confirmed).await {
+                log::debug!("this controller still lacks settings of the cluster");
+                return None;
+            }
             // It is this task that gives the ID, so it cannot wait for it here.
             return (mark.cluster != 0 || Instant::now() >= id_by).then_some(at);
         }

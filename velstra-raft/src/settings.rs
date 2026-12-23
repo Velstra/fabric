@@ -17,7 +17,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{ClusterRequest, NodeId};
+use crate::{
+    confirm::Confirmed,
+    store::{ClusterRequest, NodeId},
+};
 
 /// How long a member's report counts. It sends one every second.
 const REPORT_VALIDITY: Duration = Duration::from_secs(10);
@@ -169,6 +172,12 @@ pub(crate) fn restatement(
     (best != *own || reports().any(behind)).then_some(best)
 }
 
+/// Whether the settings of a member are older than the leader's, although it has
+/// applied what the leader had: it ran an earlier version when they changed.
+pub(crate) fn missed_a_change(own: &Settings, applied: u64, leader: &Confirmed) -> bool {
+    applied >= leader.index && own.changed < leader.changed
+}
+
 /// Whether some member knows settings that `own` lacks.
 pub(crate) fn lacks_some(own: &Settings, reports: &[Report]) -> bool {
     reports.iter().any(|report| report.changed > own.changed)
@@ -250,6 +259,22 @@ mod tests {
             restatement(&missed, 12, &[report(&knows, 12, false)], true, 9),
             None
         );
+    }
+
+    #[test]
+    fn a_member_knows_that_it_missed_a_change() {
+        let own = Settings::default();
+        let leader = Confirmed {
+            index: 12,
+            changed: 10,
+            ..Confirmed::default()
+        };
+        // It still has to apply it.
+        assert!(!missed_a_change(&own, 9, &leader));
+        assert!(missed_a_change(&own, 12, &leader));
+        let mut knows = own;
+        knows.changed = 10;
+        assert!(!missed_a_change(&knows, 12, &leader));
     }
 
     #[test]

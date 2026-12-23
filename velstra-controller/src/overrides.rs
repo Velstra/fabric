@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -49,6 +49,15 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
+        let metadata = std::fs::metadata(&path)?;
+        // Whoever owns the process owns its entry in /proc. A volume may give the
+        // group more rights than the file was created with.
+        ensure!(
+            metadata.mode() & 0o002 == 0
+                && metadata.uid() == std::fs::metadata("/proc/self")?.uid(),
+            "{} belongs to another user, or everyone can write it",
+            path.display()
+        );
         let read = || -> Result<_> {
             let saved: Saved = toml::from_str(&text)?;
             ensure!(saved.format == FORMAT, "its format is {}", saved.format);
@@ -56,6 +65,12 @@ impl Store {
             nodes
                 .map(|(node, text)| {
                     let config = decode(&text).with_context(|| format!("node {node:?}"))?;
+                    // Decoding drops what it does not know.
+                    ensure!(
+                        encode(&config) == text,
+                        "node {node:?}: a later version wrote it, with settings that this one \
+                         does not know"
+                    );
                     Ok((node, config))
                 })
                 .collect()
