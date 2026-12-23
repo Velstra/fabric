@@ -142,7 +142,8 @@ topology() {
   nse pph ip -6 neigh replace $D6 lladdr $DM dev tapd
   # A native XDP redirect into a veth needs NAPI on its far end, which GRO
   # turns on; a real tap has no such condition.
-  nse ppb ethtool -K eth0 gro on
+  for ns in ppa ppb ppd; do nse $ns ethtool -K eth0 gro on; done
+  nse ppu ethtool -K under0 gro on
 }
 
 # How tapb is attached to the host for the kernel's own forwarding.
