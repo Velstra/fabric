@@ -21,7 +21,9 @@ use tonic::{
 };
 
 use crate::{
-    confirm::{Confirmed, confirmed_by_leader},
+    Member,
+    confirm::Confirmed,
+    settings::Report,
     store::{NodeId, TypeConfig},
 };
 
@@ -36,6 +38,7 @@ use pb::{RaftMsg, raft_service_client::RaftServiceClient, raft_service_server::R
 /// them to the local Raft instance.
 pub struct RaftServer {
     raft: Raft<TypeConfig>,
+    member: Arc<Member>,
     /// The Common Names permitted to drive this node's Raft state (the other
     /// controllers). `None` disables the check — any peer the transport TLS already
     /// authenticated is accepted, matching the plaintext / single-CA deployments.
@@ -46,8 +49,16 @@ pub struct RaftServer {
 }
 
 impl RaftServer {
-    pub fn new(raft: Raft<TypeConfig>, allowed_cns: Option<Arc<HashSet<String>>>) -> Self {
-        Self { raft, allowed_cns }
+    pub(crate) fn new(
+        raft: Raft<TypeConfig>,
+        member: Arc<Member>,
+        allowed_cns: Option<Arc<HashSet<String>>>,
+    ) -> Self {
+        Self {
+            raft,
+            member,
+            allowed_cns,
+        }
     }
 
     /// Reject an RPC whose client-certificate CN is not on the allowlist. A `None`
@@ -135,8 +146,10 @@ impl RaftService for RaftServer {
 
     async fn confirm(&self, req: Request<RaftMsg>) -> Result<Response<RaftMsg>, Status> {
         self.authorize(&req)?;
-        let confirmed = confirmed_by_leader(&self.raft.metrics().borrow())
+        let report: Report = decode(&req.into_inner())?;
+        let confirmed = (self.member.confirmed_now(&self.raft).await)
             .map_err(|e| Status::unavailable(e.to_string()))?;
+        self.member.reports.add(report);
         encode(&confirmed)
     }
 }
@@ -147,11 +160,12 @@ pub type RaftServiceServer = pb::raft_service_server::RaftServiceServer<RaftServ
 /// Build the tonic service for a Raft instance, restricting incoming RPCs to the
 /// controller CNs in `allowed_cns` (or accepting any TLS-authenticated peer when
 /// `None`).
-pub fn service(
+pub(crate) fn service(
     raft: Raft<TypeConfig>,
+    member: Arc<Member>,
     allowed_cns: Option<Arc<HashSet<String>>>,
 ) -> RaftServiceServer {
-    RaftServiceServer::new(RaftServer::new(raft, allowed_cns))
+    RaftServiceServer::new(RaftServer::new(raft, member, allowed_cns))
 }
 
 // --- Client side ------------------------------------------------------------
@@ -241,12 +255,13 @@ impl Network {
     }
 
     /// Ask the peer, which must be the leader, for its confirmation.
-    pub(crate) async fn confirm(&mut self) -> Result<Confirmed> {
+    pub(crate) async fn confirm(&mut self, report: &Report) -> Result<Confirmed> {
+        let data = serde_json::to_vec(report)?;
         let mut client = self
             .client::<RaftError<NodeId>>()
             .await
             .map_err(|e| anyhow!("{e}"))?;
-        let reply = client.confirm(RaftMsg { data: Vec::new() }).await;
+        let reply = client.confirm(RaftMsg { data }).await;
         if reply.is_err() {
             self.channel = None;
         }

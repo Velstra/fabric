@@ -13,8 +13,8 @@ use std::{
 
 use tonic::{Code, Status, transport::Channel};
 use velstra_proto::{
-    AdoptRestoredStateRequest, FabricMark, HostSpec, NodeConfig, NodeRequest,
-    velstra_control_client::VelstraControlClient,
+    AdoptRestoredStateRequest, FabricMark, HostSpec, NodeConfig, NodeRequest, SetConfigRequest,
+    velstra_admin_client::VelstraAdminClient, velstra_control_client::VelstraControlClient,
     velstra_orchestrator_client::VelstraOrchestratorClient,
 };
 
@@ -103,16 +103,27 @@ impl Cluster {
         }
     }
 
+    /// Ask until the config is as `expected`.
+    async fn serves(&self, member: usize, expected: impl Fn(&NodeConfig) -> bool) {
+        let end = Instant::now() + PATIENCE;
+        while !expected(&self.served(member).await.0) {
+            assert!(
+                Instant::now() < end,
+                "member {member} serves something else"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Run a write on whichever member leads.
-    async fn write<F>(&self, write: impl Fn(VelstraOrchestratorClient<Channel>) -> F)
+    async fn write<F>(&self, write: impl Fn(Channel) -> F)
     where
         F: Future<Output = Result<(), Status>>,
     {
         let end = Instant::now() + PATIENCE;
         while Instant::now() < end {
             for member in 0..3 {
-                let client = VelstraOrchestratorClient::new(self.channel(6, member));
-                if write(client).await.is_ok() {
+                if write(self.channel(6, member)).await.is_ok() {
                     return;
                 }
             }
@@ -144,7 +155,8 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     cluster.start(2);
     cluster.start(0);
     cluster
-        .write(|mut client| async move {
+        .write(|channel| async move {
+            let mut client = VelstraOrchestratorClient::new(channel);
             let host = HostSpec {
                 id: "h1".into(),
                 vtep: "10.0.0.1".into(),
@@ -168,6 +180,39 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
             index: before.index.max(mark.index),
             ..mark
         };
+    }
+
+    // An override reaches every member, and stays when its member is lost.
+    let set = |drop_icmp: bool| {
+        move |channel| async move {
+            let config = drop_icmp.then(|| NodeConfig {
+                drop_icmp: true,
+                ..Default::default()
+            });
+            let (node_id, mut client) = ("h1".to_string(), VelstraAdminClient::new(channel));
+            match config {
+                Some(_) => {
+                    client
+                        .set_config(SetConfigRequest { node_id, config })
+                        .await
+                }
+                None => client.delete_config(NodeRequest { node_id }).await,
+            }
+            .map(drop)
+        }
+    };
+    cluster.write(set(true)).await;
+    for member in 0..3 {
+        cluster.serves(member, |config| config.drop_icmp).await;
+    }
+    cluster.kill(0);
+    cluster.start(0);
+    cluster.serves(0, |config| config.drop_icmp).await;
+    cluster.write(set(false)).await;
+    for member in 0..3 {
+        cluster
+            .serves(member, |config| config.overlay.is_some())
+            .await;
     }
 
     // The majority goes. The survivor ends its streams and stops answering.
@@ -212,7 +257,8 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     assert!(mark.index >= before.index, "{mark:?} after {before:?}");
 
     cluster
-        .write(|mut client| async move {
+        .write(|channel| async move {
+            let mut client = VelstraOrchestratorClient::new(channel);
             let request = AdoptRestoredStateRequest {};
             client.adopt_restored_state(request).await.map(drop)
         })

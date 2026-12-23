@@ -494,6 +494,7 @@ message ListNodesRequest {}
 
 message ListNodesResponse {
   repeated NodeSummary nodes = 1;
+  string cluster = 2;  // the ID and state of the cluster; empty without one
 }
 
 message NodeSummary {

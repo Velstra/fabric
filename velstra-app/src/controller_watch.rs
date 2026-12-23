@@ -188,6 +188,11 @@ fn admit(held: &mut Option<FabricMark>, config: &NodeConfig) -> Result<(), Strin
         }
         _ => {}
     }
+    let cluster_of = |mark: &Option<FabricMark>| mark.map_or(0, |mark| mark.cluster);
+    let cluster = cluster_of(&config.mark);
+    if cluster != 0 && cluster != cluster_of(held) {
+        info!("following cluster {} from now on", cluster_name(cluster));
+    }
     *held = config.mark;
     Ok(())
 }

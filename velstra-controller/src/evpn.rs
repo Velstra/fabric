@@ -754,6 +754,7 @@ async fn monitor_once(
     let (rd, _wr) = stream.into_split();
     let mut lines = BufReader::new(rd).lines();
 
+    let mut routes_known = false;
     sync.start_dump();
     while let Some(line) = purging(lines.next_line(), shared, sync).await? {
         let Some(ev) = parse_evpn_event(&line) else {
@@ -772,10 +773,15 @@ async fn monitor_once(
             if ends_dump {
                 log_snapshot(&live, sync.stale_len());
             }
+            // A Wren that has only just started knows no routes yet.
+            routes_known |= ends_dump && !live.keys().is_empty();
             changed
         };
         if changed {
             trigger_rederive(shared).await;
+        }
+        if routes_known {
+            shared.readiness.routes_are_known();
         }
     }
     if sync.abandon_dump() {

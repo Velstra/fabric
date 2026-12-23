@@ -16,6 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use log::{error, info};
+use prost::Message;
 use velstra_config::{FileConfig, file_config_to_proto};
 use velstra_proto::NodeConfig;
 
@@ -123,6 +124,18 @@ impl NodeFiles {
         };
         self.problems
             .extend(problem.map(|problem| (node.to_owned(), problem)));
+    }
+
+    /// A hash of what each node's file, or its last valid state, says. Equal
+    /// files have equal hashes on every controller.
+    pub fn hashes(&self) -> BTreeMap<String, u64> {
+        let configs = self.configs.iter().map(|(node, config)| {
+            let mut hasher = DefaultHasher::new();
+            config.encode_to_vec().hash(&mut hasher);
+            (node.clone(), hasher.finish())
+        });
+        let removed = self.removed.iter().map(|node| (node.clone(), 0));
+        configs.chain(removed).collect()
     }
 
     fn keep_all(&self, problem: &str) -> Self {

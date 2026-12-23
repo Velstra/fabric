@@ -33,13 +33,16 @@ reach_only() { # ids
 }
 discard() { find "$RAFT_DIRS/$1" -mindepth 1 -delete; }
 
+times_ready() { grep -c 'answering agents' "$WORKDIR/c3.log"; }
+ready_more_than() { [ "$(times_ready)" -gt "$1" ]; }
 restart_without_state() {
-  local _
+  local _ before
   for _ in 1 2 3 4 5; do
+    before=$(times_ready)
     controller_kill 3
     discard 3
     controller_start 3
-    sleep 4
+    wait_for 20 ready_more_than "$before" || bad "the controller did not catch up"
   done
 }
 only_the_old_state_is_left() {
@@ -87,8 +90,7 @@ cluster() {
     kinds | sed 's/^/       /'
     return
   fi
-  agent_waiting_start --controller "$(control 1)" --controller "$(control 2)" \
-    --controller "$(control 3)"
+  agent_of_the_cluster
   agent_waits "no controller"
   mkdir -p "$RAFT_DIRS"/{1,2,3}
   for id in 2 3 1; do controller_start "$id"; done
@@ -113,6 +115,14 @@ cluster() {
   reach_only "1 2 3"
   hold "the only controller left has an old state" 15 only_the_old_state_is_left
   hold "the others come back" 10 eval 'controller_start 1; controller_start 2'
+  # Without its file the agent cannot tell, so all depends on the controller.
+  agent_stop
+  only_the_old_state_is_left
+  agent_of_the_cluster
+  agent_waits "a new agent, and only a controller with an old state"
+  controller_start 1
+  controller_start 2
+  wait_for 20 live && wait_for 5 refused || bad "the agent does not follow the cluster"
   hold "all three restart at once" 10 restart_all
   if closed_network false && wait_for 20 answered; then
     ok "the agent still follows the cluster"
@@ -121,8 +131,13 @@ cluster() {
   fi
   closed_network true
   wait_for 20 refused || bad "the network was not tightened again"
+  overrides
+  local before after
+  before=$(last_entry 1)
   hold "all three restart at once without their state" 12 restart_all empty
-  hold "a new fabric knows only the host" 8 build_host
+  hold "a new fabric knows only the host, and has the longer history" 5 grow_the_log
+  after=$(last_entry 1)
+  [ "$after" -gt "$before" ] || bad "it has not: $after entries after $before"
   hold_policy "an operator makes agents accept it before it is complete" 8 adopt
   if connected; then
     bad "a guest's port is open although the fabric does not know it"
@@ -138,6 +153,44 @@ cluster() {
   fi
   agent_stop
   for id in 1 2 3; do controller_kill "$id"; done
+}
+agent_of_the_cluster() {
+  agent_waiting_start --controller "$(control 1)" --controller "$(control 2)" \
+    --controller "$(control 3)"
+}
+# More entries than the lost fabric had.
+grow_the_log() {
+  build_host
+  local _
+  for _ in $(seq 100); do
+    write_on "1 2 3" add-security-group --name spare --default-action drop >/dev/null
+  done
+}
+last_entry() {
+  nse ops "$CTL" admin --endpoint "$(admin "$1")" list | sed -n 's/^cluster .*entry \([0-9]*\),.*/\1/p'
+}
+
+# An operator closes a guest on one node, whatever the fabric says.
+overrides() {
+  local id leader=""
+  closed_network false
+  wait_for 20 answered || { bad "the group stays closed"; return; }
+  quarantine "1 2 3"
+  wait_for 10 refused || { bad "the override is not in force"; return; }
+  for id in 1 2 3; do
+    nse ops "$CTL" admin --endpoint "$(admin "$id")" list | grep -q "leader $id," && leader=$id
+  done
+  hold_policy "the controller that took an override dies" 15 controller_kill "$leader"
+  controller_start "$leader"
+  hold_policy "all three restart with an override" 12 restart_all
+  on_leader admin "1 2 3" delete --node n1 >/dev/null
+  if wait_for 20 answered; then
+    ok "without the override the fabric's policy is back"
+  else
+    bad "the override stays after it was deleted"
+  fi
+  closed_network true
+  wait_for 20 refused || bad "the network was not tightened again"
 }
 adopt() { write_on "1 2 3" adopt-restored-state >/dev/null; }
 controllers_answer() { nse ops "$CTL" orch --endpoint "$(admin 1)" list-ports >/dev/null 2>&1; }
@@ -166,6 +219,7 @@ policy = 8
 TOML
 }
 without_interfaces() { echo 'log = true' >"$WORKDIR/nodes/n1.toml"; }
+cut_off() { truncate -s 60 "$WORKDIR/nodes/n1.toml"; }
 typo() { echo 'default_action = oops' >"$WORKDIR/nodes/n1.toml"; }
 restart_without_directory() {
   mv "$WORKDIR/nodes" "$WORKDIR/unmounted"
@@ -188,6 +242,8 @@ files() {
   wait_for 20 live || { bad "agent start"; return; }
   wait_for 10 refused || { bad "the file's policy is not in force"; return; }
   hold "an error in the node's file" 5 typo
+  valid_file
+  hold "the node's file is cut off" 5 cut_off
   valid_file
   hold "the only node file is gone" 5 rm "$WORKDIR/nodes/n1.toml"
   valid_file

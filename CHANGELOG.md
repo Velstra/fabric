@@ -47,12 +47,20 @@
   a valid `--auto-policy` closes ports the configuration does not name, and
   `--guest-prefix` closes ports from the agent's start on. See [Ports without a
   policy](docs/agent.md#ports-without-a-policy).
+- **`admin set` and `admin delete` go to the leader of a cluster**, which keeps the
+  configuration on every member. It used to live in the memory of one
+  controller, and was gone when that one stopped.
 - **Upgrade the controllers before the agents**, and read [Upgrade from
   0.6](docs/agent.md#upgrade-from-06) first: guests on a node are not filtered
   while its agent is replaced this time.
 
 ### Fixed
 
+- **A restarted controller waits for the routes from Wren** before it answers
+  agents, for at most 30 seconds. They used to lose the learned routes meanwhile.
+- **Differences between controllers show up.** The leader warns if a node's file
+  is not the same on every member, and a controller warns if an agent asks for a
+  node that nothing names. `admin list` shows both, and the ID of the cluster.
 - **An agent killed during an update no longer locks the host out.** The next one
   applies the configuration on disk. Without one the uplink lets in what the
   host needs to get a configuration (`--recovery-tcp-port`).

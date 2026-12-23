@@ -244,7 +244,9 @@ async fn controller_serves_and_updates_config() {
     let nodes = admin.list_nodes(ListNodesRequest {}).await.unwrap();
     let problems = nodes.into_inner().nodes;
     let problems: Vec<_> = problems.iter().filter(|n| !n.problem.is_empty()).collect();
-    assert_eq!(problems.len(), 2, "{problems:?}");
+    // An agent has asked for "nope", which nothing names.
+    let nodes: Vec<_> = problems.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(nodes, ["node-a", "node-c", "nope"], "{problems:?}");
     let pushed = tokio::time::timeout(Duration::from_millis(200), stream.message()).await;
     assert!(pushed.is_err(), "the agent was sent {pushed:?}");
 

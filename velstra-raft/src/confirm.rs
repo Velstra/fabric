@@ -5,21 +5,38 @@
 //! majority last acknowledged it, and until then nobody else can have committed
 //! anything. A follower asks it.
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, hash_map::DefaultHasher},
+    hash::{BuildHasher, BuildHasherDefault},
+    time::Duration,
+};
 
 use anyhow::{Result, bail};
-use openraft::{BasicNode, RaftMetrics};
+use openraft::{BasicNode, Raft, RaftMetrics};
 use serde::{Deserialize, Serialize};
 
-use crate::store::NodeId;
+use crate::store::{NodeId, TypeConfig};
 
 /// "Everything committed up to `age_ms` ago has an index of at most `index`."
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Confirmed {
     /// Index of the last entry the leader has applied.
     pub index: u64,
     /// Time since a majority last acknowledged the leader.
     pub age_ms: u64,
+    /// What the leader has: see [`Settings`](crate::Settings).
+    #[serde(default)]
+    pub cluster: u64,
+    #[serde(default)]
+    pub changed: u64,
+    /// See [`hash_of`].
+    #[serde(default)]
+    pub files: u64,
+}
+
+/// A hash of the hashes of all node files.
+pub(crate) fn hash_of(files: &BTreeMap<String, u64>) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(files)
 }
 
 impl Confirmed {
@@ -28,8 +45,19 @@ impl Confirmed {
     }
 }
 
+/// The confirmation this node can give, if it leads.
+pub(crate) async fn confirmed_now(raft: &Raft<TypeConfig>) -> Result<Confirmed> {
+    // They were current when they were published. If this process was stopped
+    // since, the age in them is wrong, and only the next ones say so.
+    let mut metrics = raft.metrics();
+    metrics.borrow_and_update();
+    metrics.changed().await?;
+    let metrics = metrics.borrow().clone();
+    confirmed_by_leader(&metrics)
+}
+
 /// The confirmation the node with these metrics can give, if it leads.
-pub(crate) fn confirmed_by_leader(metrics: &RaftMetrics<NodeId, BasicNode>) -> Result<Confirmed> {
+fn confirmed_by_leader(metrics: &RaftMetrics<NodeId, BasicNode>) -> Result<Confirmed> {
     if let Err(fatal) = &metrics.running_state {
         bail!("raft has stopped: {fatal}");
     }
@@ -45,6 +73,7 @@ pub(crate) fn confirmed_by_leader(metrics: &RaftMetrics<NodeId, BasicNode>) -> R
         (Some(log), Some(age_ms)) => Ok(Confirmed {
             index: log.index,
             age_ms,
+            ..Confirmed::default()
         }),
         _ => bail!("the leader has just been elected"),
     }
@@ -71,6 +100,7 @@ mod tests {
         let expected = Confirmed {
             index: 9,
             age_ms: 120,
+            ..Confirmed::default()
         };
         assert_eq!(leader(3, Some((3, 9)), Some(120)).unwrap(), expected);
         assert!(leader(3, Some((2, 9)), Some(120)).is_err());

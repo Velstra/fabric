@@ -14,10 +14,10 @@
 //! [`Topology`]: velstra_orchestrator::Topology
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     hash::{BuildHasher, RandomState},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::Duration,
 };
 
@@ -30,15 +30,17 @@ use velstra_orchestrator::Topology;
 mod confirm;
 mod durable;
 pub mod network;
+mod settings;
 pub mod store;
 
 pub use confirm::Confirmed;
+pub use network::RaftServiceServer;
 use network::{Network, NetworkFactory};
-pub use network::{RaftServiceServer, service};
+use settings::{Report, Reports, restatement};
 pub use store::{
-    ClusterRequest, FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, Mark,
-    NetworkSpec, NodeId, PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse,
-    TypeConfig, apply,
+    Applied, ClusterRequest, FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec,
+    Mark, NetworkSpec, NodeId, PortRecord, SecurityGroupSpec, Settings, SubnetSpec, TopoRequest,
+    TopoResponse, TypeConfig, apply,
 };
 use store::{LogStore, StateMachineStore};
 
@@ -53,8 +55,42 @@ pub struct RaftNode {
     /// transport is CN-restricted (`None` accepts any TLS-authenticated peer).
     allowed_cns: Option<Arc<HashSet<String>>>,
     client_tls: Option<ClientTlsConfig>,
-    /// The connection over which [`RaftNode::confirm`] asks the leader.
-    leader: Mutex<Option<Network>>,
+    leader: Mutex<Leader>,
+    member: Arc<Member>,
+    /// Held while this node, as the leader, changes the settings.
+    settling: Mutex<()>,
+}
+
+/// How [`RaftNode::confirm`] asks the leader, and what it said last.
+#[derive(Default)]
+struct Leader {
+    connection: Option<Network>,
+    answer: Confirmed,
+}
+
+/// What the peer service needs to know beside the log.
+pub(crate) struct Member {
+    sm: StateMachineStore,
+    reports: Reports,
+    /// See [`RaftNode::confirm`].
+    files: std::sync::Mutex<BTreeMap<String, u64>>,
+}
+
+impl Member {
+    fn files(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn confirmed_now(&self, raft: &Raft<TypeConfig>) -> Result<Confirmed> {
+        let confirmed = confirm::confirmed_now(raft).await?;
+        let (settings, _) = self.sm.settings().await;
+        Ok(Confirmed {
+            cluster: settings.cluster,
+            changed: settings.changed,
+            files: confirm::hash_of(&self.files()),
+            ..confirmed
+        })
+    }
 }
 
 fn raft_config() -> Result<Arc<Config>> {
@@ -127,20 +163,31 @@ impl RaftNode {
             sm.clone(),
         )
         .await?;
+        let member = Arc::new(Member {
+            sm: sm.clone(),
+            reports: Reports::default(),
+            files: std::sync::Mutex::default(),
+        });
         Ok(Self {
             raft,
             sm,
             id,
             allowed_cns,
             client_tls,
-            leader: Mutex::new(None),
+            leader: Mutex::default(),
+            member,
+            settling: Mutex::default(),
         })
     }
 
     /// The gRPC service to mount on this node's raft listen address so peers can
     /// reach it. It enforces this node's CN allowlist (if any) on every RPC.
     pub fn service(&self) -> RaftServiceServer {
-        service(self.raft.clone(), self.allowed_cns.clone())
+        network::service(
+            self.raft.clone(),
+            self.member.clone(),
+            self.allowed_cns.clone(),
+        )
     }
 
     /// Initialise the cluster with `members` (`id -> raft address`). Run this on
@@ -195,50 +242,136 @@ impl RaftNode {
         self.sm.topology().await
     }
 
-    /// The current applied topology and the point in history it stands for.
-    pub async fn applied(&self) -> (Topology, Option<Mark>) {
+    /// Everything that was applied, taken at one moment.
+    pub async fn applied(&self) -> Applied {
         self.sm.applied().await
     }
 
     /// What was committed in the cluster, and how long ago a majority confirmed
     /// it. Fails without a leader. May wait as long as the network lets it.
-    pub async fn confirm(&self) -> Result<Confirmed> {
+    /// `files` has a hash of each node file in force here; the leader compares
+    /// them, see [`RaftNode::differing_files`].
+    pub async fn confirm(&self, files: BTreeMap<String, u64>) -> Result<Confirmed> {
         let metrics = self.raft.metrics().borrow().clone();
         let Some(leader) = metrics.current_leader else {
             bail!("no leader");
         };
+        let (settings, applied) = self.sm.settings().await;
+        let mut known = self.leader.lock().await;
+        let mut report = Report {
+            member: self.id,
+            applied,
+            cluster: settings.cluster,
+            changed: settings.changed,
+            settings: None,
+            files: None,
+        };
+        // The rest is sent only if the last answer gives a reason.
+        if known.answer.files != confirm::hash_of(&files) {
+            report.files = Some(files.clone());
+        }
+        *self.member.files() = files;
         if leader == self.id {
-            return confirm::confirmed_by_leader(&metrics);
+            return self.member.confirmed_now(&self.raft).await;
+        }
+        let answer = known.answer;
+        if (answer.changed, answer.cluster != 0) < (settings.changed, settings.cluster != 0) {
+            report.settings = Some(settings);
         }
         let node = metrics
             .membership_config
             .membership()
             .get_node(&leader)
             .ok_or_else(|| anyhow!("the leader is not a member"))?;
-        let mut connection = self.leader.lock().await;
-        if !connection
-            .as_ref()
-            .is_some_and(|known| known.leads_to(leader, node))
-        {
-            *connection = None;
+        let connection = match known.connection.take() {
+            Some(connection) if connection.leads_to(leader, node) => connection,
+            _ => Network::new(leader, node, self.client_tls.clone()),
+        };
+        known.answer = (known.connection.insert(connection))
+            .confirm(&report)
+            .await?;
+        Ok(known.answer)
+    }
+
+    /// As the leader, give every member the newest settings, and the cluster its
+    /// random ID once all members can take it. Returns the members it waits for
+    /// before it can give the ID.
+    pub async fn settle(&self) -> Result<Vec<NodeId>> {
+        if !self.is_leader() {
+            return Ok(Vec::new());
         }
-        connection
-            .get_or_insert_with(|| Network::new(leader, node, self.client_tls.clone()))
-            .confirm()
+        let _turn = self.settling.lock().await;
+        let (settings, applied) = self.sm.settings().await;
+        let reports = self.member.reports.recent();
+        let missing = self.members_without_report(&reports);
+        // The keys of a `RandomState` come from the operating system.
+        let id = RandomState::new().hash_one(self.id).max(1);
+        let complete = missing.is_empty();
+        if let Some(best) = restatement(&settings, applied, &reports, complete, id) {
+            self.propose(ClusterRequest::Restate(best).into()).await?;
+        }
+        Ok(if settings.cluster == 0 {
+            missing
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn members_without_report(&self, reports: &[Report]) -> Vec<NodeId> {
+        let metrics = self.raft.metrics().borrow().clone();
+        (metrics.membership_config.membership().voter_ids())
+            .filter(|id| *id != self.id && reports.iter().all(|report| report.member != *id))
+            .collect()
+    }
+
+    /// As the leader, set the config of `node` on every member, or let go of it
+    /// with `None`. The encoding of `config` is the caller's.
+    pub async fn set_override(&self, node: String, config: Option<String>) -> Result<TopoResponse> {
+        self.change_settings(|after| ClusterRequest::SetOverride {
+            node,
+            config,
+            after,
+        })
+        .await
+    }
+
+    /// As the leader, declare this cluster's state valid although agents have
+    /// applied a newer one. `epoch` is the wall clock in seconds.
+    pub async fn adopt_restored_state(&self, epoch: u64) -> Result<TopoResponse> {
+        self.change_settings(|after| ClusterRequest::AdoptRestoredState { epoch, after })
             .await
     }
 
-    /// Give the cluster its random ID if it has none and this node leads it. A
-    /// cluster formed anew, or by an earlier version, has none.
-    pub async fn identify(&self) -> Result<()> {
-        let unidentified = self.applied().await.1.is_some_and(|mark| mark.cluster == 0);
-        if unidentified && self.is_leader() {
-            // The keys of a `RandomState` come from the operating system.
-            let random = RandomState::new().hash_one(self.id);
-            let request = ClusterRequest::Identify { id: random.max(1) };
-            self.propose(request.into()).await?;
+    async fn change_settings(
+        &self,
+        request: impl FnOnce(u64) -> ClusterRequest,
+    ) -> Result<TopoResponse> {
+        let _turn = self.settling.lock().await;
+        let (settings, _) = self.sm.settings().await;
+        if settings::lacks_some(&settings, &self.member.reports.recent()) {
+            bail!("this controller is still collecting the cluster's settings; try again");
         }
-        Ok(())
+        self.propose(request(settings.changed).into()).await
+    }
+
+    /// As the leader, the nodes whose file is not the same on every controller
+    /// that has reported, and the controllers that differ from this one.
+    pub fn differing_files(&self) -> BTreeMap<String, Vec<NodeId>> {
+        let own = self.member.files().clone();
+        let mut differing = BTreeMap::<_, Vec<_>>::new();
+        for report in self.member.reports.recent() {
+            let Some(files) = &report.files else {
+                continue;
+            };
+            let nodes: BTreeSet<_> = own.keys().chain(files.keys()).collect();
+            for node in nodes {
+                if own.get(node) != files.get(node) {
+                    let members = differing.entry(node.clone()).or_default();
+                    members.push(report.member);
+                }
+            }
+        }
+        differing
     }
 
     /// Subscribe to "the applied topology changed" notifications.

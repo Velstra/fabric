@@ -132,6 +132,7 @@ A controller gives out a configuration only if it knows it to be current:
 
 - A node that no topology, file or override names gets the error `not found`, not an empty configuration.
 - A member of a cluster needs a leader, contact with the majority, and everything committed so far. It confirms this every second. Without a confirmation for 10 seconds it ends its config streams, and its agents ask the others.
+- A controller with `--wren-socket` waits after its start until Wren has sent routes, for at most 30 seconds. Otherwise its agents would lose the learned routes until then. If BGP is slower than that, routes are missing until it has converged.
 - A node file that cannot be used is not served. Its node keeps the last valid configuration, or gets an error if there never was one. The same holds for all nodes while the directory cannot be read. The controller logs an error, `velstra-controller admin list` shows the problem, and `GET /v1/nodes` counts them in `problems`.
 
 In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.
@@ -144,13 +145,17 @@ removed = true
 
 Its agent then gets an empty configuration. Once `admin list` shows a new version for the node, the file may be deleted.
 
+A controller that has just started cannot know which files were there before. If an agent asks for a node that nothing names, the controller warns, and `admin list` shows the node.
+
+Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A configuration set with `admin set`, for example to close a guest at once, needs no copy. The cluster keeps it on every member until `admin delete`. Send both commands to the leader.
+
 The controller uses a file that is new or has changed only after it has read it twice alike, half a second apart. It cannot see that a file was cut off for good at the end of a line, so write files next to the directory and move them into it.
 
-During an upgrade, a controller of this version answers agents once the leader runs this version too.
+During an upgrade, a controller of this version answers agents once the leader runs this version too. See [Upgrade from 0.6](#upgrade-from-06).
 
 ### After restoring a cluster
 
-Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. It also refuses one from another cluster: a cluster gets a random ID when it is formed. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
+Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. It also refuses one from another cluster: a cluster gets a random ID when it is formed, or when the last of its members was upgraded. `admin list` shows the ID. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
 
 ```sh
 velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
@@ -158,14 +163,19 @@ velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
 
 Do not leave this out for a cluster restored from a backup. It has the ID of the old one, and its history grows with every change, so an agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete.
 
-All controllers must run a version that knows the ID. A controller of an earlier version drops it, and the cluster gets a new one after the next upgrade. After going back to such a version and forward again, check the fabric and run the command.
+A controller of an earlier version forgets the ID and the configurations set with `admin set`. When it is upgraded again, the leader gives it both back, as long as one member still knows them.
+
+An agent whose controller is outdated logs `ignoring the config from ... for N s now`, with the reason.
 
 An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. The information is on disk, so a restart does not change that. If you go back to such a version, stop each agent, run `velstra forget-configuration` and start it again. Guests' ports stay closed in between.
 
 ### Upgrade from 0.6
 
-Upgrade the controllers first, then the agents one node at a time. Add nodes only with the new agent.
+Upgrade the controllers first, one after the other, then the agents one node at a time. Add nodes only with the new agent.
 
+- Wait after each controller until its `admin list` shows the nodes and a leader. Upgrade a member that does not lead first.
+- The cluster has no ID until every controller was upgraded, so `admin list` says `without an ID`. Until then an agent compares only the length of the history, and could follow a cluster that was built anew. A controller that waits for the ID answers agents 10 seconds after its start. The warning `the cluster has no ID` names the controllers it waits for.
+- A configuration set with `admin set` reaches only the upgraded controllers at first, and the others once they are upgraded.
 - A running agent of 0.6 keeps its configuration while the controllers are replaced.
 - An agent of 0.6 that is not registered yet cannot start against a new controller. It asks for its configuration before it registers its host, and the new controller has none for it. The new agent registers first.
 - An agent of 0.6 takes its hooks with it when it stops, and with them the filters of its guests. Move the guests away or stop them before you replace the agent on a node.

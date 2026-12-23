@@ -34,12 +34,13 @@ controller_kill() { # id
 }
 
 # Run a write on whichever of the given controllers leads, for up to 40 s.
-write_on() { # "ids" args...
-  local ids=$1 id end=$((SECONDS + 40))
-  shift
+write_on() { on_leader orch "$@"; }
+on_leader() { # orch|admin "ids" args...
+  local api=$1 ids=$2 id end=$((SECONDS + 40))
+  shift 2
   while [ "$SECONDS" -lt "$end" ]; do
     for id in $ids; do
-      nse ops timeout 5 "$CTL" orch --endpoint "$(admin "$id")" "$@" 2>"$WORKDIR/write.err" \
+      nse ops timeout 5 "$CTL" "$api" --endpoint "$(admin "$id")" "$@" 2>"$WORKDIR/write.err" \
         && return 0
     done
     sleep 0.2

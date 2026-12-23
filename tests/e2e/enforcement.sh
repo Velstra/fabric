@@ -75,6 +75,28 @@ build_networks() {
   port "$OPEN" allowed 192.168.101.11
 }
 
+# Close the guest on the node, whatever the fabric says.
+quarantine() { # "controllers that may lead"
+  cat >"$WORKDIR/quarantine.toml" <<TOML
+[[policy]]
+id = 7
+default_action = "drop"
+drop_icmp = true
+[[policy]]
+id = 8
+[[interface]]
+name = "tap-refused"
+policy = 7
+[[interface]]
+name = "tap-allowed"
+policy = 8
+[[interface]]
+name = "tap-base"
+policy = 8
+TOML
+  on_leader admin "$1" set --node n1 --file "$WORKDIR/quarantine.toml" >/dev/null
+}
+
 answered() { nse refused ping -c1 -W1 192.168.100.1 >/dev/null 2>&1; }
 # Every kind of refused packet, a second long: "<proto> <address> <answers>".
 kinds() {

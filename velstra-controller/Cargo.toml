@@ -16,6 +16,7 @@ velstra-proto = { path = "../velstra-proto" }
 velstra-raft = { path = "../velstra-raft" }
 
 anyhow = { workspace = true, default-features = true }
+base64 = "0.23"
 clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 env_logger = { workspace = true }

@@ -27,6 +27,9 @@ needs `ss`) and `controller-state.sh` (also needs `python3`). `agent-restart.sh`
 kernel 6.6) restarts the agent, and `agent-start.sh` (the same) starts it under
 bad conditions. Each takes three to four minutes.
 
+`upgrade.sh` replaces an earlier version, whose binaries it takes from
+`VELSTRA_OLD_BIN` and `VELSTRA_OLD_CTL`.
+
 Shortest Path Bridging has its own script, which also needs a wren with SPB:
 `sudo WREN_BIN=/path/to/wren ./tests/e2e/spb.sh` (see [the handbook page](../../docs/spb.md)).
 

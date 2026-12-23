@@ -33,6 +33,8 @@ use velstra_orchestrator::{
     SubnetCidr, Topology,
 };
 
+pub use crate::settings::Settings;
+
 pub type NodeId = u64;
 
 openraft::declare_raft_types!(
@@ -165,15 +167,22 @@ pub struct FloatingIpRecord {
     pub assoc_fixed: Option<String>,
 }
 
-/// A request about the cluster itself rather than its fabric.
+/// A request about the cluster's [`Settings`] rather than its fabric. `after` is
+/// what [`Settings::changed`] was when the request was made.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClusterRequest {
-    /// Give the cluster its ID, unless it has one.
-    Identify { id: u64 },
     /// Declare the present state valid although agents have applied a newer one.
     /// `epoch` is the wall clock in seconds: a restored state does not know
     /// which epoch was reached before, and time has passed since.
-    AdoptRestoredState { epoch: u64 },
+    AdoptRestoredState { epoch: u64, after: u64 },
+    /// Set the config of a node, or let go of it with `None`.
+    SetOverride {
+        node: String,
+        config: Option<String>,
+        after: u64,
+    },
+    /// The newest settings, for members that lack some of them.
+    Restate(Settings),
 }
 
 impl From<ClusterRequest> for TopoRequest {
@@ -586,7 +595,7 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
         // handles it, and a single controller has no use for it.
         TopoRequest::RemoveHost {
             instead: Some(_), ..
-        } => bail!("only a cluster has a state to restore"),
+        } => bail!("only a cluster has settings"),
         TopoRequest::RemoveHost { id, instead: None } => {
             topo.remove_host(id)?;
             Ok(TopoResponse::ok())
@@ -710,7 +719,7 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
 }
 
 /// A point in the cluster's history, counted alike by every member.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark {
     /// The cluster this history belongs to, chosen at random when it was formed.
     /// Zero as long as it has none.
@@ -719,6 +728,15 @@ pub struct Mark {
     pub epoch: u64,
     /// Index of the last applied log entry.
     pub index: u64,
+}
+
+/// What a member has applied, taken at one moment.
+pub struct Applied {
+    pub topology: Topology,
+    /// See [`Settings::overrides`].
+    pub overrides: BTreeMap<String, String>,
+    /// The point in history all of it stands for, `None` before the first entry.
+    pub mark: Option<Mark>,
 }
 
 // --- Log store --------------------------------------------------------------
@@ -910,11 +928,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 #[derive(Serialize, Deserialize)]
 struct SnapshotPayload {
     fabric: velstra_orchestrator::FabricSnapshot,
-    /// See [`Mark`]. Both are absent from snapshots of older versions.
-    #[serde(default)]
-    cluster: u64,
-    #[serde(default)]
-    epoch: u64,
+    /// Absent from snapshots of older versions.
+    #[serde(flatten)]
+    settings: Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -951,39 +967,13 @@ pub fn load_snapshot(dir: &Path) -> Result<Option<StoredSnapshot>> {
     }
 }
 
+#[derive(Default)]
 struct SmInner {
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     topology: Topology,
-    cluster: u64,
-    epoch: u64,
+    settings: Settings,
     current_snapshot: Option<StoredSnapshot>,
-}
-
-impl SmInner {
-    fn apply(&mut self, request: ClusterRequest) {
-        match request {
-            // Two leaders in a row may both have found that there is none.
-            ClusterRequest::Identify { id } if self.cluster == 0 => self.cluster = id,
-            ClusterRequest::Identify { .. } => {}
-            ClusterRequest::AdoptRestoredState { epoch } => {
-                self.epoch = epoch.max(self.epoch.saturating_add(1));
-            }
-        }
-    }
-}
-
-impl Default for SmInner {
-    fn default() -> Self {
-        Self {
-            last_applied: None,
-            last_membership: StoredMembership::default(),
-            topology: Topology::new(),
-            cluster: 0,
-            epoch: 0,
-            current_snapshot: None,
-        }
-    }
 }
 
 /// The replicated state machine: the fabric topology. Cloneable (Arc-backed) so
@@ -1023,8 +1013,7 @@ impl StateMachineStore {
                     last_applied: s.meta.last_log_id,
                     last_membership: s.meta.last_membership.clone(),
                     topology: Topology::from_snapshot(&payload.fabric),
-                    cluster: payload.cluster,
-                    epoch: payload.epoch,
+                    settings: payload.settings,
                     current_snapshot: Some(s.clone()),
                 }
             }
@@ -1058,16 +1047,26 @@ impl StateMachineStore {
         self.inner.lock().await.topology.clone()
     }
 
-    /// The current applied topology and the point in history it stands for,
-    /// which is `None` before the first entry.
-    pub async fn applied(&self) -> (Topology, Option<Mark>) {
+    /// Everything that was applied.
+    pub async fn applied(&self) -> Applied {
         let inner = self.inner.lock().await;
         let mark = inner.last_applied.map(|log| Mark {
-            cluster: inner.cluster,
-            epoch: inner.epoch,
+            cluster: inner.settings.cluster,
+            epoch: inner.settings.epoch,
             index: log.index,
         });
-        (inner.topology.clone(), mark)
+        Applied {
+            topology: inner.topology.clone(),
+            overrides: inner.settings.overrides.clone(),
+            mark,
+        }
+    }
+
+    /// The current settings, and the index of the last applied entry.
+    pub(crate) async fn settings(&self) -> (Settings, u64) {
+        let inner = self.inner.lock().await;
+        let applied = inner.last_applied.map_or(0, |log| log.index);
+        (inner.settings.clone(), applied)
     }
 
     /// Subscribe to "the applied topology changed" notifications.
@@ -1090,8 +1089,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             let inner = self.inner.lock().await;
             let payload = SnapshotPayload {
                 fabric: inner.topology.to_snapshot(),
-                cluster: inner.cluster,
-                epoch: inner.epoch,
+                settings: inner.settings.clone(),
             };
             let data = serde_json::to_vec(&payload).map_err(io_err)?;
             (data, inner.last_applied, inner.last_membership.clone())
@@ -1146,10 +1144,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                     EntryPayload::Normal(TopoRequest::RemoveHost {
                         instead: Some(request),
                         ..
-                    }) => {
-                        inner.apply(request);
-                        TopoResponse::ok()
-                    }
+                    }) => match inner.settings.apply(request, entry.log_id.index) {
+                        Ok(()) => TopoResponse::ok(),
+                        Err(e) => TopoResponse::err(e),
+                    },
                     EntryPayload::Normal(ref req) => apply(&mut inner.topology, req),
                     EntryPayload::Membership(mem) => {
                         inner.last_membership = StoredMembership::new(Some(entry.log_id), mem);
@@ -1188,8 +1186,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         {
             let mut inner = self.inner.lock().await;
             inner.topology = Topology::from_snapshot(&payload.fabric);
-            inner.cluster = payload.cluster;
-            inner.epoch = payload.epoch;
+            inner.settings = payload.settings;
             inner.last_applied = meta.last_log_id;
             inner.last_membership = meta.last_membership.clone();
             inner.current_snapshot = Some(stored);
@@ -2027,13 +2024,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_adopted_state_stays_adopted_across_snapshots() {
+    async fn settings_survive_a_snapshot() {
         let entry = |index, request| Entry::<TypeConfig> {
             log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
             payload: EntryPayload::Normal(request),
         };
         let mut store = StateMachineStore::default();
-        assert_eq!(store.applied().await.1, None);
+        assert_eq!(store.applied().await.mark, None);
         let host = TopoRequest::AddHost(host_spec("h1", "10.0.0.1"));
         store.apply([entry(5, host)]).await.unwrap();
         let mark = |cluster, epoch, index| {
@@ -2043,19 +2040,30 @@ mod tests {
                 index,
             })
         };
-        assert_eq!(store.applied().await.1, mark(0, 0, 5));
+        assert_eq!(store.applied().await.mark, mark(0, 0, 5));
 
-        let identify = |id| ClusterRequest::Identify { id }.into();
-        store.apply([entry(3, identify(77))]).await.unwrap();
-        store.apply([entry(5, identify(78))]).await.unwrap();
-        assert_eq!(store.applied().await.1, mark(77, 0, 5));
+        let settings = Settings {
+            cluster: 77,
+            ..Settings::default()
+        };
+        let restate = ClusterRequest::Restate(settings).into();
+        store.apply([entry(5, restate)]).await.unwrap();
+        assert_eq!(store.applied().await.mark, mark(77, 0, 5));
 
-        let adopt = |epoch| ClusterRequest::AdoptRestoredState { epoch }.into();
-        store.apply([entry(6, adopt(100))]).await.unwrap();
-        assert_eq!(store.applied().await.1, mark(77, 100, 6));
-        // A clock that went back must not undo it.
-        store.apply([entry(7, adopt(50))]).await.unwrap();
-        assert_eq!(store.applied().await.1, mark(77, 101, 7));
+        let (epoch, after) = (100, 0);
+        let adopt = ClusterRequest::AdoptRestoredState { epoch, after }.into();
+        store.apply([entry(6, adopt)]).await.unwrap();
+        let set = |after| {
+            let request = ClusterRequest::SetOverride {
+                node: "h1".into(),
+                config: Some("config".into()),
+                after,
+            };
+            request.into()
+        };
+        let responses = store.apply([entry(7, set(6)), entry(8, set(6))]).await;
+        let ok: Vec<_> = responses.unwrap().iter().map(|r| r.ok).collect();
+        assert_eq!(ok, [true, false]);
 
         let snapshot = store.build_snapshot().await.unwrap();
         let mut other = StateMachineStore::default();
@@ -2063,9 +2071,10 @@ mod tests {
             .install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
             .unwrap();
-        let (topology, restored) = other.applied().await;
-        assert_eq!(restored, mark(77, 101, 7));
-        assert_eq!(topology.hosts().count(), 1);
+        let restored = other.applied().await;
+        assert_eq!(restored.mark, mark(77, 100, 8));
+        assert_eq!(restored.overrides["h1"], "config");
+        assert_eq!(restored.topology.hosts().count(), 1);
     }
 
     #[test]
@@ -2073,7 +2082,7 @@ mod tests {
         let fabric = Topology::new().to_snapshot();
         let old = serde_json::json!({ "fabric": fabric }).to_string();
         let payload: SnapshotPayload = serde_json::from_str(&old).unwrap();
-        assert_eq!((payload.cluster, payload.epoch), (0, 0));
+        assert_eq!(payload.settings, Settings::default());
     }
 
     /// A member that cannot read an entry of its log does not start.
@@ -2083,7 +2092,7 @@ mod tests {
         enum Earlier {
             RemoveHost { id: String },
         }
-        let request: TopoRequest = ClusterRequest::Identify { id: 7 }.into();
+        let request: TopoRequest = ClusterRequest::Restate(Settings::default()).into();
         let written = serde_json::to_string(&request).unwrap();
         let Earlier::RemoveHost { id } = serde_json::from_str(&written).unwrap();
         assert!(!Topology::new().remove_host(&id).unwrap());

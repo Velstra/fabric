@@ -39,9 +39,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Args, Parser, Subcommand};
-use log::{info, warn};
+use log::{error, info, warn};
 use node_files::NodeFiles;
+use prost::Message;
 use readiness::Readiness;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -585,6 +587,7 @@ enum AdminAction {
 struct State {
     files: NodeFiles,
     derived: HashMap<String, NodeConfig>,
+    /// Set by operators, in a cluster by way of its log.
     overrides: HashMap<String, NodeConfig>,
     served: HashMap<String, NodeConfig>,
     /// Nodes whose host or override someone deleted, or whose file says that they
@@ -594,17 +597,37 @@ struct State {
     /// The point in the cluster's history `derived` stands for; `None` without
     /// a cluster.
     mark: Option<velstra_raft::Mark>,
+    /// Nodes that an agent asked for and no source names.
+    unknown: BTreeSet<String>,
+    /// Nodes whose file is not the same on all controllers, and those that
+    /// differ from this one. Only a leader knows.
+    differing: BTreeMap<String, Vec<velstra_raft::NodeId>>,
 }
 
 impl State {
+    /// What an operator should know about `node`, if anything.
+    fn problem(&self, node: &str) -> Option<String> {
+        if let Some(problem) = self.files.problems.get(node) {
+            return Some(problem.clone());
+        }
+        if let Some(members) = self.differing.get(node) {
+            return Some(format!(
+                "its file is not the same on controller {members:?}"
+            ));
+        }
+        (self.unknown.contains(node) && !self.served.contains_key(node))
+            .then(|| UNKNOWN_NODE.to_string())
+    }
+
     fn summary(&self, node_id: &str) -> NodeSummary {
         let from_admin = self.overrides.contains_key(node_id);
-        let problem = self.files.problems.get(node_id).cloned();
         let source = if from_admin {
             "admin"
         } else if self.derived.contains_key(node_id) {
             "derived"
-        } else if self.files.configs.contains_key(node_id) || problem.is_some() {
+        } else if self.files.configs.contains_key(node_id)
+            || self.files.problems.contains_key(node_id)
+        {
             "file"
         } else {
             "default"
@@ -614,10 +637,16 @@ impl State {
             version: self.served.get(node_id).map_or(0, |config| config.version),
             from_admin,
             source: source.to_string(),
-            problem: problem.unwrap_or_default(),
+            problem: self.problem(node_id).unwrap_or_default(),
         }
     }
 }
+
+const UNKNOWN_NODE: &str = "its agent asks for a configuration, but no file, host or override \
+                            names it. If its file was deleted, put it back or write `removed = true` \
+                            into it";
+/// Agents that ask under ever new names must not fill the memory.
+const MAX_UNKNOWN: usize = 1024;
 
 struct Shared {
     state: RwLock<State>,
@@ -737,6 +766,17 @@ impl Shared {
         Ok(config)
     }
 
+    /// Note that the agent of `node`, which no source names, asks for it. That is
+    /// how a file shows up that was deleted while no controller was running.
+    async fn report_unknown(&self, node: &str) {
+        let mut state = self.state.write().await;
+        let is_new = !state.unknown.contains(node);
+        if is_new && state.unknown.len() < MAX_UNKNOWN {
+            warn!("node {node:?}: {UNKNOWN_NODE}");
+            state.unknown.insert(node.to_owned());
+        }
+    }
+
     /// Every node this controller serves or should serve, by name.
     async fn node_summaries(&self) -> Vec<NodeSummary> {
         let state = self.state.read().await;
@@ -746,8 +786,60 @@ impl Shared {
             .served
             .keys()
             .chain(state.files.problems.keys())
+            .chain(&state.unknown)
+            .chain(state.differing.keys())
             .collect();
         names.into_iter().map(|node| state.summary(node)).collect()
+    }
+
+    /// Set the config of `node` whatever its other sources say, or let go of it
+    /// with `None`. Returns whether it had one before. In a cluster every
+    /// controller does so, or none.
+    async fn set_override(&self, node: String, config: Option<NodeConfig>) -> Result<bool, Status> {
+        if let Some(raft) = &self.raft {
+            must_lead(raft)?;
+            // Without this a deletion right after the start might find nothing.
+            self.readiness.check().map_err(Status::unavailable)?;
+            let existed = raft.applied().await.overrides.contains_key(&node);
+            if config.is_some() || existed {
+                let config = config.as_ref().map(encode_override);
+                accepted(raft.set_override(node, config).await)?;
+            }
+            return Ok(existed);
+        }
+        let mut state = self.state.write().await;
+        let existed = match config {
+            Some(config) => state.overrides.insert(node, config).is_some(),
+            None => {
+                let existed = state.overrides.remove(&node).is_some();
+                if existed {
+                    state.emptied.insert(node);
+                }
+                existed
+            }
+        };
+        self.recompute(&mut state);
+        Ok(existed)
+    }
+
+    /// The state of the cluster in one line, for an operator.
+    async fn cluster_summary(&self) -> String {
+        let Some(raft) = &self.raft else {
+            return String::new();
+        };
+        let mark = self.state.read().await.mark.unwrap_or_default();
+        let id = match mark.cluster {
+            0 => "without an ID until every controller runs this version".to_string(),
+            id => format!("{id:016x}"),
+        };
+        let leader = match raft.current_leader() {
+            Some(leader) => format!("leader {leader}"),
+            None => "no leader".into(),
+        };
+        format!(
+            "{id}, epoch {}, entry {}, {leader}, asked controller {}",
+            mark.epoch, mark.index, raft.id
+        )
     }
 
     /// Make every config stream look at the state again.
@@ -797,6 +889,7 @@ impl Shared {
         // an empty config that says so. If that is not certain, the node is
         // unknown and its agent keeps what it has.
         state.emptied.retain(|node| !nodes.contains(node));
+        state.unknown.retain(|node| !nodes.contains(node));
         let stale: BTreeSet<String> = state
             .served
             .keys()
@@ -848,14 +941,15 @@ async fn derive(shared: &Shared, save_to: Option<&Path>) -> Result<()> {
     // fabric would derive. Same `(topology, learned)` inputs, computed under the
     // same read of each, so the gauge can never describe a topology the served
     // configs were not derived from.
-    let (derived, divergences, irb_gated, mark) = if let Some(raft) = &shared.raft {
+    let (derived, divergences, irb_gated, applied) = if let Some(raft) = &shared.raft {
         // Cluster mode: derive from the replicated, committed topology.
-        let (topo, mark) = raft.applied().await;
+        let applied = raft.applied().await;
+        let topo = &applied.topology;
         (
-            topology::derive_configs(&topo, Some(&evpn))?,
-            topology::srv6_divergences(&topo, &evpn),
-            topology::srv6_irb_gated_sids(&topo, &evpn),
-            mark,
+            topology::derive_configs(topo, Some(&evpn))?,
+            topology::srv6_divergences(topo, &evpn),
+            topology::srv6_irb_gated_sids(topo, &evpn),
+            Some(applied),
         )
     } else {
         let topo = shared.topology.read().await;
@@ -872,19 +966,60 @@ async fn derive(shared: &Shared, save_to: Option<&Path>) -> Result<()> {
     update_srv6_divergence(shared, divergences).await;
     update_srv6_irb_gated(shared, irb_gated).await;
     let mut state = shared.state.write().await;
-    state.mark = mark;
-    if state.derived != derived {
-        let removed = state
-            .derived
+    let overrides = match applied {
+        Some(applied) => {
+            let known_cluster = applied.mark.map_or(0, |mark| mark.cluster);
+            if state.mark.map_or(0, |mark| mark.cluster) != known_cluster {
+                info!("the cluster's ID is {known_cluster:016x}");
+                // Agents that have a configuration without it get it again.
+                shared.wake_watchers();
+            }
+            state.mark = applied.mark;
+            decode_overrides(&applied.overrides)
+        }
+        None => state.overrides.clone(),
+    };
+    if state.derived != derived || state.overrides != overrides {
+        let State {
+            derived: old_derived,
+            overrides: old_overrides,
+            emptied,
+            ..
+        } = &mut *state;
+        let gone = (old_derived
             .keys()
-            .filter(|node| !derived.contains_key(*node))
-            .cloned()
-            .collect::<Vec<_>>();
-        state.emptied.extend(removed);
+            .filter(|node| !derived.contains_key(*node)))
+        .chain(
+            old_overrides
+                .keys()
+                .filter(|node| !overrides.contains_key(*node)),
+        );
+        emptied.extend(gone.cloned());
         state.derived = derived;
+        state.overrides = overrides;
         shared.recompute(&mut state);
     }
     Ok(())
+}
+
+fn encode_override(config: &NodeConfig) -> String {
+    BASE64_STANDARD.encode(config.encode_to_vec())
+}
+
+fn decode_overrides(overrides: &BTreeMap<String, String>) -> HashMap<String, NodeConfig> {
+    let decode = |text: &String| -> Result<NodeConfig> {
+        Ok(NodeConfig::decode(&*BASE64_STANDARD.decode(text)?)?)
+    };
+    let mut configs = HashMap::new();
+    for (node, text) in overrides {
+        match decode(text) {
+            Ok(config) => {
+                configs.insert(node.clone(), config);
+            }
+            Err(e) => error!("node {node:?}: cannot read its override: {e:#}"),
+        }
+    }
+    configs
 }
 
 /// Fold a fresh divergence snapshot into `Shared`, announcing any newly-seen
@@ -988,14 +1123,22 @@ impl VelstraControl for ControlSvc {
         // Before the first look, so that no change falls in between.
         let mut notify = shared.notify.subscribe();
         // An agent that gets no config is told so at once and asks elsewhere.
-        let first = shared.config_for(&node).await.inspect_err(|status| {
-            info!("WatchConfig({node:?}) refused: {}", status.message());
-        })?;
+        let first = match shared.config_for(&node).await {
+            Ok(first) => first,
+            Err(status) => {
+                info!("WatchConfig({node:?}) refused: {}", status.message());
+                if status.code() == Code::NotFound {
+                    shared.report_unknown(&node).await;
+                }
+                return Err(status);
+            }
+        };
         info!("WatchConfig({node:?}) subscribed");
         let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            let mut last_sent = first.version;
+            let id_of = |config: &NodeConfig| (config.version, config.mark.map(|m| m.cluster));
+            let mut last_sent = id_of(&first);
             if tx.send(Ok(first)).await.is_err() {
                 return;
             }
@@ -1009,7 +1152,7 @@ impl VelstraControl for ControlSvc {
                     _ = tx.closed() => break,
                 }
                 let config = match shared.config_for(&node).await {
-                    Ok(config) if config.version == last_sent => continue,
+                    Ok(config) if id_of(&config) == last_sent => continue,
                     Ok(config) => config,
                     // Nobody knows better, so the agent may as well stay.
                     Err(status) if status.code() != Code::Unavailable => continue,
@@ -1019,7 +1162,7 @@ impl VelstraControl for ControlSvc {
                         break;
                     }
                 };
-                last_sent = config.version;
+                last_sent = id_of(&config);
                 if tx.send(Ok(config)).await.is_err() {
                     break; // agent disconnected
                 }
@@ -1098,9 +1241,7 @@ impl VelstraAdmin for AdminSvc {
             intentionally_empty: false,
             ..config
         };
-        let mut state = self.shared.state.write().await;
-        state.overrides.insert(req.node_id, config);
-        self.shared.recompute(&mut state);
+        self.shared.set_override(req.node_id, Some(config)).await?;
         Ok(Response::new(Ack { ok: true }))
     }
 
@@ -1111,12 +1252,7 @@ impl VelstraAdmin for AdminSvc {
             return Err(deny(&format!("delete config for node {node:?}")));
         }
         info!("admin DeleteConfig({node:?})");
-        let mut state = self.shared.state.write().await;
-        let existed = state.overrides.remove(&node).is_some();
-        if existed {
-            state.emptied.insert(node);
-            self.shared.recompute(&mut state);
-        }
+        let existed = self.shared.set_override(node, None).await?;
         Ok(Response::new(Ack { ok: existed }))
     }
 
@@ -1151,7 +1287,8 @@ impl VelstraAdmin for AdminSvc {
         _request: Request<ListNodesRequest>,
     ) -> Result<Response<ListNodesResponse>, Status> {
         let nodes = self.shared.node_summaries().await;
-        Ok(Response::new(ListNodesResponse { nodes }))
+        let cluster = self.shared.cluster_summary().await;
+        Ok(Response::new(ListNodesResponse { nodes, cluster }))
     }
 }
 
@@ -1461,6 +1598,26 @@ fn fip_record_to_info(r: velstra_raft::FloatingIpRecord) -> FloatingIpInfo {
     }
 }
 
+/// Writes go to the leader.
+fn must_lead(raft: &velstra_raft::RaftNode) -> Result<(), Status> {
+    if raft.is_leader() {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(format!(
+        "not the leader; current leader is node {:?} — send writes there",
+        raft.current_leader()
+    )))
+}
+
+/// Whether the cluster took a change of its settings.
+fn accepted(answer: Result<velstra_raft::TopoResponse>) -> Result<(), Status> {
+    let answer = answer.map_err(|e| Status::unavailable(format!("{e:#}")))?;
+    match answer.error {
+        Some(error) => Err(Status::aborted(error)),
+        None => Ok(()),
+    }
+}
+
 /// Apply a fabric mutation, in whichever mode the controller runs:
 /// - **cluster mode**: propose through Raft (leader only; a follower returns a
 ///   redirect to the current leader). The Raft apply-notification task re-derives.
@@ -1470,12 +1627,7 @@ async fn propose(
     req: velstra_raft::TopoRequest,
 ) -> Result<velstra_raft::TopoResponse, Status> {
     if let Some(raft) = &shared.raft {
-        if !raft.is_leader() {
-            return Err(Status::failed_precondition(format!(
-                "not the leader; current leader is node {:?} — send writes there",
-                raft.current_leader()
-            )));
-        }
+        must_lead(raft)?;
         raft.propose(req)
             .await
             .map_err(|e| Status::internal(e.to_string()))
@@ -1710,11 +1862,12 @@ impl VelstraOrchestrator for OrchestratorSvc {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Status::failed_precondition("this controller's clock is before 1970"))?
             .as_secs();
-        let request = velstra_raft::ClusterRequest::AdoptRestoredState { epoch };
-        let resp = propose(&self.shared, request.into()).await?;
-        if !resp.ok {
-            return Err(Status::failed_precondition(resp.error.unwrap_or_default()));
-        }
+        let Some(raft) = &self.shared.raft else {
+            let reason = "only a cluster has a state to restore";
+            return Err(Status::failed_precondition(reason));
+        };
+        must_lead(raft)?;
+        accepted(raft.adopt_restored_state(epoch).await)?;
         Ok(Response::new(Ack { ok: true }))
     }
 
@@ -2554,6 +2707,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
     };
 
     let shared = Arc::new(Shared::new(args.topology.clone(), raft.clone()));
+    if args.wren_socket.is_some() {
+        shared.readiness.wait_for_routes();
+    }
 
     // Single-controller mode: load the topology file (the persistent store).
     if raft.is_none()
@@ -2876,6 +3032,9 @@ async fn admin(args: AdminArgs) -> Result<()> {
         }
         AdminAction::List => {
             let resp = client.list_nodes(ListNodesRequest {}).await?.into_inner();
+            if !resp.cluster.is_empty() {
+                println!("cluster {}", resp.cluster);
+            }
             println!("{:<20} {:>8}  {:<8} problem", "node", "version", "source");
             for node in resp.nodes {
                 println!(
@@ -2983,7 +3142,11 @@ async fn orch(args: OrchArgs) -> Result<()> {
             client
                 .adopt_restored_state(AdoptRestoredStateRequest {})
                 .await?;
-            println!("agents now accept this cluster's state");
+            println!(
+                "Agents now accept this cluster's state, also where it is older than what they \
+                 have. Guests' ports that it does not name are closed. Until now agents ignored \
+                 it wherever it was older."
+            );
         }
         OrchAction::ListPorts => {
             let resp = client.list_ports(ListPortsRequest {}).await?.into_inner();
