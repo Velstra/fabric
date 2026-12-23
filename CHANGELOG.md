@@ -88,9 +88,9 @@
   with all its rules at once. A new port closes the packet gate once instead of
   twice. See [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
 - **A guest's port that cannot be filtered or closed is taken down** until it
-  can be. One that could not be closed kept the whole node from its new
-  configuration, and every further try stopped all its guests for seconds. It
-  stayed open, with an error in the log.
+  can be. One that could not be filtered stayed open, with an error in the log.
+  One that could not be closed kept the whole node from its new configuration,
+  and every further try stopped all its guests for seconds.
 - **A start that fails no longer leaves guests open.** Without persistence, they
   stayed so until a controller answered.
 - **`--auto-policy` applies to a port again after a configuration stops naming
