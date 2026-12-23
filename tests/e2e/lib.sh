@@ -97,9 +97,10 @@ agent_start() {
   _AGENTS+=("$pid")
   LAST_LOG="$log"
   LAST_PID="$pid"
-  # Wait until it reports live (or died).
+  # Wait until it reports live (or died). A loaded machine needs more than ten
+  # seconds for the verifier alone.
   local i
-  for i in $(seq 1 100); do
+  for i in $(seq 1 600); do
     if grep -q "Velstra is live" "$log" 2>/dev/null; then return 0; fi
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "  agent died on startup; log:" >&2
@@ -142,9 +143,14 @@ counter() {
 # Give the periodic stats dump time to land in the log.
 settle() { sleep "${1:-2}"; }
 
+# A counter that is still too low gets ten more seconds to reach the log.
 assert_ge() { # log name min msg
-  local v
-  v="$(counter "$1" "$2")"
+  local v i
+  for i in $(seq 1 20); do
+    v="$(counter "$1" "$2")"
+    [ "${v:-0}" -ge "$3" ] 2>/dev/null && break
+    sleep 0.5
+  done
   if [ "${v:-0}" -ge "$3" ] 2>/dev/null; then ok "$4 [$2=$v ≥ $3]"; else
     bad "$4 [$2=$v, expected ≥ $3]"
     _dump "$1"
