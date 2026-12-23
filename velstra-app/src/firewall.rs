@@ -1772,6 +1772,58 @@ impl Firewall {
         Ok(chosen)
     }
 
+    /// Which of `interfaces` are `present` but carry no hook yet.
+    fn unhooked_config_interfaces(
+        &self,
+        interfaces: &[ResolvedInterface],
+        present: &[String],
+    ) -> Vec<(String, PolicyId, u32)> {
+        let present: HashSet<&str> = present.iter().map(String::as_str).collect();
+        interfaces
+            .iter()
+            .filter(|i| present.contains(i.name.as_str()))
+            .filter(|i| !self.attached.iter().any(|(n, _)| n == &i.name))
+            .map(|i| (i.name.clone(), i.policy, i.vni))
+            .collect()
+    }
+
+    /// [`Self::attach_config_iface`] for each of `todo`; returns those that are
+    /// hooked now. One that fails is tried again at the next reconcile.
+    fn attach_config_interfaces(
+        &mut self,
+        todo: Vec<(String, PolicyId, u32)>,
+        mode: AttachMode,
+    ) -> Vec<String> {
+        let mut hooked = Vec::new();
+        for (name, policy, vni) in todo {
+            match self.attach_config_iface(&name, mode, policy, vni) {
+                Ok(chosen) => {
+                    if let Ok(index) = if_nametoindex(&name) {
+                        self.config_attached.insert(name.clone(), index);
+                    }
+                    log::info!(
+                        "attached config interface {name} -> policy {policy} vni {vni} ({chosen:?})"
+                    );
+                    hooked.push(name);
+                }
+                Err(e) => warn!("attaching config interface {name} failed: {e:#}"),
+            }
+        }
+        hooked
+    }
+
+    /// Take the hooks off interfaces a failed update had just hooked, so that
+    /// they are what they were before it.
+    fn detach_config_interfaces(&mut self, names: &[String]) {
+        for name in names {
+            self.egress_attached.remove(name);
+            self.xdp_links.remove(name);
+            self.config_attached.remove(name);
+            self.attached.retain(|(attached, _)| attached != name);
+            log::info!("{name}: the update that added it failed; hooks removed again");
+        }
+    }
+
     /// Reconcile the **config-named** interfaces against `present`: attach (and
     /// program the policy + VNI for) any that have appeared, and forget any whose
     /// netdev has since gone (its XDP link detached with it).
@@ -1793,8 +1845,6 @@ impl Firewall {
                 self.bum_attached.len(),
                 self.egress_attached.len(),
             );
-        let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
-
         // A guest can recreate a TAP under the same name between two polls.
         // Its old XDP and TC links vanished with the old ifindex, even though
         // a name-only inventory would still claim the interface is attached.
@@ -1850,30 +1900,9 @@ impl Firewall {
             log::info!("config interface {name} disappeared or changed ifindex");
         }
 
-        // Attach config interfaces that are present but not yet attached.
-        let todo: Vec<(String, PolicyId, u32)> = self
-            .applied
-            .interfaces
-            .iter()
-            .filter(|i| present_set.contains(i.name.as_str()))
-            .filter(|i| !self.attached.iter().any(|(n, _)| n == &i.name))
-            .map(|i| (i.name.clone(), i.policy, i.vni))
-            .collect();
+        let todo = self.unhooked_config_interfaces(&self.applied.interfaces, present);
         attachments_unchanged &= todo.is_empty();
-        for (name, policy, vni) in todo {
-            match self.attach_config_iface(&name, mode, policy, vni) {
-                Ok(chosen) => {
-                    if let Ok(index) = if_nametoindex(&name) {
-                        self.config_attached.insert(name.clone(), index);
-                    }
-                    changed = true;
-                    log::info!(
-                        "attached config interface {name} -> policy {policy} vni {vni} ({chosen:?})"
-                    );
-                }
-                Err(e) => warn!("attaching config interface {name} failed: {e:#}"),
-            }
-        }
+        changed |= !self.attach_config_interfaces(todo, mode).is_empty();
 
         if changed {
             if self
@@ -2395,6 +2424,24 @@ impl Firewall {
                     .context("configuration snapshot failed; firewall remains closed");
             }
         };
+        // An interface this configuration adds gets its ingress hook here, before
+        // any egress hook, so it is filtered from the moment the configuration is
+        // in force. Not before the gate closes: the hook would run without the
+        // policy and the port identity that are programmed below.
+        let hooked_now = if host_refresh {
+            Vec::new() // the reconcile that asked for this has just done it
+        } else {
+            kernel_interfaces().map_or_else(
+                |error| {
+                    warn!("listing interfaces to hook: {error:#}");
+                    Vec::new()
+                },
+                |present| {
+                    let todo = self.unhooked_config_interfaces(&merged.interfaces, &present);
+                    self.attach_config_interfaces(todo, self.attach_mode)
+                },
+            )
+        };
         let mut host_still_current = true;
         let update = (|| -> Result<HashSet<MappingKey>> {
             self.sync_egress_attachments(&merged)?;
@@ -2429,6 +2476,7 @@ impl Firewall {
         let retained_mappings = match update {
             Ok(retained) => retained,
             Err(error) => {
+                self.detach_config_interfaces(&hooked_now);
                 let rollback = (|| -> Result<()> {
                     self.sync_egress_attachments(&previous)?;
                     let previous_plan =
