@@ -39,6 +39,8 @@ stateDiagram-v2
 
 A stateful zone tracks a connection when a packet of it comes in and the rules admit it, or when one leaves through an interface of the zone. In the first case both directions pass from then on. In the second case only the answers do: a packet of the side that opened the connection, coming in through an interface of the zone, is judged by the rules like a new one. If they admit it, both directions pass.
 
+So a running connection that already leaves through an interface of the zone, and that the rules admit, keeps running when the link of its initiator is put into the same zone. One that this host itself opened over that link is different: until then nothing tracked it. Its UDP is tracked with the next packet it sends. Its TCP has no opening packet any more, so the answers are refused under `default_action = "drop"` unless a rule admits them, and the connection has to be opened again.
+
 Tracked connections that a high-availability peer sent, or that an older agent left behind, admit both directions.
 
 ### Connections a narrower policy refuses

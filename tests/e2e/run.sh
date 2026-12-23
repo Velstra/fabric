@@ -944,6 +944,222 @@ assert_zero_flow() { # flow that started after the hooks
   fi
 }
 
+# Connections that are open while the agent restarts with pinned hooks and while a
+# reload puts a link into the zone: nothing that is allowed may break. TCP here is
+# in the middle of a connection; there is no SYN to come.
+#
+# The topology is that of `late_ingress`. `rule` and `bulk` come from hl2 and a rule
+# accepts them; `none` comes from there too, and no rule does. `back` goes the other
+# way, and the rule is for that direction only; with NAT it is a port forward, whose
+# answers need a hook on the second link. `own` and `far` are the router's own, on
+# either link, and no rule names them. The TCP one on the second link ends when that
+# gets its zone: nothing has tracked it, and its answers are no beginning.
+#
+# With OLD_BIN, the agent is also replaced by that older one and back.
+scenario_running_connections() {
+  if ! have python3 || ! have bpftool; then
+    section "Connections that are open while the hooks change"
+    skip "python3 or bpftool missing; skipping"
+    return
+  fi
+  local plain=$BIN case
+  RUNNING_NEW=$BIN
+  mkdir -p "$WORKDIR/bpf"
+  running_binary "$plain"
+  BIN="$WORKDIR/pinning"
+  for case in routed nat; do
+    # One each: a namespace that is being deleted keeps its links for a while.
+    mount -t bpf bpf "$WORKDIR/bpf" || { bad "a bpffs to pin state in"; break; }
+    running_connections "$case"
+    umount "$WORKDIR/bpf"
+  done
+  BIN=$plain
+}
+
+running_binary() { # the agent to start from now on, with pins of its own
+  cat >"$WORKDIR/pinning" <<-T
+	#!/bin/sh
+	mount --bind "$WORKDIR/bpf" /sys/fs/bpf && exec "$1" "\$@"
+	T
+  chmod +x "$WORKDIR/pinning"
+}
+
+# How many entries of the zone for a TCP server port say that the connection was
+# opened on its way out, and how many there are: "marked/all". An entry that lost
+# its phase or what both sides acknowledged is reported as "broken".
+running_marks() { # server port
+  bpftool map dump pinned "$(echo "$WORKDIR"/bpf/velstra/state-*/FW_FLOWS)" -j | python3 -c '
+import json, struct, sys
+marked = found = 0
+for entry in json.load(sys.stdin):
+    key = bytes(int(x, 16) for x in entry["key"])
+    value = bytes(int(x, 16) for x in entry["value"])
+    policy, = struct.unpack_from("<I", key)
+    if policy != 1 or key[40] != 6 or int(sys.argv[1]) not in struct.unpack_from("<HH", key, 36):
+        continue
+    track, = struct.unpack_from("<I", value, 36)
+    if struct.unpack_from("<I", value, 16)[0] != 3 or track & 3 != 3:
+        sys.exit(print("broken", entry) or 0)
+    found += 1
+    marked += track >> 31
+print(f"{marked}/{found}")' "$1"
+}
+
+running_config() { # routed|nat one|both
+  cat <<-EOF
+	default_action = "pass"
+	[state]
+	persist = true
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7001
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 7001
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7003
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7004
+	action = "pass"
+	[[interface]]
+	name = "wan1"
+	policy = 1
+	EOF
+  [ "$1" = nat ] && echo 'masquerade = true'
+  [ "$2" = both ] && printf '[[interface]]\nname = "wan2"\npolicy = 1\n'
+  [ "$1" = nat ] && printf '[[port_forward]]\npolicy = 1\nproto = "tcp"\nport = 7003\ndst_ip = "10.42.0.2"\n'
+  return 0
+}
+
+running_agent() {
+  agent_start hlr -- --iface wan1 --config "$WORKDIR/rc.toml" --query-socket "$WORKDIR/query.sock"
+}
+
+still_open() { # label name...
+  local label=$1 open
+  shift
+  echo check >&"${RC[1]}"
+  read -r -t 30 open <&"${RC[0]}"
+  if [ "$open" = "$*" ]; then ok "$label: open are $open"; else
+    bad "$label: open are ${open:-none}, expected $*"
+  fi
+}
+
+running_connections() { # routed|nat
+  local nat=$1 flows=() all rest pid i version got pin="$WORKDIR/bpf/velstra/links/egress-wan2" a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
+  section "Connections that are open while the hooks change: $nat"
+  ns_add hlr; ns_add hl1; ns_add hl2
+  nse hlr sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  veth_pair hlr wan1 10.41.0.1/24 hl1 far1 10.41.0.2/24
+  add6 hlr wan1 fd41::1/64
+  add6 hl1 far1 fd41::2/64
+  nse hl1 ip route add default via 10.41.0.1
+  nse hl1 ip -6 route add default via fd41::1
+  late_link
+  [ "$nat" = nat ] && back=10.41.0.1
+  flows=(rule4,tcp,hl2,hl1,$a1,7001 rule4u,udp,hl2,hl1,$a1,7001 none4,tcp,hl2,hl1,$a1,7002
+    back4,tcp,hl1,hl2,$back,7003 bulk4,bulk,hl2,hl1,$a1,7004
+    own4,tcp,hlr,hl1,$a1,7005 own4u,udp,hlr,hl1,$a1,7005 far4,tcp,hlr,hl2,$a2,7006 far4u,udp,hlr,hl2,$a2,7006)
+  all="rule4 rule4u none4 back4 bulk4 own4 own4u far4 far4u"
+  if [ "$nat" = routed ]; then
+    flows+=(rule6,tcp,hl2,hl1,fd41::2,7001 none6,tcp,hl2,hl1,fd41::2,7002 back6,tcp,hl1,hl2,fd42::2,7003
+      own6,tcp,hlr,hl1,fd41::2,7005 far6u,udp,hlr,hl2,fd42::2,7006)
+    all+=" rule6 none6 back6 own6 far6u"
+  fi
+  rest="$(tr ' ' '\n' <<<"$all" | grep -v '^none' | tr '\n' ' ')"
+  [ "$nat" = nat ] && all="${all/ back4/}"
+
+  running_config "$nat" one >"$WORKDIR/rc.toml"
+  running_agent || { bad "agent start"; return; }
+  coproc RC { exec python3 -B running-connections.py "${flows[@]}" 2>"$WORKDIR/rc-errors"; }
+  pid=$RC_PID
+  _AGENTS+=("$pid")
+  # shellcheck disable=SC2086
+  still_open "one link without a zone" $all
+  if [ "$nat" = nat ]; then
+    settle 2
+    assert_ge "$LAST_LOG" egress_masqueraded 1 "what leaves is masqueraded"
+  fi
+  agent_stop
+  running_agent || { bad "agent start"; return; }
+  # shellcheck disable=SC2086
+  still_open "after a restart" $all
+
+  # The egress hook of the new link cannot be pinned, so the update fails after its
+  # ingress hook is there.
+  mkdir "$pin"
+  running_config "$nat" both >"$WORKDIR/rc.toml"
+  i="$(query reload)"
+  if [ "$i" != ok ]; then ok "an update that cannot hook the egress side is refused"; else
+    bad "an update that cannot hook the egress side is refused [reply: $i]"
+  fi
+  assert_cmd "it had hooked the ingress side" -- grep -q "attached config interface wan2" "$LAST_LOG"
+  assert_fail "the link has no hook after it" -- hooked wan2
+  assert_cmd "the other link still has its hook" -- hooked wan1
+  # shellcheck disable=SC2086
+  still_open "after the refused update" $all
+  rmdir "$pin"
+  if [ "$nat" = routed ]; then
+    got="$(running_marks 7001)"
+    if [[ "$got" == [1-9]*/* ]]; then ok "no rule has judged the connections to 7001 yet"; else
+      bad "no rule has judged the connections to 7001 yet [marked: $got]"
+    fi
+  fi
+
+  i="$(query reload)"
+  if [ "$i" = ok ]; then ok "reload applied"; else bad "reload [reply: $i]"; fi
+  sleep 3 # An agent that hooks the link at its next poll has done so by then.
+  # shellcheck disable=SC2086
+  still_open "both links in the zone" $(tr ' ' '\n' <<<"${all/ far4 / }" | grep -v '^none')
+  if [ "$nat" = routed ]; then
+    for i in 7001 7004; do
+      got="$(running_marks "$i")"
+      if [[ "$got" == 0/[1-9]* ]]; then ok "the rules have judged the connection to $i"; else
+        bad "the rules have judged the connection to $i [marked: $got]"
+      fi
+    done
+  fi
+  agent_stop
+
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  # A start with both links in the zone, with new connections, and a restart.
+  running_agent || { bad "agent start"; return; }
+  coproc RC { exec python3 -B running-connections.py "${flows[@]}" 2>"$WORKDIR/rc-errors"; }
+  pid=$RC_PID
+  _AGENTS+=("$pid")
+  # shellcheck disable=SC2086
+  still_open "opened with both links in the zone" $rest
+  agent_stop
+  running_agent || { bad "agent start"; return; }
+  # shellcheck disable=SC2086
+  still_open "after a restart" $rest
+  agent_stop
+  if [ -n "${OLD_BIN:-}" ]; then
+    for version in "$OLD_BIN" "$RUNNING_NEW"; do
+      running_binary "$version"
+      running_agent || { bad "agent start"; return; }
+      assert_cmd "its connection state is taken over" -- \
+        grep -q "adopting the connection state" "$LAST_LOG"
+      # shellcheck disable=SC2086
+      still_open "with $(basename "$version")" $rest
+      agent_stop
+    done
+  fi
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  for i in hlr hl1 hl2; do ip netns del "$i"; done
+}
+
 # B9 — SRv6 per-MAC End.DT2U encap. The SRv6 analogue of `overlay_mac_fdb`:
 # programs an `[srv6]` endpoint + a `[[srv6_route]]` (and NO `[overlay]`), so the
 # ONLY way a tenant frame leaves is by matching its inner destination MAC in
@@ -1818,7 +2034,7 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules block_without_room late_ingress srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules block_without_room late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing
 )
 
