@@ -74,7 +74,7 @@ Give networks that can use the same addresses, and above all those of different 
 
 On a port whose policy can refuse something, frames the policy cannot judge are dropped in both directions: IP behind a VLAN tag, other non-IP protocols, and IPv6 with an extension header chain that cannot be followed to its end. ARP, LLDP, 802.1X, LACP and the other slow protocols, spanning tree and IS-IS pass. ARP behind a tag does not.
 
-A port may send only from its own addresses: the one it was created with, its floating addresses and those its subnets gave it. It may claim no others in ARP or neighbour discovery, and in ARP only with its own MAC. Frames in which that cannot be checked do not leave the guest, whatever its policy: IP or ARP behind a VLAN tag, VLAN 0 included, or behind an LLC header, more than two tags, and IPv6 with an extension header chain that cannot be followed.
+A port may send only from its own addresses: the one it was created with, its floating addresses and those its subnets gave it. It may claim no others in ARP or neighbour discovery, and in ARP only with its own MAC. The link-layer address inside a neighbour discovery message is not compared: a guest can send its neighbours to another MAC for its own addresses, not for those of others. Frames in which that cannot be checked do not leave the guest, whatever its policy: IP or ARP behind a VLAN tag, VLAN 0 included, or behind an LLC header, more than two tags, and IPv6 with an extension header chain that cannot be followed.
 
 IPv6 link-local addresses are chosen by the guest, and many systems choose one at random (RFC 7217). A guest may therefore use any, except
 
@@ -83,13 +83,15 @@ IPv6 link-local addresses are chosen by the guest, and many systems choose one a
 
 A random link-local address of a neighbour is not known to the controller. Guests of one network can claim it, and so can they the link-local address of a router outside the fabric. Where that matters, set `strict_link_local = true` on the network, in the API or with `orch add-network --strict-link-local`. Its guests are then held to the address formed from their MAC. In a guest that chooses one at random, IPv6 does not work until it is told to use that address (on Linux `addr_gen_mode` 0, in NetworkManager `ipv6.addr-gen-mode eui64`).
 
-Router advertisements, redirects and answers of a DHCP server do not leave a guest, because its neighbours would act on them. If a guest is the router or the DHCP server of its network, create its port with `router = true` in the topology file or the API, or with `orch create-port --router`. On an existing port the same call sets it; to take it away, create the port again.
+Router advertisements, ICMP and ICMPv6 redirects and everything sent to the port of a DHCP client (UDP 68, over IPv6 546) do not leave a guest, because its neighbours would act on them. If a guest is the router or the DHCP server of its network, create its port with `router = true` in the topology file or the API, or with `orch create-port --router`. On an existing port the same call sets it; to take it away, create the port again.
 
 In a node's own `[[policy]]`, `default_action` covers only what an interface receives, because a firewall zone's default is about what the box accepts. There, `egress_default_drop` and `egress_drop_icmp` state the other direction. The rules of this section about guests hold for interfaces with `guest = true`, which the controller sets on every port, and not for a router's zones.
 
 #### Before upgrading from 0.5.0 or 0.6.0
 
 **Guests that are a router or DHCP server for their network stop serving it unless their ports are marked.** Set `router = true` on those ports once the controller is upgraded, and before the agents are.
+
+**Guests that send tagged frames lose them.** IP and ARP behind a VLAN tag no longer leave a port, VLAN trunks into a guest included. There is no setting that allows them. Do not upgrade the agent of a host with such guests; give them a port per network instead.
 
 Those versions let unmatched traffic into guests of a group or network whose `default_action` is `drop`, unless `egress_default_drop` was set. The upgrade closes them. List them on the running controller, with its REST listener enabled and the credentials it asks for:
 
@@ -111,7 +113,6 @@ Check these as well:
   curl -fsS http://127.0.0.1:9500/v1/networks | jq -r '.[] | select(.drop_icmp) | .name'
   ```
 
-- Guests that send tagged frames. IP and ARP behind a tag no longer leave a port.
 
 Upgrade all controllers of a cluster before you set `inbound_default`, `strict_link_local` or `router`, because an older one drops the setting, and then the agents. In between:
 
@@ -124,7 +125,7 @@ Connections that exist when a group closes: if the group was stateful, those the
 
 Connections that exist when an agent is replaced, on a port that drops unmatched inbound traffic: without `[state] persist = true` every agent restart ends them, as before. With it, the new agent takes the state over, but state of an older agent does not say which port sent. Until the guest sends its next packet on a connection, what comes in on it is dropped, unless a rule allows it. For most connections that is not noticeable. **A connection on which the guest only receives, such as a running download, stalls** until the guest sends something, or its application gives up and connects again. If the application in the guest has turned TCP keepalive on, that ends the stall after its idle time, which is two hours on Linux unless set otherwise. Replace the agent when no such transfer is running, or repeat the transfer. Restarts of the new agent keep these connections. Replication to another node does not, see [HA state replication](ha-state-replication.md#connections-of-guests).
 
-Going back to an older version opens what the upgrade closed: unmatched traffic into guests of groups with `default_action = "drop"`, and everything the older agent did not check. An older controller also ignores `inbound_default`, `strict_link_local` and `router`.
+Going back to an older version opens what the upgrade closed: unmatched traffic into guests of groups with `default_action = "drop"`, and everything the older agent did not check. An older controller does not start with a topology file that has `inbound_default`, `strict_link_local` or `router` in it: remove these keys first. The upgraded controller writes one only where it was set, so a file without them needs no change. From a Raft snapshot the older controller drops the settings instead.
 
 ## Northbound API
 
