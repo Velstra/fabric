@@ -92,7 +92,7 @@ interrupted() {
   section "agent start — after a kill during an update"
   controller
   agent_begin --iface eth0
-  wait_for 20 live || { bad "agent start"; return; }
+  wait_for 20 live || { start_failed; return; }
   if ! wait_for 10 refused || ! routed || ! host_answers; then
     bad "the policy is not in force"
     return
@@ -187,7 +187,7 @@ rebooted() {
 devices() {
   section "agent start — devices with other names"
   agent_begin --iface eth0
-  wait_for 20 live || { bad "agent start"; return; }
+  wait_for 20 live || { start_failed; return; }
   rename_link tap-routed tap-moved
   if wait_for 6 routed_refused; then
     ok "a guest's port that gets a name nobody knows is closed"
@@ -234,7 +234,7 @@ stuck() {
   section "agent start — a start that fails halfway"
   agent_end TERM
   agent_begin --iface eth0
-  wait_for 20 live && wait_for 10 refused || { bad "agent start"; return; }
+  wait_for 20 live && wait_for 10 refused || { start_failed; return; }
   controller_kill 1
   agent_end KILL
   # Not through a function: the PID must be the one of the writer.
@@ -242,6 +242,13 @@ stuck() {
   local writer=$!
   _AGENTS+=("$writer")
   hold_policy "a start fails after it took the hooks over" 8 agent_begin --iface eth0
+  # The writer has to hit a short moment of the start, and can miss it.
+  for _ in 1 2 3; do
+    grep -q 'cannot apply the last configuration' "$LAST_LOG" && break
+    agent_end KILL
+    agent_begin --iface eth0
+    sleep 8
+  done
   kill "$writer"
   if ! grep -q 'cannot apply the last configuration' "$LAST_LOG"; then
     bad "the start did not fail, so nothing here proves anything"
@@ -265,7 +272,7 @@ unsaved() {
   section "agent start — a configuration that could not be saved"
   agent_end TERM
   agent_begin --iface eth0
-  wait_for 20 live && wait_for 10 routed || { bad "agent start"; return; }
+  wait_for 20 live && wait_for 10 routed || { start_failed; return; }
   mkdir "$STATE/applied.new"
   node_file $'[[policy]]\nid = 9\ndefault_action = "drop"\ndrop_icmp = true'
   sed 's/^policy = 8/policy = 9/' "$WORKDIR/nodes/n1.toml" >"$WORKDIR/nodes/.n1"
@@ -327,7 +334,7 @@ colocated() {
   member node 1 "$UPLINK"
   agent_begin --iface eth0 --controller "http://$UPLINK:50051"
   if ! wait_for 40 live || ! wait_for 10 refused; then
-    bad "agent start"
+    start_failed
     return
   fi
   # A power failure during an update, which the file of the last configuration
@@ -442,7 +449,7 @@ failed() {
 
   # Named by the configuration, and another program holds it.
   agent_begin --iface eth0
-  wait_for 20 live || bad "agent start"
+  wait_for 20 live || start_failed
   node_file $'[[interface]]\nname = "taken"\npolicy = 8'
   wait_for 10 grep -q 'Nothing filters taken' "$LAST_LOG" || bad "nobody hears about it"
   agent_end KILL

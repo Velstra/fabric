@@ -63,7 +63,7 @@ overlay() {
     ok "without a configuration the agent is not ready"
   fi
   nse node ip route del blackhole 10.99.0.1/32
-  wait_for 30 live || { bad "agent start"; return; }
+  wait_for 30 live || { start_failed; return; }
   if wait_for 10 grep -q READY "$ready" && grep -q xdp "$ready"; then
     ok "it is ready once its hooks are in place"
   else
@@ -157,12 +157,14 @@ files() {
   FROM=routed TO=192.168.102.10
   mkdir "$WORKDIR/nodes"
   node_file
+  # Another controller than the member of the cluster before.
+  rm "$WORKDIR/c1-state/cluster.toml"
   single_controller --config-dir "$WORKDIR/nodes"
   # The refused guest is not named in the file.
   AUTO=(--auto-attach 'tap-ref*' --auto-policy 7)
   STATE="$WORKDIR/state-files"
   agent_begin "${AUTO[@]}"
-  wait_for 20 live || { bad "agent start"; return; }
+  wait_for 20 live || { start_failed; return; }
   wait_for 10 refused || { bad "the file's policy is not in force"; return; }
 
   # The guest may only answer. Without the state of this connection its packets

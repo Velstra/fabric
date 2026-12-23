@@ -26,6 +26,11 @@ agent_begin() { # args...
   _AGENTS+=("$LAST_PID")
 }
 live() { grep -q 'Velstra is live' "$LAST_LOG" 2>/dev/null; }
+start_failed() {
+  bad "agent start"
+  grep '^\[' "$LAST_LOG" | tail -8 | sed 's/^/       /'
+  tail -qn 4 "$WORKDIR"/c*.log 2>/dev/null | sed 's/^/       /'
+}
 agent_end() { # signal
   kill "-$1" "$LAST_PID" 2>/dev/null
   wait "$LAST_PID" 2>/dev/null
@@ -36,7 +41,7 @@ agent_again() { # signal seconds-without args...
   agent_end "$signal"
   sleep "$without"
   agent_begin "$@"
-  wait_for 20 live || bad "the agent did not start again"
+  wait_for 20 live || start_failed
 }
 tc_hooks() { on_node find /sys/fs/bpf/velstra/links -name "$1-*" | wc -l; }
 

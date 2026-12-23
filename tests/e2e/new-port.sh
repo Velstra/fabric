@@ -100,7 +100,7 @@ configured_later() {
   guest m1; guest m2; guest m3
   configure "$names"
   agent_begin --iface eth0
-  wait_for 20 live || { bad "agent start"; return; }
+  wait_for 20 live || { start_failed; return; }
   sleep 3
   listen
   for round in 1 2 3; do
@@ -208,7 +208,7 @@ restarted() {
   since=$(now)
   agent_begin --iface eth0 --guest-prefix 'tap-*'
   for name in d2 d3 d4 d5 d6 d7 d8 d9; do guest "$name"; sleep 0.2; done
-  wait_for 20 live || bad "agent start"
+  wait_for 20 live || start_failed
   sleep 3
   listened
   if [ "$(open_for d1)" -lt 400 ]; then
@@ -266,14 +266,18 @@ occupied() {
   report "a port that cannot be filtered" "$(open_for g1 "$since")"
   kill "$other"
   configure "g1:8"
-  sleep 5
+  wait_for 10 grep -q 'tap-g1 is filtered and up again' "$LAST_LOG" || {
+    bad "it stays down"
+    grep '^\[' "$LAST_LOG" | tail -12 | sed 's/^/       /'
+  }
   listen
-  sleep 1
+  sleep 4
   listened
   if [ "$(open_for g1)" -gt 500 ]; then
     ok "it works once it can be"
   else
-    bad "it stays down"
+    bad "the guest is not heard after that: $(cat "$WORKDIR/heard.txt")"
+    nse node ip -br addr show "tap-g1"
   fi
   quiet g1
 }
