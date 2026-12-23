@@ -1,0 +1,176 @@
+//! What an operator sets on a single controller outlives that controller.
+
+mod support;
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus},
+    time::{Duration, Instant},
+};
+
+use tonic::{Code, transport::Channel};
+use velstra_proto::{
+    NodeConfig, NodeRequest, SetConfigRequest, velstra_admin_client::VelstraAdminClient,
+    velstra_control_client::VelstraControlClient,
+};
+
+struct Controller {
+    dir: PathBuf,
+    state: PathBuf,
+    ports: [u16; 2],
+    process: Option<Child>,
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Controller {
+    /// One that knows the node `a` from a file.
+    fn new(test: &str) -> Self {
+        let name = format!("velstra-overrides-{test}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nodes")).unwrap();
+        std::fs::write(dir.join("nodes/a.toml"), "default_action = \"pass\"").unwrap();
+        Self {
+            state: dir.join("state"),
+            dir,
+            ports: support::free_ports(),
+            process: None,
+        }
+    }
+
+    fn start(&mut self) {
+        let [agents, admin] = self.ports.map(|port| format!("127.0.0.1:{port}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velstra-controller"));
+        command
+            .args(["serve", "--listen", &agents, "--admin-listen", &admin])
+            .arg("--config-dir")
+            .arg(self.dir.join("nodes"))
+            .arg("--state-dir")
+            .arg(&self.state);
+        self.process = Some(command.spawn().expect("spawn controller"));
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+
+    fn restart(&mut self) {
+        self.kill();
+        self.start();
+    }
+
+    /// How it ended by itself.
+    async fn ended(&mut self) -> ExitStatus {
+        let process = self.process.as_mut().unwrap();
+        let limit = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < limit {
+            if let Some(status) = process.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the controller still runs");
+    }
+
+    async fn channel(&self, port: u16) -> Channel {
+        let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        for _ in 0..200 {
+            if let Ok(channel) = endpoint.connect().await {
+                return channel;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the controller never came up");
+    }
+
+    /// Whether what it serves for `node` drops ICMP, as the override does.
+    async fn quarantined(&self, node: &str) -> bool {
+        let mut client = VelstraControlClient::new(self.channel(self.ports[0]).await);
+        let node_id = node.to_string();
+        let config = client.get_config(NodeRequest { node_id }).await;
+        config.unwrap().into_inner().drop_icmp
+    }
+
+    async fn quarantine(&self, node: &str) -> Result<(), Code> {
+        let request = SetConfigRequest {
+            node_id: node.into(),
+            config: Some(NodeConfig {
+                drop_icmp: true,
+                ..Default::default()
+            }),
+        };
+        let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
+        let answer = client.set_config(request).await;
+        answer.map(drop).map_err(|refusal| refusal.code())
+    }
+
+    async fn release(&self, node: &str) {
+        let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
+        let node_id = node.to_string();
+        client.delete_config(NodeRequest { node_id }).await.unwrap();
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_override_survives_a_restart_until_it_is_deleted() {
+    let mut controller = Controller::new("restart");
+    controller.start();
+    assert!(!controller.quarantined("a").await);
+    controller.quarantine("a").await.unwrap();
+    controller.quarantine("b").await.unwrap();
+
+    controller.restart();
+    assert!(controller.quarantined("a").await);
+    assert!(controller.quarantined("b").await);
+    let files: Vec<_> = std::fs::read_dir(&controller.state).unwrap().collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(mode(&files[0].as_ref().unwrap().path()), 0o600);
+    assert_eq!(mode(&controller.state), 0o700);
+
+    controller.release("a").await;
+    controller.restart();
+    assert!(!controller.quarantined("a").await);
+    assert!(controller.quarantined("b").await);
+}
+
+/// It would be gone after the next restart, and nobody would know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_override_that_cannot_be_kept_is_refused() {
+    let mut controller = Controller::new("refused");
+    // Not even root can create a directory there.
+    controller.state = "/proc/velstra-state".into();
+    controller.start();
+    let refused = controller.quarantine("a").await;
+    assert_eq!(refused, Err(Code::FailedPrecondition));
+    assert!(!controller.quarantined("a").await);
+}
+
+/// Agents keep what they have while no controller answers. One that forgot an
+/// override would give them a weaker configuration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_file_keeps_the_controller_from_starting() {
+    let mut controller = Controller::new("damaged");
+    controller.start();
+    controller.quarantine("a").await.unwrap();
+    controller.kill();
+    let file = std::fs::read_dir(&controller.state).unwrap().next();
+    let path = file.unwrap().unwrap().path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+    controller.start();
+    assert!(!controller.ended().await.success());
+}

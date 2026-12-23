@@ -34,6 +34,7 @@ mod settings;
 pub mod store;
 
 pub use confirm::Confirmed;
+pub use durable::replace as replace_file;
 pub use network::RaftServiceServer;
 use network::{Network, NetworkFactory};
 use settings::{Report, Reports, restatement};

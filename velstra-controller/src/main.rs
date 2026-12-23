@@ -39,11 +39,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use clap::{Args, Parser, Subcommand};
 use log::{error, info, warn};
 use node_files::NodeFiles;
-use prost::Message;
 use readiness::Readiness;
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -82,6 +80,7 @@ use velstra_proto::{
 mod authz;
 mod evpn;
 mod node_files;
+mod overrides;
 mod readiness;
 mod rest;
 mod topology;
@@ -132,6 +131,11 @@ struct ServeArgs {
     /// The orchestrator derives each host's config from it (Track C).
     #[arg(long)]
     topology: Option<PathBuf>,
+
+    /// Where a single controller keeps the configurations set with `admin set`.
+    /// A cluster keeps them in its log.
+    #[arg(long, default_value = "/var/lib/velstra-controller")]
+    state_dir: PathBuf,
 
     /// Seconds between rescans of the config directory / topology file.
     #[arg(long, default_value_t = 2)]
@@ -657,6 +661,8 @@ struct Shared {
     /// Where to persist the topology after each mutation (single-controller mode).
     /// `None` in cluster mode — Raft snapshots are the durability there.
     topology_path: Option<PathBuf>,
+    /// Where overrides are kept without a cluster.
+    overrides: Option<overrides::Store>,
     /// The embedded Raft node in **cluster mode** (Track D); `None` for a single
     /// controller. When set, the fabric is replicated: the leader serves writes,
     /// followers redirect, and `state.derived` is recomputed on every Raft apply.
@@ -725,6 +731,7 @@ impl Shared {
             topology: RwLock::new(Topology::new()),
             // In cluster mode the Raft state machine owns durability, not a file.
             topology_path: if raft.is_some() { None } else { topology_path },
+            overrides: None,
             deriving: Mutex::new(()),
             readiness: Readiness::new(raft.is_some()),
             raft,
@@ -802,22 +809,34 @@ impl Shared {
             self.readiness.check().map_err(Status::unavailable)?;
             let existed = raft.applied().await.overrides.contains_key(&node);
             if config.is_some() || existed {
-                let config = config.as_ref().map(encode_override);
+                let config = config.as_ref().map(overrides::encode);
                 accepted(raft.set_override(node, config).await)?;
             }
             return Ok(existed);
         }
         let mut state = self.state.write().await;
+        let is_deletion = config.is_none();
+        let mut overrides = state.overrides.clone();
         let existed = match config {
-            Some(config) => state.overrides.insert(node, config).is_some(),
-            None => {
-                let existed = state.overrides.remove(&node).is_some();
-                if existed {
-                    state.emptied.insert(node);
-                }
-                existed
-            }
-        };
+            Some(config) => overrides.insert(node.clone(), config),
+            None => overrides.remove(&node),
+        }
+        .is_some();
+        // First on disk: what an agent got must not be gone after a restart.
+        if let Some(store) = &self.overrides
+            && (existed || !is_deletion)
+        {
+            store.save(&overrides).map_err(|e| {
+                warn!("node {node:?}: its override was not changed: {e:#}");
+                Status::failed_precondition(format!(
+                    "not changed, because it would not survive a restart: {e:#}"
+                ))
+            })?;
+        }
+        state.overrides = overrides;
+        if existed && is_deletion {
+            state.emptied.insert(node);
+        }
         self.recompute(&mut state);
         Ok(existed)
     }
@@ -1002,17 +1021,10 @@ async fn derive(shared: &Shared, save_to: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn encode_override(config: &NodeConfig) -> String {
-    BASE64_STANDARD.encode(config.encode_to_vec())
-}
-
 fn decode_overrides(overrides: &BTreeMap<String, String>) -> HashMap<String, NodeConfig> {
-    let decode = |text: &String| -> Result<NodeConfig> {
-        Ok(NodeConfig::decode(&*BASE64_STANDARD.decode(text)?)?)
-    };
     let mut configs = HashMap::new();
     for (node, text) in overrides {
-        match decode(text) {
+        match overrides::decode(text) {
             Ok(config) => {
                 configs.insert(node.clone(), config);
             }
@@ -2706,7 +2718,24 @@ async fn serve(args: ServeArgs) -> Result<()> {
         None
     };
 
-    let shared = Arc::new(Shared::new(args.topology.clone(), raft.clone()));
+    let mut shared = Shared::new(args.topology.clone(), raft.clone());
+    let store = overrides::Store::new(&args.state_dir);
+    if raft.is_none() {
+        let overrides = store.load()?;
+        if !overrides.is_empty() {
+            let (count, path) = (overrides.len(), store.path());
+            info!("loaded {count} override(s) from {}", path.display());
+        }
+        shared.state.get_mut().overrides = overrides;
+        shared.overrides = Some(store);
+    } else if store.path().exists() {
+        let path = store.path();
+        warn!(
+            "{} belongs to a single controller and is not used: set the configurations in it again",
+            path.display()
+        );
+    }
+    let shared = Arc::new(shared);
     if args.wren_socket.is_some() {
         shared.readiness.wait_for_routes();
     }

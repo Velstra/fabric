@@ -149,6 +149,8 @@ A controller that has just started cannot know which files were there before. If
 
 Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A configuration set with `admin set`, for example to close a guest at once, needs no copy. The cluster keeps it on every member until `admin delete`. Send both commands to the leader.
 
+A controller without a cluster keeps these configurations in `overrides.toml` in its `--state-dir`, `/var/lib/velstra-controller` by default. It refuses `admin set` if it cannot write there, and does not start if it cannot read the file, because agents would then get the configuration that was replaced. In a container, put the directory on a volume. A cluster does not read this file, so set the configurations again if you turn a single controller into one.
+
 The controller uses a file that is new or has changed only after it has read it twice alike, half a second apart. It cannot see that a file was cut off for good at the end of a line, so write files next to the directory and move them into it.
 
 During an upgrade, a controller of this version answers agents once the leader runs this version too. See [Upgrade from 0.6](#upgrade-from-06).

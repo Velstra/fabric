@@ -41,7 +41,7 @@ tc_hooks() { on_node find /sys/fs/bpf/velstra/links -name "$1-*" | wc -l; }
 
 single_controller() { # args...
   ip netns exec c1 "$CTL" serve --listen 10.99.0.1:50051 --admin-listen 10.99.0.1:50052 \
-    --poll-interval 1 "$@" >>"$WORKDIR/c1.log" 2>&1 &
+    --poll-interval 1 --state-dir "$WORKDIR/c1-state" "$@" >>"$WORKDIR/c1.log" 2>&1 &
   # shellcheck disable=SC2034 # read by controllers.sh
   CTL_PID[1]=$!
   _AGENTS+=("$!")

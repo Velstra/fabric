@@ -49,7 +49,8 @@
   policy](docs/agent.md#ports-without-a-policy).
 - **`admin set` and `admin delete` go to the leader of a cluster**, which keeps the
   configuration on every member. It used to live in the memory of one
-  controller, and was gone when that one stopped.
+  controller, and was gone when that one stopped. A controller without a cluster
+  keeps it in its new `--state-dir`, and refuses `admin set` if it cannot.
 - **Upgrade the controllers before the agents**, and read [Upgrade from
   0.6](docs/agent.md#upgrade-from-06) first: guests on a node are not filtered
   while its agent is replaced this time.

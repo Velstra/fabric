@@ -197,6 +197,7 @@ controllers_answer() { nse ops "$CTL" orch --endpoint "$(admin 1)" list-ports >/
 
 files_controller() {
   ip netns exec files "$CTL" serve --config-dir "$WORKDIR/nodes" --poll-interval 1 \
+    --state-dir "$WORKDIR/files-state" \
     --listen 10.99.0.4:50051 >>"$WORKDIR/files.log" 2>&1 &
   # shellcheck disable=SC2034 # read by controllers.sh
   CTL_PID[4]=$!
