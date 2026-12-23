@@ -268,4 +268,27 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
         assert!(Instant::now() < end, "the epoch was not raised");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    // Asked to stop, it sends its agents away instead of waiting for them.
+    let request = NodeRequest {
+        node_id: "h1".into(),
+    };
+    let stream = cluster.control(1).watch_config(request).await.unwrap();
+    let mut stream = stream.into_inner();
+    assert!(stream.message().await.unwrap().is_some());
+    let mut member = cluster.members[1].take().unwrap();
+    let asked = Instant::now();
+    let kill = Command::new("kill").arg(member.id().to_string()).status();
+    assert!(kill.unwrap().success());
+    let end = loop {
+        match stream.message().await {
+            Ok(Some(_)) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(end.unwrap_err().code(), Code::Unavailable);
+    while member.try_wait().unwrap().is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(5), "still running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

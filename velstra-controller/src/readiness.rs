@@ -13,7 +13,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -51,6 +54,7 @@ pub struct Readiness {
     confirmed: Mutex<Option<Instant>>,
     /// The routes from Wren are not known before this moment.
     routes_by: Mutex<Option<Instant>>,
+    stopping: AtomicBool,
 }
 
 impl Readiness {
@@ -59,7 +63,13 @@ impl Readiness {
             clustered,
             confirmed: Mutex::new(None),
             routes_by: Mutex::new(None),
+            stopping: AtomicBool::new(false),
         }
+    }
+
+    /// The controller is about to end, so agents should ask another one.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
     }
 
     /// Agents get no answer until [`routes_are_known`](Self::routes_are_known).
@@ -73,6 +83,9 @@ impl Readiness {
 
     /// Why agents get no answer now, if so.
     pub fn check(&self) -> Result<(), &'static str> {
+        if self.stopping.load(Ordering::Relaxed) {
+            return Err("this controller is stopping");
+        }
         if lock(&self.routes_by).is_some_and(|end| Instant::now() < end) {
             return Err("this controller is still waiting for the routes from Wren");
         }

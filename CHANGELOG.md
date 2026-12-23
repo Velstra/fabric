@@ -100,6 +100,8 @@
   that.
 - **Agents spread over all controllers.** Each asks them in its own order;
   before, all of them used the first one, and all moved to the same next one.
+- **A controller stops at once.** It used to wait 10 seconds for its agents, which
+  now move to another controller.
 - **A controller drops nodes that went silent**, and a config stream's task ends
   with its connection instead of at the next change.
 - **A controller whose network comes back rejoins its cluster at once.** The

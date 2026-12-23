@@ -2924,6 +2924,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
     info!("agent API listening on {addr}");
     let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
+    let stopped = shared.clone();
     let server = builder
         .add_service(VelstraControlServer::new(ControlSvc {
             shared,
@@ -2931,6 +2932,8 @@ async fn serve(args: ServeArgs) -> Result<()> {
         }))
         .serve_with_shutdown(addr, async move {
             shutdown_signal().await;
+            stopped.readiness.stop();
+            stopped.wake_watchers();
             let _ = stopping_tx.send(());
         });
     tokio::pin!(server);
