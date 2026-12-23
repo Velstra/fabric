@@ -215,8 +215,8 @@ Step 3 needs an empty node because an agent of 0.6 takes its filters with it whe
 | | Open for |
 | --- | --- |
 | the new agent with `--guest-prefix` | 0.2 to 0.6 seconds |
-| the new agent without it | 2 to 3.5 seconds |
-| back to the agent of 0.6 | 1.5 to 3.5 seconds |
+| the new agent without it | 2 to 4 seconds |
+| back to the agent of 0.6 | 1.5 to 4.5 seconds |
 
 A slower or busier machine takes longer, and so does installing the new agent between the two. This happens once: later agents take the filters over.
 
