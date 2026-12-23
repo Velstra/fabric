@@ -273,6 +273,44 @@ colocated() {
   fi
 }
 
+# Closing takes a hook in each direction. Here the one at the egress fails:
+# all places are taken, and a foreign filter has the priority of the fallback.
+crowded() {
+  section "agent start — a port that cannot be closed"
+  nse node tc qdisc add dev tap-refused clsact 2>/dev/null
+  nse node tc filter add dev tap-refused egress prio 1 protocol ip matchall action pass \
+    || { bad "cannot take the fallback"; return; }
+  ip netns exec node python3 ./probe.py crowd tap-refused >"$WORKDIR/crowd.txt" &
+  local crowd=$!
+  _AGENTS+=("$crowd")
+  wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
+  hold_policy "a port that cannot be closed" 8 without_refused
+  if grep -q 'could not close' "$LAST_LOG"; then
+    ok "the agent says so"
+  else
+    bad "closing did not fail, so nothing here proves anything"
+  fi
+  kill "$crowd"
+  nse node tc filter del dev tap-refused egress prio 1
+  if wait_for 15 grep -q 'tap-refused is closed' "$LAST_LOG" && refused; then
+    ok "it is closed once there is a place"
+  else
+    bad "nobody tries again"
+  fi
+  node_file
+  wait_for 10 grep -q 'attached config interface tap-refused' "$LAST_LOG" || bad "it stays closed"
+}
+without_refused() {
+  cat >"$WORKDIR/nodes/.n1" <<TOML
+[[policy]]
+id = 8
+[[interface]]
+name = "tap-routed"
+policy = 8
+TOML
+  mv "$WORKDIR/nodes/.n1" "$WORKDIR/nodes/n1.toml"
+}
+
 fails() { # args...
   agent_begin "$@"
   wait "$LAST_PID" && bad "the agent started on an interface that is taken"
@@ -371,6 +409,7 @@ main() {
   interrupted
   rebooted
   devices
+  crowded
   failed
   colocated
 }

@@ -7,6 +7,7 @@
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
+  probe.py crowd INTERFACE              leave no place for a program at its egress
   probe.py notified PATH COMMAND... be the service manager at PATH: print its
                                     messages, after COMMAND when it is ready
 """
@@ -24,7 +25,12 @@ INTERVAL = 0.02
 PATIENCE = 0.5
 SYS_BPF = {"x86_64": 321, "aarch64": 280}
 BPF_MAP_UPDATE_ELEM = 2
+BPF_PROG_LOAD = 5
 BPF_OBJ_GET = 7
+BPF_LINK_CREATE = 28
+BPF_PROG_TYPE_SCHED_CLS = 3
+BPF_TCX_EGRESS = 47
+MAX_PROGRAMS = 64  # of the kernel, for one interface and direction
 
 
 def serve(port):
@@ -94,19 +100,39 @@ def follow(port, address):
         sys.stdout.buffer.flush()
 
 
+def bpf(command, attributes):
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.syscall(SYS_BPF[platform.machine()], command, attributes, len(attributes))
+    if result < 0:
+        raise OSError(ctypes.get_errno(), f"bpf command {command}")
+    return result
+
+
+def address(buffer):
+    return ctypes.cast(buffer, ctypes.c_void_p).value
+
+
+def crowd(interface):
+    """Take every place for a program at the egress of `interface`."""
+    # r0 = -1, which hands the packet to the next program; exit
+    code = ctypes.create_string_buffer(struct.pack("BBhiBBhi", 0xB7, 0, 0, -1, 0x95, 0, 0, 0))
+    license = ctypes.create_string_buffer(b"GPL")
+    program = struct.pack("IIQQ", BPF_PROG_TYPE_SCHED_CLS, 2, address(code), address(license))
+    index = socket.if_nametoindex(interface)
+    links = []
+    for _ in range(MAX_PROGRAMS):
+        loaded = bpf(BPF_PROG_LOAD, program)
+        try:
+            target = struct.pack("IIIIQQ", loaded, index, BPF_TCX_EGRESS, 0, 0, 0)
+            links.append(bpf(BPF_LINK_CREATE, target))
+        except OSError:
+            break
+    print(len(links), flush=True)
+    signal.pause()
+
+
 def gate(path, value):
     """Leave the data plane as an agent does that dies during an update."""
-    libc = ctypes.CDLL(None, use_errno=True)
-
-    def bpf(command, attributes):
-        result = libc.syscall(SYS_BPF[platform.machine()], command, attributes, len(attributes))
-        if result < 0:
-            raise OSError(ctypes.get_errno(), f"bpf command {command}")
-        return result
-
-    def address(buffer):
-        return ctypes.cast(buffer, ctypes.c_void_p).value
-
     name = ctypes.create_string_buffer(path.encode())
     key, entry = ctypes.create_string_buffer(4), ctypes.create_string_buffer(4)
     struct.pack_into("I", entry, 0, value)
@@ -135,6 +161,8 @@ match sys.argv[1:]:
         follow(int(port), address)
     case ["gate", path, value]:
         gate(path, int(value))
+    case ["crowd", interface]:
+        crowd(interface)
     case ["notified", path, *command]:
         notified(path, command)
     case _:

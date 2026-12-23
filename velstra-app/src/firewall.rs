@@ -1325,16 +1325,16 @@ impl Firewall {
         // [`egress_interfaces`]. Kept out of here so the rule can be read and
         // tested without loading an eBPF object.
         let egress_ifaces = present_egress_interfaces(cfg, ifaces, egress);
-        let egress_attached = if egress_ifaces.is_empty() {
-            BTreeMap::new()
-        } else {
+        let mut egress_attached = BTreeMap::new();
+        if !egress_ifaces.is_empty() {
             attach_egress(
                 &mut ebpf,
                 &egress_ifaces,
                 persist.as_ref(),
                 &mut closed_egress,
-            )?
-        };
+                &mut egress_attached,
+            )?;
+        }
 
         let config_attached = cfg
             .interfaces
@@ -1521,6 +1521,8 @@ impl Firewall {
             .filter_map(|persist| persist.link_pins().ok())
             .flatten()
             .map(|(role, name, _)| (HookKind::of(role), name))
+            .chain((self.xdp_links.keys()).map(|name| (HookKind::Ingress, name.clone())))
+            .chain((self.egress_attached.keys()).map(|name| (HookKind::Egress, name.clone())))
             .chain((self.closed_ingress.keys()).map(|name| (HookKind::Ingress, name.clone())))
             .chain((self.closed_egress.keys()).map(|name| (HookKind::Egress, name.clone())))
             .collect();
@@ -1798,7 +1800,7 @@ impl Firewall {
             .filter_map(|name| if_nametoindex(&name).ok().map(|index| (name, index)))
             .collect();
         if !wanted.is_empty() {
-            let links = attach_egress(
+            attach_egress(
                 &mut self.ebpf,
                 &wanted
                     .iter()
@@ -1806,8 +1808,8 @@ impl Firewall {
                     .collect::<Vec<_>>(),
                 self.persist.as_ref(),
                 &mut self.closed_egress,
+                &mut self.egress_attached,
             )?;
-            self.egress_attached.extend(links);
         }
         Ok(())
     }
@@ -1815,8 +1817,17 @@ impl Firewall {
     /// Retire obsolete hooks only after map application or rollback succeeds.
     fn retire_egress_attachments(&mut self, cfg: &RuntimeConfig) {
         let desired = egress_interfaces(cfg, &self.egress_candidates(cfg), true);
-        self.egress_attached
-            .retain(|name, link| desired.contains(name) && link.is_current(name));
+        // One of a port that could not be closed yet stays until it is.
+        let unclosed = match kernel_interfaces() {
+            Ok(present) => self.ports_to_close(cfg, &present),
+            Err(error) => {
+                warn!("keeping obsolete egress hooks: {error:#}");
+                return;
+            }
+        };
+        self.egress_attached.retain(|name, link| {
+            (desired.contains(name) || unclosed.contains(name)) && link.is_current(name)
+        });
         self.closed_egress
             .retain(|name, _| self.closed_ingress.contains_key(name));
     }
@@ -7029,13 +7040,15 @@ fn preload_programs(ebpf: &mut Ebpf, names: &[&'static str]) -> Result<()> {
 
 /// Load the `velstra_egress` TC classifier and attach it at **egress** on each
 /// interface. Requires a `clsact` qdisc, which we create first (ignoring the
-/// "already exists" case so a restart is idempotent).
+/// "already exists" case so a restart is idempotent). What is in place goes to
+/// `attached` at once, so a failure further on does not take it away again.
 fn attach_egress(
     ebpf: &mut Ebpf,
     ifaces: &[String],
     persist: Option<&crate::persist::Persist>,
     closed: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
-) -> Result<BTreeMap<String, InterfaceLink<SchedClassifierLink>>> {
+    attached: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+) -> Result<()> {
     for (slot, name) in EGRESS_TAIL_PROGRAMS {
         let fd = {
             let program: &mut SchedClassifier = ebpf
@@ -7062,7 +7075,6 @@ fn attach_egress(
         Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
         Err(e) => return Err(e).context("loading TC egress program into the kernel"),
     }
-    let mut links = BTreeMap::new();
     for iface in ifaces {
         let role = crate::persist::LinkRole::Egress;
         let held = closed.remove(iface);
@@ -7072,11 +7084,10 @@ fn attach_egress(
                 .with_context(|| format!("attaching TC egress program to {iface}"))?;
             program.take_link(id).context("owning TC egress attachment")
         })?;
-        links.insert(iface.clone(), link);
+        attached.insert(iface.clone(), link);
         log::info!("attached egress firewall to {iface}");
     }
-    // On a partial failure, the links collected so far drop and detach too.
-    Ok(links)
+    Ok(())
 }
 
 /// One TC hook: switch over the one `held`, adopt the previous agent's pinned

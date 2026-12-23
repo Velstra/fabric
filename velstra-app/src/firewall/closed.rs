@@ -148,22 +148,34 @@ fn kind_connects_a_guest(device: &Path) -> bool {
 type Ingress = (XdpMode, InterfaceLink<XdpLink>);
 type Egress = InterfaceLink<SchedClassifierLink>;
 
+/// The hooks on a port that is being closed.
+#[derive(Default)]
+struct Hooks {
+    ingress: Option<Ingress>,
+    egress: Option<Egress>,
+    /// Whether `ingress` runs the closed program already.
+    is_ingress_closed: bool,
+}
+
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
-/// passes in between.
+/// passes in between. After an error `hooks` still has what is on the port: the
+/// policy before is better than none.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
     mode: AttachMode,
     persist: Option<&Persist>,
-    ingress: Option<Ingress>,
-    egress: Option<Egress>,
-) -> Result<(Ingress, Egress)> {
+    hooks: &mut Hooks,
+) -> Result<()> {
     load(ebpf, &[XDP_PROGRAM, TC_PROGRAM])?;
+    if_nametoindex(iface)?;
     let program: &mut Xdp = ebpf
         .program_mut(XDP_PROGRAM)
         .ok_or_else(|| anyhow!("missing {XDP_PROGRAM}"))?
         .try_into()?;
-    let ingress = attach_with_fallback(program, iface, mode, persist, ingress)?;
+    let ingress = attach_with_fallback(program, iface, mode, persist, hooks.ingress.take())?;
+    hooks.ingress = Some(ingress);
+    hooks.is_ingress_closed = true;
     let program: &mut SchedClassifier = ebpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("missing {TC_PROGRAM}"))?
@@ -173,10 +185,11 @@ fn close(
         iface,
         LinkRole::Egress,
         persist,
-        egress,
+        hooks.egress.take(),
         attach_first(iface),
     )?;
-    Ok((ingress, egress))
+    hooks.egress = Some(egress);
+    Ok(())
 }
 
 /// Attach at egress ahead of every other program.
@@ -220,18 +233,23 @@ impl Firewall {
             let mode = (self.attached.iter())
                 .find(|(attached, _)| *attached == name)
                 .map_or(XdpMode::Skb, |(_, mode)| *mode);
-            let ingress = (self.xdp_links.remove(&name).map(|link| (mode, link)))
-                .or_else(|| self.closed_ingress.remove(&name));
-            let egress =
-                (self.egress_attached.remove(&name)).or_else(|| self.closed_egress.remove(&name));
-            self.forget_attachment(&name);
+            let mut hooks = Hooks {
+                ingress: self.xdp_links.remove(&name).map(|link| (mode, link)),
+                egress: self.egress_attached.remove(&name),
+                is_ingress_closed: false,
+            };
+            if hooks.ingress.is_none() {
+                hooks.ingress = self.closed_ingress.remove(&name);
+                hooks.is_ingress_closed = hooks.ingress.is_some();
+            }
+            let is_egress_closed = self.closed_egress.contains_key(&name);
+            hooks.egress = hooks.egress.or_else(|| self.closed_egress.remove(&name));
             let persist = self.persist.as_ref();
-            let mode = self.attach_mode;
-            match close(&mut self.ebpf, &name, mode, persist, ingress, egress) {
-                Ok((ingress, egress)) => {
+            let closed = close(&mut self.ebpf, &name, self.attach_mode, persist, &mut hooks);
+            self.put_back(&name, hooks, closed.is_ok() || is_egress_closed);
+            match closed {
+                Ok(()) => {
                     warn!("{name} is closed: the configuration does not name this port");
-                    self.closed_ingress.insert(name.clone(), ingress);
-                    self.closed_egress.insert(name.clone(), egress);
                     self.guests.remember([name]);
                 }
                 Err(_) if if_nametoindex(&name).is_err() => {}
@@ -245,6 +263,28 @@ impl Firewall {
         Ok(())
     }
 
+    /// Keep `hooks` where they belong: those of the closed programs apart from
+    /// those that still enforce a policy.
+    fn put_back(&mut self, name: &str, hooks: Hooks, is_egress_closed: bool) {
+        if hooks.is_ingress_closed || hooks.ingress.is_none() {
+            self.forget_attachment(name);
+        }
+        match hooks.ingress {
+            Some(ingress) if hooks.is_ingress_closed => {
+                self.closed_ingress.insert(name.to_owned(), ingress);
+            }
+            Some((_, link)) => {
+                self.xdp_links.insert(name.to_owned(), link);
+            }
+            None => {}
+        }
+        let links = match is_egress_closed {
+            true => &mut self.closed_egress,
+            false => &mut self.egress_attached,
+        };
+        links.extend(hooks.egress.map(|link| (name.to_owned(), link)));
+    }
+
     /// The `present` ports without a policy that are not closed yet.
     pub(super) fn ports_to_close(&self, cfg: &RuntimeConfig, present: &[String]) -> Vec<String> {
         // Until the start is over, hooks of the previous agent count as well.
@@ -255,7 +295,11 @@ impl Firewall {
             .filter(|(role, ..)| matches!(role, LinkRole::Xdp(_)))
             .map(|(_, name, _)| name)
             .collect();
-        let hooked = |name: &str| self.xdp_links.contains_key(name) || pinned.contains(name);
+        let hooked = |name: &str| {
+            self.xdp_links.contains_key(name)
+                || self.closed_ingress.contains_key(name)
+                || pinned.contains(name)
+        };
         let mut ports = self
             .guests
             .without_policy(cfg, &self.primary, present, hooked);
@@ -496,16 +540,19 @@ impl Guard {
                 continue;
             }
             let (mode, persist) = (self.mode, self.persist.clone());
-            let (ingress, egress) = (self.ingress.remove(&name), self.egress.remove(&name));
+            let mut hooks = Hooks {
+                ingress: self.ingress.remove(&name),
+                egress: self.egress.remove(&name),
+                is_ingress_closed: false,
+            };
             let closed = self
                 .ebpf()
-                .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), ingress, egress));
+                .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), &mut hooks));
+            // All that this guard attaches is closed.
+            (self.ingress).extend(hooks.ingress.map(|hook| (name.clone(), hook)));
+            (self.egress).extend(hooks.egress.map(|hook| (name.clone(), hook)));
             match closed {
-                Ok((ingress, egress)) => {
-                    info!("{name}: closed until there is a configuration");
-                    self.ingress.insert(name.clone(), ingress);
-                    self.egress.insert(name, egress);
-                }
+                Ok(()) => info!("{name}: closed until there is a configuration"),
                 Err(_) if if_nametoindex(&name).is_err() => {}
                 Err(error) => failed.push(format!("{name}: {error:#}")),
             }
