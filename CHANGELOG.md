@@ -39,17 +39,17 @@
   and the `orch` command line.
 - `tests/e2e/port-policy.sh` checks a port's policy on the paths into it: from
   the same host (redirected, bridged, routed, load-balanced) and from another
-  host over VXLAN and Geneve. It
-  and `tests/e2e/srv6-controller.sh` now run in CI on every pull request, and so
-  does `tests/e2e/port-state.sh`, which checks whose connection state counts at
-  which port.
+  host over VXLAN and Geneve. It and `tests/e2e/srv6-controller.sh` now run in
+  CI on every pull request, and so does `tests/e2e/port-state.sh`, which checks
+  whose connection state counts at which port.
 
 ### Fixed
 
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
-  only grow, so a host that had started enough guests could no longer apply
-  its configuration, and its agent could not start.
+  only grow, so on a host that had started enough guests the agent could no
+  longer apply its configuration. It blocked all traffic, and did not start
+  again after a restart.
 
 - **A tenant port's policy covers traffic into the guest again.**
   - A security group or network with `default_action = drop` refused only what
@@ -84,9 +84,8 @@
   groups and networks with `default_action = drop` close to unmatched inbound
   traffic, those with `drop_icmp` to ICMP, members of such a group on one host
   need a rule to reach each other, and a guest that is a router or DHCP server
-  has to be marked. A transfer on
-  which a guest only receives while its agent is replaced can stall. Controllers
-  and agents both need the upgrade.
+  has to be marked. A transfer on which a guest only receives while its agent is
+  replaced can stall. Controllers and agents both need the upgrade.
 
 - ICMP errors about a guest's own packets, and answers to its DHCP requests,
   pass an inbound default drop, so path MTU discovery and address renewal work
