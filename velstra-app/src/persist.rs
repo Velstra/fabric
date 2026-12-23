@@ -251,8 +251,6 @@ pub struct StateDir {
     pub path: PathBuf,
     /// The previous agent's maps are reused; `false` means fresh tables.
     pub adopted: bool,
-    /// So are its port numbers.
-    pub numbers_adopted: bool,
 }
 
 impl Persist {
@@ -308,20 +306,13 @@ impl Persist {
         }
         let numbers = port_numbers();
         let pin = path.join(numbers.name);
-        let numbers_adopted = pin.exists()
-            && match check_pinned(&pin, &numbers) {
-                Ok(()) => true,
-                Err(error) => {
-                    warn!("not adopting pinned {}: {error:#}", numbers.name);
-                    remove_pin(&pin)?;
-                    false
-                }
-            };
-        Ok(StateDir {
-            path,
-            adopted,
-            numbers_adopted,
-        })
+        if pin.exists()
+            && let Err(error) = check_pinned(&pin, &numbers)
+        {
+            warn!("not adopting pinned {}: {error:#}", numbers.name);
+            remove_pin(&pin)?;
+        }
+        Ok(StateDir { path, adopted })
     }
 
     /// Point the loader's state maps at `dir`: reused when pinned there,

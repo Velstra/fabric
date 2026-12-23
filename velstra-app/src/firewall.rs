@@ -1019,10 +1019,10 @@ impl Firewall {
             .context("loading embedded eBPF object")?;
         // Before the first port is numbered, and before anything is attached.
         let mut numbers = KernelPortNumbers::open(&ebpf)?;
-        if state_dir
-            .as_ref()
-            .is_some_and(|dir| dir.adopted && !dir.numbers_adopted)
-        {
+        // Whether or not the numbers came with the state: the two are pinned one
+        // after the other, and only what the state holds is what must not be
+        // given out again.
+        if state_dir.as_ref().is_some_and(|dir| dir.adopted) {
             numbers.skip_used(&ebpf)?;
         }
         // The guard goes on before anything is attached; the held links among
