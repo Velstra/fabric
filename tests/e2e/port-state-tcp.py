@@ -3,9 +3,10 @@
 
     port-state-tcp.py SERVER-NS GUEST-NS SERVER-ADDRESS DIRECTORY
 
-The guest opens three connections to a server on its host and `open` appears in
+The guest opens four connections to a server on its host and `open` appears in
 DIRECTORY. Once `replaced` appears there, one is used by the guest, one by the
-server alone, and on the third the server sends without a pause throughout.
+server alone, and on the other two the server sends without a pause throughout;
+the guest has TCP keepalive on for the last one.
 Verdicts go to DIRECTORY/tcp, one "ok|bad|info text" per line.
 """
 
@@ -43,6 +44,22 @@ def stream(sock, stop):
         time.sleep(0.02)
 
 
+def watch(sock, replaced, gaps):
+    """Read until 8 s after `replaced` appears: the longest gap, and the last."""
+    last, longest, until = time.monotonic(), 0.0, None
+    sock.settimeout(0.05)
+    while until is None or time.monotonic() < until:
+        if until is None and os.path.exists(replaced):
+            until = time.monotonic() + 8
+        try:
+            sock.recv(65536)
+            now = time.monotonic()
+            longest, last = max(longest, now - last), now
+        except socket.timeout:
+            pass
+    gaps[sock] = longest, time.monotonic() - last
+
+
 def main():
     server_ns, guest_ns, address, directory = sys.argv[1:]
     lines = []
@@ -54,7 +71,7 @@ def main():
     listener = socket.create_server((address, PORT))
     enter(guest_ns)
     guests, servers = [], []
-    for _ in range(3):
+    for _ in range(4):
         guests.append(socket.create_connection((address, PORT), timeout=5))
         servers.append(listener.accept()[0])
     for guest, server in zip(guests, servers):
@@ -62,26 +79,26 @@ def main():
         server.recv(16)
         server.sendall(b"hello")
         judge(receives(guest, 5), "a connection through the older agent works")
-    stop = threading.Event()
-    threading.Thread(target=stream, args=(servers[2], stop), daemon=True).start()
+    for option, value in ((socket.TCP_KEEPIDLE, 2), (socket.TCP_KEEPINTVL, 1)):
+        guests[3].setsockopt(socket.IPPROTO_TCP, option, value)
+    guests[3].setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    stop, gaps = threading.Event(), {}
+    for server in servers[2:]:
+        threading.Thread(target=stream, args=(server, stop), daemon=True).start()
     open(os.path.join(directory, "open"), "w").close()
-    last, longest = time.monotonic(), 0.0
-    guests[2].settimeout(0.05)
-    until = None
-    while until is None or time.monotonic() < until:
-        if until is None and os.path.exists(os.path.join(directory, "replaced")):
-            until = time.monotonic() + 8
-        try:
-            guests[2].recv(65536)
-            now = time.monotonic()
-            longest, last = max(longest, now - last), now
-        except socket.timeout:
-            pass
-    silent = time.monotonic() - last
-    lines.append(f"info the server sends without a pause: longest gap {longest:.1f} s, "
-                 f"then nothing for {silent:.1f} s")
+    replaced = os.path.join(directory, "replaced")
+    watchers = [threading.Thread(target=watch, args=(g, replaced, gaps)) for g in guests[2:]]
+    for watcher in watchers:
+        watcher.start()
+    for watcher in watchers:
+        watcher.join()
+    for guest, name in zip(guests[2:], ("without a pause", "without a pause, keepalive on")):
+        longest, silent = gaps[guest]
+        lines.append(f"info the server sends {name}: longest gap {longest:.1f} s, "
+                     f"then nothing for {silent:.1f} s")
+    judge(gaps[guests[3]][1] < 1, "with keepalive on in the guest it goes on by itself")
     guests[2].sendall(b"here")
-    judge(receives(guests[2], 15), "it goes on once the guest sends")
+    judge(receives(guests[2], 15), "without, it goes on once the guest sends")
     stop.set()
     guests[0].sendall(b"again")
     judge(receives(servers[0], 5), "the guest sends: it gets through")
