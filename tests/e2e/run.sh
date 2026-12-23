@@ -239,7 +239,7 @@ PY
 
 scenario_fw_blocklist_v6() {
   section "Phase 1 — IPv6 source blocklist (dual-stack)"
-  if ! ping -6 -c0 ::1 >/dev/null 2>&1 && ! ping6 -c0 ::1 >/dev/null 2>&1; then
+  if ! ping -6 -c1 -W1 ::1 >/dev/null 2>&1 && ! ping6 -c1 -W1 ::1 >/dev/null 2>&1; then
     skip "no working IPv6 ping; skipping"
     return
   fi
