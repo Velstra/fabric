@@ -89,6 +89,7 @@ CLAIMS = {
 ROUTER = {
     "ra6": (6, "router", 134, 0, 0),
     "redirect6": (6, "router", 137, 0, 0),
+    "redirect4": (4, "redirect", 0, 0, 0),
 }
 # A connection the protected guest opens, and the answer to it. `peer` is UDP
 # between two equal ports, where either side may send first.
@@ -104,6 +105,9 @@ FLOWS = {
     "offer4": (4, "udp", 67, 68, 0),
     "asks6": (6, "udp", 546, 547, 0),
     "offer6": (6, "udp", 547, 546, 0),
+    # A client looks at the port an answer comes to, not at where it is from.
+    "lease4": (4, "udp", 1234, 68, 0),
+    "lease6": (6, "udp", 1234, 546, 0),
 }
 
 
@@ -117,7 +121,7 @@ def addresses(args, name, family):
         return "0.0.0.0", "255.255.255.255"
     if name == "asks6":
         return link_local(args.smac), "ff02::1:2"
-    if name == "offer6":
+    if name in ("offer6", "lease6"):
         return args.src6, link_local(args.dmac)
     return (args.src4, args.dst4) if family == 4 else (args.src6, args.dst6)
 
@@ -191,6 +195,13 @@ def router(name, kind, src, dst):
     return struct.pack("!IHBB16s16s", 6 << 28, len(body), 58, 255, src, dst) + body
 
 
+def redirect4(name, src, dst):
+    """An ICMP redirect: "send what is for 192.0.2.1 to me"."""
+    quoted = ipv4(dst, socket.inet_aton("192.0.2.1"), 17, struct.pack("!HHHH", 9, 9, 8, 0))
+    body = struct.pack("!BBH", 5, 1, 0) + src + quoted + MARK + name.encode() + b"\n"
+    return ipv4(src, dst, 1, body[:2] + struct.pack("!H", csum(body)) + body[4:])
+
+
 def claim(args, name, spec):
     """An ARP reply or a neighbour advertisement for one IPv4 or IPv6 address."""
     mark = MARK + name.encode() + b"\n"
@@ -219,6 +230,8 @@ def packet(name, spec, src, dst):
         return error(family, name, src, dst, sport, dport)
     if kind == "nd":
         return neighbour(name, src, dst)
+    if kind == "redirect":
+        return redirect4(name, src, dst)
     if kind == "router":
         return router(name, sport, src, dst)
     data = MARK + name.encode() + b"\n"

@@ -116,9 +116,9 @@ use velstra_common::{
     mss_clamp_csum_operands, napt_binding_matches, napt_claim, napt_find_existing, napt_port,
     napt_seed, napt_slot, nat_lifetime, plan_arp_reply, plan_forward, plan_icmp_unreachable,
     plan_irb, plan_na_reply, plan_nat, plan_server_ack, plan_server_syn, plan_srv6_irb,
-    plan_syn_ack, plan_tcp_rst, select_backend, session_hash, stateful_verdict, tcp_flags,
-    translate_to_client, translate_to_server, unaddressed_uplink_drops, v6_source_is_v4_mapped,
-    write_encap, write_srv6_encap,
+    plan_syn_ack, plan_tcp_rst, select_backend, session_hash, stateful_verdict, steers_ipv4,
+    steers_ipv6, tcp_flags, translate_to_client, translate_to_server, unaddressed_uplink_drops,
+    v6_source_is_v4_mapped, write_encap, write_srv6_encap,
 };
 
 /// Absolute CLOCK_BOOTTIME deadline, shared with the persistent TC guard. Zero
@@ -4005,12 +4005,12 @@ fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool
     address_may_be_used(ingress_if)
 }
 
-/// Whether this is a DHCP server's answer from a guest that is not marked as a
-/// router: a guest must not hand out addresses to its neighbours.
+/// Whether this port belongs to a guest that is not marked as a router. Such a
+/// guest hands out no addresses and routes to its neighbours, see
+/// [`steers_ipv4`].
 #[inline(never)]
-fn guest_serves_dhcp(ingress_if: u32, src_port: u16, dst_port: u16) -> bool {
-    matches!((src_port, dst_port), (67, 68) | (547, 546))
-        && port_flags(ingress_if) & (PORT_GUEST | PORT_ROUTER) == PORT_GUEST
+fn guest_may_not_steer(ingress_if: u32) -> bool {
+    port_flags(ingress_if) & (PORT_GUEST | PORT_ROUTER) == PORT_GUEST
 }
 
 /// Whether the gate lets a frame that is neither IP nor ARP go on: always,
@@ -4241,7 +4241,7 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
         .copied()
         .unwrap_or(GlobalConfig::DEFAULT);
 
-    if proto == ip_proto::UDP && guest_serves_dhcp(ifindex, src_port, dst_port) {
+    if steers_ipv4(proto, dst_port, icmp_type) && guest_may_not_steer(ifindex) {
         bump(Counter::DroppedNotYours);
         return Ok(xdp_action::XDP_DROP);
     }
@@ -5307,7 +5307,7 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
         bump(Counter::DroppedDefault);
         return Ok(xdp_action::XDP_DROP);
     }
-    if proto == ip_proto::UDP && guest_serves_dhcp(ifindex, src_port, dst_port) {
+    if steers_ipv6(proto, dst_port) && guest_may_not_steer(ifindex) {
         bump(Counter::DroppedNotYours);
         return Ok(xdp_action::XDP_DROP);
     }

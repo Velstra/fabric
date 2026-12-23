@@ -76,7 +76,9 @@ pub use conntrack::{
     ConntrackTimeouts, FirewallKey, FirewallState, HALF_CLOSE_MIN_S, RESET_WINDOW_MAX, ResetCheck,
     nat_lifetime,
 };
-pub use dhcp::{DHCP_FIB_NOT_FORWARDED, dhcp_fib_is_local, dhcpv4_reply_matches};
+pub use dhcp::{
+    DHCP_FIB_NOT_FORWARDED, dhcp_fib_is_local, dhcpv4_reply_matches, steers_ipv4, steers_ipv6,
+};
 pub use firewall_session::{FirewallSession, FirewallSessionKey, SessionDirection, SessionError};
 pub use flow_admission::{
     Revalidation, RuleTables, opening_verdict_v4, revalidate, rule_winner_v4,

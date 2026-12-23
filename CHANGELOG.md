@@ -74,8 +74,9 @@
     claim others in ARP or neighbour discovery. Frames in which that cannot be
     checked, such as ARP in VLAN 0, do not leave it. It may use any link-local
     address that is not known to be somebody else's.
-  - Router advertisements, redirects and DHCP answers no longer leave a guest,
-    unless its port is marked `router`.
+  - Router advertisements, ICMP and ICMPv6 redirects and everything sent to the
+    port of a DHCP client no longer leave a guest, unless its port is marked
+    `router`.
   - A port whose policy is not programmed receives nothing over the redirect
     paths, instead of being treated as open.
   - The blocklist is asked about the source inside a VXLAN, Geneve or SRv6

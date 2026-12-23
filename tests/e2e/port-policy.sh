@@ -57,7 +57,7 @@ SHAPES="vlan4 vlan6 qinq4 qinq6 $SHAPES6 ether nd6"
 policy_body() {
   case $1 in
     # What a port without a restriction does; it also proves the probes work.
-    open | bound*) echo 'default_action = "pass"' ;;
+    open | bound* | unbound) echo 'default_action = "pass"' ;;
     # Default deny towards the guest, one service open. In `shared-group` the
     # sender is in the same group: that must not vouch for what it sends.
     default-deny | shared-group | shared-group-mac | router) cat <<-T
@@ -119,7 +119,7 @@ allowed_out() { # policy
     *) allowed "$1" ;;
   esac
 }
-POLICIES="${POLICIES:-default-deny shared-group shared-group-mac default-deny-icmp deny-icmp deny-rule blocklist router bound bound-strict bound-router}"
+POLICIES="${POLICIES:-default-deny shared-group shared-group-mac default-deny-icmp deny-icmp deny-rule blocklist router bound bound-strict bound-router unbound}"
 declare -A CARRIES=()
 
 topology() {
@@ -219,11 +219,12 @@ config() { # encap policy
     printf '[[nd_neighbor]]\nvni = %s\nip = "fe80::1"\nmac = "%s"\n' $VNI $RM ;;
   esac
   while read -r tap policy vni mac a4 a6; do
-    printf '[[interface]]\nname = "%s"\npolicy = %s\nbind_mac = "%s"\n' "$tap" "$policy" "$mac"
+    printf '[[interface]]\nname = "%s"\npolicy = %s\n' "$tap" "$policy"
+    [ "$2,$tap" = unbound,tapa ] || printf 'bind_mac = "%s"\n' "$mac"
     [ "$2" = router ] || printf 'vni = %s\nguest = true\n' "$vni"
     [ -n "${OLD:-}" ] || case $2,$tap in
       # The senders of this suite answer DHCP requests.
-      bound-router,tapa | default-deny,tap[ad] | shared-group,tap[ad]) echo 'router = true' ;;
+      bound-router,tapa | unbound,tapa | default-deny,tap[ad] | shared-group,tap[ad]) echo 'router = true' ;;
       bound-strict,tapa) echo 'strict_link_local = true' ;;
     esac
     # Without addresses a sender may use any, and any form of frame.
@@ -501,9 +502,37 @@ identity() { # label policy
 	$A6 refused na-other@ext
 	fe80::ff:fe00:a01 $says ra6
 	fe80::ff:fe00:a01 $says redirect6
+	$A4 $says redirect4
 	$A4 $says offer4
 	$A6 $says offer6
+	$A4 $says lease4
+	$A6 $says lease6
 	T
+}
+
+# The control for `identity`: everything it expects to be refused arrives from a
+# port that is bound to nothing and marked `router`, so what stops it there is
+# the check.
+unchecked() { # label
+  local name from
+  for name in arp-other arp-mac na-other arp-other@v0 na-other@v0 udp4-53@v0 arp-other@tags \
+    arp-other@snap na-other@ext ra6 redirect6 redirect4 offer4 offer6 lease4 lease6; do
+    from=$A6
+    case $name in ra6 | redirect6) from=fe80::ff:fe00:a01 ;; esac
+    for _ in 1 2; do
+      listen_start
+      nse ppa python3 -B "$PROBE" send eth0 --smac $AM --dmac $BM --src4 $A4 --dst4 $B4 \
+        --src6 $from --dst6 $B6 --claim4 $R4 --claim6 $R6 --only "$name"
+      listen_stop
+      [ -z "$SEEN" ] || break
+      sleep 1
+    done
+    if [ "$SEEN" = "$name" ]; then
+      ok "$1: $name arrives from a port without an identity"
+    else
+      bad "$1: $name does not arrive from a port without an identity"
+    fi
+  done
 }
 
 run_one() { # mode encap policy
@@ -516,7 +545,7 @@ run_one() { # mode encap policy
   LISTED=""
   [ "$policy" = blocklist ] && LISTED="--live4 $L4 --live6 $L6"
   # What a guest claims is checked where it sends, whatever carries it on.
-  case $policy in bound*) [ "$encap" = "${ENCAPS%% *}" ] && [ "$encap" != none ] || return ;; esac
+  case $policy in *bound*) [ "$encap" = "${ENCAPS%% *}" ] && [ "$encap" != none ] || return ;; esac
   config "$encap" "$policy" >"$WORKDIR/pp.toml"
   VELSTRA_E2E_XDP_MODE=$mode agent_start pph -- --iface tapa --iface tapb --iface tapd \
     --iface up0 --config "$WORKDIR/pp.toml" || { bad "$mode/$encap/$policy: agent start"; return; }
@@ -528,10 +557,14 @@ run_one() { # mode encap policy
     agent_stop
     return
   fi
-  case $policy in bound*)
+  case $policy in *bound*)
     attach_bridge
     sleep 0.3
-    identity "$label, $policy" "$policy"
+    if [ "$policy" = unbound ]; then
+      unchecked "$label, $policy"
+    else
+      identity "$label, $policy" "$policy"
+    fi
     attach_direct
     agent_stop
     return ;;
