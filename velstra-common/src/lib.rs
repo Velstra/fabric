@@ -109,9 +109,9 @@ pub use packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_ENFORCE_MAC, PORT_ENFORCE_V4,
     PORT_ENFORCE_V6, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey, RawFraming,
     ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_passes_unfiltered, icmp_reply_probe,
+    ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_passes_unfiltered, hides_ip, icmp_reply_probe,
     icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
-    llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
+    is_vlan_tag, llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
 };
 pub use parse::{ParseResult, parse_frame};
 pub use policy::{

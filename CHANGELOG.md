@@ -12,12 +12,18 @@
 - **Rules for what leaves through an overlay port hold for IPv6.** A frame that
   arrives over VXLAN or Geneve is delivered past the port's TC egress hook, and
   the stage that does so looked only at IPv4 rules. It now evaluates IPv6 rules
-  and connection state as that hook does. A port whose policy is not programmed receives nothing on this path.
+  and connection state as that hook does. A port whose policy is not programmed
+  receives nothing on this path.
 - **The blocklist is asked about the source inside a tunnel.** For a frame that
   arrived over VXLAN, Geneve or SRv6 only the outer source was looked up. The
   source inside is now compared as well when the data plane delivers the frame
   to a port itself. Under `blocklist_ingress_only` a listed source may still
   answer.
+- **IP behind a VLAN tag that arrived in a tunnel no longer passes a port that
+  can refuse something.** Rules and blocklist cannot be asked about it, so it is
+  dropped on this path and counted as `egress_tagged_dropped`. A port that lets
+  everything out, without a blocklist and without a block set at run time, still
+  gets such frames.
 
 ### Changed
 

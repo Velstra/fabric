@@ -1018,7 +1018,7 @@ impl Firewall {
                 .context("closing the initial datapath gate")?;
         }
         let prepared = prepare_host_config(cfg)?;
-        let plan = PolicyPlan::new(&ebpf, cfg, &prepared)?;
+        let plan = PolicyPlan::new(&ebpf, cfg, &prepared, false)?;
         let mut tries = crate::policy_tries::PolicyTries::default();
         // This object's ordinary packet programs have not been attached yet;
         // unlike a live rewrite, initialization has no readers to drain.
@@ -2223,7 +2223,8 @@ impl Firewall {
         }
         // Resolved and checked against every trie's capacity while traffic
         // still flows: a configuration that cannot fit costs no blip (DP-17).
-        let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared)?;
+        let blocks = !reset && !self.runtime_blocks.is_empty();
+        let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared, blocks)?;
         self.applied_intent.begin();
         let previous = self.applied.clone();
         let previous_host = self.applied_host.clone();
@@ -2292,7 +2293,8 @@ impl Firewall {
             Err(error) => {
                 let rollback = (|| -> Result<()> {
                     self.sync_egress_attachments(&previous)?;
-                    let previous_plan = PolicyPlan::new(&self.ebpf, &previous, &previous_host)?;
+                    let previous_plan =
+                        PolicyPlan::new(&self.ebpf, &previous, &previous_host, blocks)?;
                     apply_config_quiesced(
                         &mut self.ebpf,
                         &previous,
@@ -2916,6 +2918,14 @@ impl Firewall {
     /// Accepts a bare address as well as a CIDR — a detector reports the host it
     /// saw, not a prefix — and picks the v4 or v6 trie from what parses.
     fn write_block(&mut self, cidr: &str, insert: bool) -> Result<()> {
+        self.write_block_entries(cidr, insert)?;
+        // The other blocks still count when this one goes.
+        let blocks = insert || !self.runtime_blocks.is_empty();
+        let policies = crate::local_destination::concrete(&self.applied, &self.applied_host.local);
+        program_globals(&mut self.ebpf, &policies.policies, blocks)
+    }
+
+    fn write_block_entries(&mut self, cidr: &str, insert: bool) -> Result<()> {
         let policies: Vec<PolicyId> = self.applied.policies.iter().map(|p| p.id).collect();
         if let Ok(v4) = parse_cidr_v4(cidr) {
             let (prefix, addr) = v4.lpm_key();
@@ -4166,6 +4176,8 @@ pub(crate) struct RateLimitPlan {
 pub(crate) struct PolicyPlan {
     limits: RateLimitPlan,
     tries: crate::policy_tries::PolicyTries,
+    /// Sources are blocked at run time, in every policy.
+    runtime_blocks: bool,
 }
 
 impl PolicyPlan {
@@ -4174,13 +4186,22 @@ impl PolicyPlan {
     /// rule expanded into the host routes `host` observed (DP-16) — exactly
     /// as `apply_config_quiesced` writes it, so rate-limit slot indices and
     /// trie entries describe the same rule list.
-    fn new(ebpf: &Ebpf, cfg: &RuntimeConfig, host: &PreparedHostConfig) -> Result<Self> {
+    fn new(
+        ebpf: &Ebpf,
+        cfg: &RuntimeConfig,
+        host: &PreparedHostConfig,
+        runtime_blocks: bool,
+    ) -> Result<Self> {
         let concrete = crate::local_destination::concrete(cfg, &host.local);
         let policies = &concrete.policies;
         let limits = rate_limit_plan(policies)?;
         let tries = crate::policy_tries::desired(policies, &limits.slots, rule_ifindex)?;
         crate::policy_tries::check_capacity(ebpf, &tries)?;
-        Ok(Self { limits, tries })
+        Ok(Self {
+            limits,
+            tries,
+            runtime_blocks,
+        })
     }
 }
 
@@ -4199,6 +4220,29 @@ fn program_rate_limits(ebpf: &mut Ebpf, plan: &RateLimitPlan) -> Result<()> {
     Ok(())
 }
 
+/// `policy`'s `CONFIG` entry. `blocks`: sources are blocked at run time.
+fn global_entry(policy: &PolicyConfig, blocks: bool) -> GlobalConfig {
+    let mut global = policy.global;
+    if blocks || policy.refuses_leaving() {
+        global.flags |= ConfigFlags::REFUSES_LEAVING;
+    }
+    global
+}
+
+/// Write every policy's `CONFIG` entry.
+fn program_globals(ebpf: &mut Ebpf, policies: &[PolicyConfig], blocks: bool) -> Result<()> {
+    let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
+        ebpf.map_mut("CONFIG")
+            .ok_or_else(|| anyhow!("CONFIG map missing"))?,
+    )?;
+    for policy in policies {
+        config
+            .insert(policy.id, global_entry(policy, blocks), 0)
+            .with_context(|| format!("writing CONFIG for policy {}", policy.id))?;
+    }
+    Ok(())
+}
+
 /// Write every policy's `CONFIG` and `PORTAL_GATES` entry, then bring the six
 /// policy tries from what was `written` to the plan by difference.
 fn program_policies(
@@ -4208,17 +4252,7 @@ fn program_policies(
     written: &mut crate::policy_tries::PolicyTries,
 ) -> Result<()> {
     program_rate_limits(ebpf, &plan.limits)?;
-    {
-        let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
-            ebpf.map_mut("CONFIG")
-                .ok_or_else(|| anyhow!("CONFIG map missing"))?,
-        )?;
-        for policy in policies {
-            config
-                .insert(policy.id, policy.global, 0)
-                .with_context(|| format!("writing CONFIG for policy {}", policy.id))?;
-        }
-    }
+    program_globals(ebpf, policies, plan.runtime_blocks)?;
     {
         // C20: the gate entry and the policy's portal flag are written by the
         // same apply, in this order, so the flag is never set while the gate it
@@ -6784,6 +6818,21 @@ fn is_drop_counter(counter: Counter) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_entry_says_whether_it_or_a_run_time_block_can_refuse() {
+        let open = RuntimeConfig::passthrough().policies.remove(0);
+        let mut listing = open.clone();
+        listing.blocklist = vec![parse_cidr_v4("192.0.2.1/32").unwrap()];
+        for (policy, alone) in [(&open, false), (&listing, true)] {
+            let refuses =
+                |blocks| global_entry(policy, blocks).has_flag(ConfigFlags::REFUSES_LEAVING);
+            assert_eq!(refuses(false), alone);
+            assert!(refuses(true));
+            // The configuration itself, which peers compare, stays as it was.
+            assert!(!policy.global.has_flag(ConfigFlags::REFUSES_LEAVING));
+        }
+    }
 
     #[test]
     fn startup_preloads_exactly_the_xdp_programs_start_up_loads() {

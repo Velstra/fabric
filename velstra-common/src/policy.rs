@@ -446,11 +446,15 @@ pub enum Counter {
     /// packet is refused instead of overwriting it (DP-24). Reason subset of
     /// DroppedRule.
     NatClaimCollision = 54,
+    /// IP behind a VLAN tag that arrived in a tunnel was refused: the port it
+    /// was for has a policy that can refuse something, and the rules and the
+    /// blocklist cannot be asked about it. Reason subset of EgressDropped.
+    EgressTaggedDropped = 55,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 55;
+    pub const COUNT: u32 = 56;
 
     /// The array index of this counter.
     #[inline]
@@ -511,6 +515,7 @@ impl Counter {
             52 => Counter::FragmentNatTranslated,
             53 => Counter::NatOpenerRequired,
             54 => Counter::NatClaimCollision,
+            55 => Counter::EgressTaggedDropped,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -582,6 +587,7 @@ impl Counter {
             Counter::FragmentNatTranslated => "fragment_nat_translated",
             Counter::NatOpenerRequired => "nat_opener_required",
             Counter::NatClaimCollision => "nat_claim_collision",
+            Counter::EgressTaggedDropped => "egress_tagged_dropped",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1340,7 +1346,8 @@ mod tests {
             "egress_nat_unsupported_dropped"
         );
         assert_eq!(Counter::NatClaimCollision.index(), 54);
-        assert_eq!(Counter::COUNT, 55);
+        assert_eq!(Counter::EgressTaggedDropped.index(), 55);
+        assert_eq!(Counter::COUNT, 56);
     }
 
     #[test]

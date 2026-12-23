@@ -1349,6 +1349,20 @@ pub struct PolicyConfig {
     pub portal: Option<PortalGate>,
 }
 
+impl PolicyConfig {
+    /// Whether this policy can refuse something that leaves its interfaces: by
+    /// default, by a rule for that direction, or by a blocklist, which is asked
+    /// about the source of what arrived in a tunnel as well.
+    pub fn refuses_leaving(&self) -> bool {
+        self.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+            || !self.blocklist.is_empty()
+            || !self.blocklist6.is_empty()
+            || self.port_rules.iter().any(|rule| {
+                rule.action != Action::Pass && rule.scope & velstra_common::PORT_RULE_IN_ONLY == 0
+            })
+    }
+}
+
 /// One resolved firewall rule. `src` and `dst` are the optional address
 /// constraints (`None` == any) and are mutually exclusive — the parser refuses a
 /// rule carrying both, since the two live in different longest-prefix tries.
@@ -4942,6 +4956,38 @@ mod port_binding_tests {
         assert_eq!(both.mac, Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
         assert_eq!(both.v4.len(), 1);
         assert_eq!(both.v6.len(), 1);
+    }
+
+    #[test]
+    fn a_policy_says_whether_it_can_refuse_what_leaves() {
+        let refuses = |policy: &str| {
+            toml::from_str::<FileConfig>(&format!("[[policy]]\nid = 5\n{policy}"))
+                .unwrap()
+                .resolve()
+                .unwrap()
+                .policies
+                .iter()
+                .find(|p| p.id == 5)
+                .unwrap()
+                .refuses_leaving()
+        };
+        let rule = |action: &str, direction: &str| {
+            format!(
+                "[[policy.port_rule]]\nproto = \"tcp\"\nport = 22\naction = \"{action}\"\n{direction}"
+            )
+        };
+        assert!(!refuses(""));
+        // The default action and an `in` rule are about what comes in from there.
+        assert!(!refuses("default_action = \"drop\"\nstateful = true"));
+        assert!(!refuses(&rule("drop", "direction = \"in\"")));
+        assert!(!refuses(&rule("pass", "")));
+        assert!(refuses(&rule("drop", "")));
+        assert!(refuses(&rule("drop", "direction = \"out\"")));
+        assert!(refuses("egress_default_drop = true"));
+        assert!(refuses("blocklist = [\"192.0.2.0/24\"]"));
+        assert!(refuses(
+            "blocklist = [\"2001:db8::/32\"]\nblocklist_ingress_only = true"
+        ));
     }
 
     /// A port may carry several addresses, because in practice it does.

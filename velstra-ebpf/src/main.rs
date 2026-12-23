@@ -105,11 +105,11 @@ use velstra_common::{
     SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict,
     admit_established_egress_reply, blocklist_refuses_egress, blocklist_refuses_ingress,
     build_encap, build_srv6_encap, check_cookie, csum_replace_u32, decide, decide_egress,
-    decode_vni, epoch_of, ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp,
+    decode_vni, epoch_of, ethertype_passes_unfiltered, gate_admits_unauthenticated, hides_ip, icmp,
     icmp_checksum, icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused,
-    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, legacy_napt_seed, lpm_key_addr,
-    make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches, napt_claim,
-    napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
+    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, is_vlan_tag, legacy_napt_seed,
+    lpm_key_addr, make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches,
+    napt_claim, napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
     plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply, plan_nat, plan_server_ack,
     plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst, select_backend, session_hash,
     stateful_verdict, tcp_flags, translate_to_client, translate_to_server,
@@ -1148,6 +1148,26 @@ fn guest_policy(target: u32) -> Option<(PolicyId, GlobalConfig)> {
     Some((policy_id, cfg))
 }
 
+/// The type of a frame behind up to two VLAN tags; a tag's own type if there
+/// are more, or if the frame ends first.
+#[inline(always)]
+fn behind_tags(data: usize, end: usize, ether_type: u16) -> u16 {
+    let mut kind = ether_type;
+    let mut at = EthHdr::LEN;
+    for _ in 0..2 {
+        if !is_vlan_tag(kind) {
+            break;
+        }
+        let head = conntrack::read_head4(data, end, at);
+        if head == u64::MAX {
+            break;
+        }
+        kind = ((head >> 16) as u16).swap_bytes();
+        at += 4;
+    }
+    kind
+}
+
 /// XDP devmap delivery does not traverse the destination tap's TC egress
 /// classifier. Apply its guest-ingress policy after overlay decapsulation and
 /// before redirecting the inner frame into that tap.
@@ -1163,7 +1183,19 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
         return Ok(false);
     }
     if ethertype != ETHERTYPE_IPV4 {
-        return Ok(true); // ARP and other link control remain usable.
+        // ARP and other link control remain usable. IP behind a VLAN tag cannot
+        // be judged here, so a port that can refuse something does not get it.
+        if cfg.has_flag(ConfigFlags::REFUSES_LEAVING)
+            && hides_ip(
+                ethertype,
+                behind_tags(ctx.data(), ctx.data_end(), ethertype),
+            )
+        {
+            bump(Counter::EgressTaggedDropped);
+            bump(Counter::EgressDropped);
+            return Ok(false);
+        }
+        return Ok(true);
     }
     let ip = unsafe { &*ptr_at::<Ipv4Hdr>(ctx, EthHdr::LEN)? };
     let ihl = ip.ihl() as usize;
