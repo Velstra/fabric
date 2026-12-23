@@ -9,6 +9,10 @@
   only grow until the next boot, also when a tunnel or a dial-up link is set up
   again. With the first such interface the agent could no longer apply its
   configuration, blocked all traffic, and did not start again after a restart.
+- **Rules for what leaves through an overlay port hold for IPv6.** A frame that
+  arrives over VXLAN or Geneve is delivered past the port's TC egress hook, and
+  the stage that does so looked only at IPv4 rules. It now evaluates IPv6 rules
+  and connection state as that hook does. A port whose policy is not programmed receives nothing on this path.
 
 ### Changed
 
