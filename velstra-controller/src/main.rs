@@ -803,7 +803,7 @@ async fn re_derive(shared: &Shared) -> Result<()> {
 }
 
 /// Name every group and network whose guests refuse unmatched traffic only
-/// because of `default_action`, once each. Versions up to 0.6.0 let it in.
+/// because of `default_action`, once each. 0.5.0 and 0.6.0 let it in.
 async fn announce_closed_by_default(shared: &Shared) {
     let closed = shared
         .with_topology(Topology::closed_by_default_action)
@@ -813,7 +813,7 @@ async fn announce_closed_by_default(shared: &Shared) {
         if seen.insert(name.clone()) {
             warn!(
                 "{name}: default_action also refuses unmatched traffic into its guests, which \
-                 versions up to 0.6.0 let in; add rules for what they serve, or set \
+                 0.5.0 and 0.6.0 let in; add rules for what they serve, or set \
                  inbound_default to \"drop\" to confirm this or to \"allow\" to open them"
             );
         }
@@ -2625,6 +2625,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
         drop(evpn);
         shared.recompute(&mut state);
     }
+    // What the topology file or the replicated snapshot already holds. A log
+    // entry replayed later goes through `re_derive`.
+    announce_closed_by_default(&shared).await;
 
     // Bootstrap the cluster (run once, on one node). On a restart the cluster is
     // already initialised — bootstrapping again is a harmless no-op, so a failure
