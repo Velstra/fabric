@@ -1537,6 +1537,36 @@ mod tests {
         }
     }
 
+    /// A controller of an older release refuses a file with keys it does not
+    /// know, so a fabric that uses none of them must be able to go back.
+    #[test]
+    fn a_setting_nobody_made_is_not_written_to_the_file() {
+        let text = r#"
+            [[host]]
+            id = "h1"
+            vtep = "10.10.0.1"
+            underlay_iface = "eth0"
+            underlay_mac = "02:00:00:00:00:01"
+            [[network]]
+            vni = 5000
+            name = "blue"
+            subnet = "192.168.100.0/24"
+            [[security_group]]
+            name = "web"
+            default_action = "drop"
+            [[port]]
+            network = 5000
+            host = "h1"
+            tap = "tap0"
+            security_group = "web"
+        "#;
+        let topo = build(&toml::from_str(text).unwrap()).unwrap();
+        let saved = toml::to_string(&to_file(&topo)).unwrap();
+        for key in ["inbound_default", "strict_link_local", "router"] {
+            assert!(!saved.contains(key), "{key} in {saved}");
+        }
+    }
+
     fn segment_of(cfg: &NodeConfig) -> &velstra_proto::EthernetSegment {
         assert_eq!(cfg.ethernet_segments.len(), 1, "one segment per host");
         &cfg.ethernet_segments[0]

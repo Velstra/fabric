@@ -105,26 +105,25 @@ impl KernelPortNumbers {
     /// whose numbers were not adopted with it.
     pub fn skip_used(&mut self, ebpf: &Ebpf) -> Result<()> {
         let flows = duplicate(ebpf, "FW_FLOWS")?;
-        let (mut cursor, mut largest) = (None, 0);
+        let mut cursor = None;
         loop {
             let batch = crate::reclaim::lookup_batch::<FirewallKey, FirewallState>(
                 &flows, cursor, SCAN_BATCH,
             )?;
-            largest = batch
-                .entries
-                .iter()
-                .map(|(_, state)| state.receiver())
-                .fold(largest, u32::max);
+            self.skip_named(batch.entries.iter().map(|(_, state)| state))?;
             match batch.next {
                 Some(next) => cursor = Some(next),
-                None => break,
+                None => return Ok(()),
             }
         }
-        self.start_above(largest)
     }
 }
 
 impl<S: Store> PortNumbers<S> {
+    fn skip_named<'a>(&mut self, flows: impl Iterator<Item = &'a FirewallState>) -> Result<()> {
+        self.start_above(flows.map(FirewallState::receiver).max().unwrap_or(0))
+    }
+
     fn start_above(&mut self, used: u32) -> Result<()> {
         let next = self.next()?.max(used.saturating_add(1));
         self.0.set(NEXT, counter(next))
@@ -362,5 +361,26 @@ mod tests {
         assert_eq!((of(&n, 7), of(&n, 8)), (PortNumber::MAX, 0));
         n.attaching(7, None);
         assert_eq!(of(&n, 7), 0);
+    }
+
+    #[test]
+    fn a_new_count_starts_above_every_number_adopted_state_names() {
+        let named = |number| FirewallState {
+            last_seen_ns: 0,
+            age_ns: 0,
+            phase: 0,
+            reply: 0,
+            acks: [0; 2],
+            windows: [0; 2],
+            track: FirewallState::receiver_track(number),
+        };
+        let mut n = numbers();
+        // Batches in any order; state of nobody in particular names zero.
+        n.skip_named([named(3), named(17), named(0)].iter())
+            .unwrap();
+        n.skip_named([named(9)].iter()).unwrap();
+        n.skip_named([].iter()).unwrap();
+        n.sync(&BTreeMap::from([(7, guest(100, 1))])).unwrap();
+        assert_eq!(of(&n, 7), 18);
     }
 }
