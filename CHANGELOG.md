@@ -86,6 +86,10 @@
   on at different times. Now it reacts when the device appears, and a port opens
   with all its rules at once. A new port closes the packet gate once instead of
   twice. See [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
+- **A guest's port that cannot be filtered is taken down** until it can be. It
+  stayed open, with an error in the log.
+- **A start that fails no longer leaves guests open.** Without persistence, they
+  stayed so until a controller answered.
 - **`--auto-policy` applies to a port again after a configuration stops naming
   it.** The port was left with policy 0.
 - **Hooks follow their devices.** A port that was created again or renamed while

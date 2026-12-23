@@ -31,7 +31,8 @@ use velstra_config::RuntimeConfig;
 
 use super::{
     AttachMode, Firewall, InterfaceLink, attach_tc, attach_with_fallback, if_nametoindex,
-    kernel_interfaces, load_programs, program_link_layer, swap_pinned,
+    kernel_interfaces, link_is_down, load_programs, program_link_layer, set_link, set_link_up,
+    swap_pinned,
 };
 use crate::{
     persist::{LinkRole, Persist, PinnedHook},
@@ -241,7 +242,14 @@ impl Firewall {
     }
 
     /// Tell `guard` which ports are guests' and which it has to leave alone.
-    pub(super) fn tell(&self, guard: &mut Guard) {
+    pub(super) fn tell(&mut self, guard: &mut Guard) {
+        for name in std::mem::take(&mut self.unfiltered) {
+            guard.take_down(&name);
+        }
+        guard.bring_up(|name| {
+            self.xdp_links.contains_key(name)
+                || (self.closed_ingress.contains_key(name) && self.closed_egress.contains_key(name))
+        });
         guard.hooked = (self.xdp_links.values())
             .chain(self.closed_ingress.values().map(|(_, link)| link))
             .map(|link| link.ifindex)
@@ -290,14 +298,17 @@ impl Firewall {
             }
             let is_egress_closed = self.closed_egress.contains_key(&name);
             hooks.egress = hooks.egress.or_else(|| self.closed_egress.remove(&name));
+            let had_egress = hooks.egress.is_some();
             let persist = self.persist.as_ref();
             let closed = close(&mut self.ebpf, &name, self.attach_mode, persist, &mut hooks);
+            if hooks.ingress.is_none() || (had_egress && hooks.egress.is_none()) {
+                self.unfiltered.push(name.clone());
+            }
+            // Also if only its hook told that it is a guest's, and that is gone.
+            self.guests.remember([name.clone()]);
             self.put_back(&name, hooks, closed.is_ok() || is_egress_closed);
             match closed {
-                Ok(()) => {
-                    warn!("{name} is closed: the configuration does not name this port");
-                    self.guests.remember([name]);
-                }
+                Ok(()) => warn!("{name} is closed: the configuration does not name this port"),
                 Err(_) if if_nametoindex(&name).is_err() => {}
                 Err(error) if filtered => failed.push(format!("{name}: {error:#}")),
                 Err(error) => error!("{name} is open, closing it failed: {error:#}"),
@@ -489,6 +500,9 @@ pub struct Guard {
     egress: BTreeMap<String, Egress>,
     /// The devices (by index) that the firewall has a hook on.
     hooked: HashSet<u32>,
+    /// The ports that could not be filtered and are down for that, with the index
+    /// of the device.
+    down: BTreeMap<String, u32>,
     /// Whether an uplink runs the recovery filter.
     is_recovering: bool,
 }
@@ -509,6 +523,7 @@ impl Guard {
             ingress: BTreeMap::new(),
             egress: BTreeMap::new(),
             hooked: HashSet::new(),
+            down: BTreeMap::new(),
             is_recovering: false,
         }
     }
@@ -533,7 +548,8 @@ impl Guard {
                 .with_context(|| format!("giving {} back to the host", hook.iface))?;
             warn!(
                 "{}: the agent before was interrupted during an update; until a configuration \
-                 is in force it lets in only {plan}",
+                 is in force it lets in only {plan}. If the way to the controllers needs a \
+                 routing protocol, name it in --recovery-allow",
                 hook.iface
             );
         }
@@ -660,6 +676,9 @@ impl Guard {
             let closed = self
                 .ebpf()
                 .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), &mut hooks));
+            if hooks.ingress.is_none() {
+                self.take_down(&name);
+            }
             // All that this guard attaches is closed.
             (self.ingress).extend(hooks.ingress.map(|hook| (name.clone(), hook)));
             (self.egress).extend(hooks.egress.map(|hook| (name.clone(), hook)));
@@ -669,10 +688,53 @@ impl Guard {
                 Err(error) => failed.push(format!("{name}: {error:#}")),
             }
         }
+        let closed: HashSet<String> = (self.ingress.keys())
+            .filter(|name| self.egress.contains_key(*name))
+            .cloned()
+            .collect();
+        self.bring_up(|name| closed.contains(name));
         if !failed.is_empty() {
             bail!("could not close {}", failed.join("; "));
         }
         Ok(())
+    }
+
+    /// Without a hook nothing else keeps a guest from sending.
+    fn take_down(&mut self, name: &str) {
+        let Ok(ifindex) = if_nametoindex(name) else {
+            return;
+        };
+        if link_is_down(name) {
+            return;
+        }
+        match set_link(name, "down") {
+            Ok(()) => {
+                error!(
+                    "{name} cannot be filtered and was taken down. It comes up again once it can be"
+                );
+                self.down.insert(name.to_owned(), ifindex);
+            }
+            Err(error) => error!("{name} is open, and taking it down failed: {error:#}"),
+        }
+    }
+
+    /// Bring the ports up again that have their hooks now.
+    fn bring_up(&mut self, is_filtered: impl Fn(&str) -> bool) {
+        self.down
+            .retain(|name, index| if_nametoindex(name).is_ok_and(|now| now == *index));
+        let ready: Vec<String> = (self.down.keys())
+            .filter(|name| is_filtered(name))
+            .cloned()
+            .collect();
+        for name in ready {
+            match set_link_up(&name) {
+                Ok(()) => {
+                    info!("{name} is filtered and up again");
+                    self.down.remove(&name);
+                }
+                Err(error) => error!("{name} stays down: {error:#}"),
+            }
+        }
     }
 
     /// The hooks of the closed ports, for the firewall to take over.

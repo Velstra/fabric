@@ -824,6 +824,8 @@ pub struct Firewall {
     /// policy gives them to the firewall's own programs, egress first.
     closed_ingress: BTreeMap<String, (XdpMode, InterfaceLink<XdpLink>)>,
     closed_egress: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    /// Guests' ports that just lost a hook, for the guard to take down.
+    unfiltered: Vec<String>,
     /// A device with a hook has another name since the last reconcile.
     renamed: bool,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
@@ -1364,6 +1366,7 @@ impl Firewall {
             guard: guard.clone(),
             closed_ingress,
             closed_egress,
+            unfiltered: Vec::new(),
             renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),
@@ -5274,17 +5277,21 @@ fn link_is_down(name: &str) -> bool {
         .is_some_and(|flags| flags & libc::IFF_UP as u32 == 0)
 }
 
-/// `ip link set dev <name> up`, through the pinned iproute2 the appliance hands
-/// the agent.
 fn set_link_up(name: &str) -> Result<()> {
+    set_link(name, "up")
+}
+
+/// `ip link set dev <name> <state>`, through the pinned iproute2 the appliance
+/// hands the agent.
+fn set_link(name: &str, state: &str) -> Result<()> {
     let ip = std::env::var("VELSTRA_IP_BIN").unwrap_or_else(|_| "ip".into());
     let output = std::process::Command::new(ip)
-        .args(["link", "set", "dev", name, "up"])
+        .args(["link", "set", "dev", name, state])
         .output()
-        .context("running ip link set up")?;
+        .context("running ip link set")?;
     anyhow::ensure!(
         output.status.success(),
-        "ip link set dev {name} up: {}",
+        "ip link set dev {name} {state}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())

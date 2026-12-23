@@ -81,6 +81,8 @@ With a controller, the agent closes a guest's port as soon as the kernel reports
 
 Between the creation of the device and the hook a few milliseconds pass, and if no agent runs, more. So create the device first, and start the guest when `ip -details link show dev <port>` names an XDP program other than `velstra_closed`. The agent puts that one on last, so both directions are filtered then. The CNI plugin waits for it. If your `ip` prints only the number of the program, `bpftool prog show id <number>` has the name.
 
+If a guest's port cannot be filtered, for example because another program has the place of the hook, the agent takes the port down and logs an error. It brings the port up again once the hooks are on. If the agent ends in between, the port stays down: `ip link set <port> up`.
+
 ### While no agent runs
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.

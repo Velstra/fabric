@@ -244,6 +244,40 @@ automatic() {
   quiet e1 e2
 }
 
+# Another program has the place of the hook, so the port cannot be closed.
+occupied() {
+  section "new port — it cannot be filtered"
+  local other since
+  guest g1
+  ip netns exec node "$BIN" run --iface tap-g1 --xdp-mode skb >"$WORKDIR/other.log" 2>&1 &
+  other=$!
+  _AGENTS+=("$other")
+  wait_for 20 grep -q 'Velstra is live' "$WORKDIR/other.log" || { bad "cannot take the place"; return; }
+  listen
+  sleep 1
+  configure "g1:7"
+  wait_for 10 grep -q 'tap-g1.*taken down' "$LAST_LOG" || bad "the agent does not say so"
+  since=$(now)
+  sleep 3
+  listened
+  if [ "$(open_for g1)" -lt 500 ]; then
+    bad "the guest was not heard before, so nothing here proves anything"
+  fi
+  report "a port that cannot be filtered" "$(open_for g1 "$since")"
+  kill "$other"
+  configure "g1:8"
+  sleep 5
+  listen
+  sleep 1
+  listened
+  if [ "$(open_for g1)" -gt 500 ]; then
+    ok "it works once it can be"
+  else
+    bad "it stays down"
+  fi
+  quiet g1
+}
+
 # The last configuration was applied, and then the start fails: the pins of the
 # agent before cannot be removed. No hook is left, and no controller answers.
 failed() {
@@ -286,6 +320,7 @@ main() {
   single_controller --config-dir "$WORKDIR/nodes"
   configured_later
   configured_before
+  occupied
   reserved
   busy
   automatic
