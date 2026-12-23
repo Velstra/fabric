@@ -61,7 +61,7 @@ Agents ask the controllers in an order that depends on the node ID, so they spre
 
 The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. The agent does not use a file that is damaged, that is from another node ID, that others can write, or that a later version wrote with settings this one does not know. Its log and its status say why. Without a usable file it closes the guests' ports it knows, which it keeps in a second file, and waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
 
-If a newer configuration cannot be applied, the one before stays in force and on disk, so a restart does not change what is enforced. The agent logs the error and tries again.
+If a newer configuration cannot be applied, the one before stays on disk. It also stays in force, unless the agent logs that the firewall remains closed: then nothing passes until a later try succeeds or the agent restarts with the older one. The agent logs the error and tries again.
 
 If the agent cannot save a configuration, for example because the disk is full, it removes the older one, because that might open what is closed now. Its status says so, and it tries again every 10 seconds. If the node restarts before that works, it waits for a controller.
 
@@ -289,6 +289,8 @@ An agent that has received such a configuration refuses one without this informa
    2. Stop the old agent.
    3. Install the new one, add `--guest-prefix` to its unit if all guests' ports share a prefix, and start it.
    4. Once it is ready, bring the guests back.
+
+   The new agent has no configuration on disk yet, so it keeps the guests' ports closed until a controller answers. One that uses Wren and has just started may take 30 seconds for that. The same holds later if the file was damaged or removed.
 4. Add new nodes only with the new agent.
 
 Step 3 needs an empty node because an agent of 0.6 takes its filters with it when it stops. Until the new one has its own, a guest that keeps running can send and receive everything. In our tests, with the new agent started right after the old one ended, that took
