@@ -58,7 +58,7 @@ use velstra_config::RuntimeConfig;
 use velstra_proto::NodeConfig;
 
 use crate::{
-    applied::Store,
+    applied::{SharedStore, Store, finish_saving, locked},
     controller_client::Reporter,
     controller_watch::{Backoff, ConfigFeed},
     firewall::{AttachMode, Firewall, Guard, GuestPorts, SharedGuard, Unfiltered},
@@ -524,7 +524,7 @@ async fn run(args: RunArgs) -> Result<()> {
             Some(started) => started,
             None => {
                 let Some((received, config)) =
-                    wait_for_config(&mut from, &guard, &recovery, &mut stop).await
+                    wait_for_config(&mut from, &guard, &recovery, store.problem(), &mut stop).await
                 else {
                     return Ok(());
                 };
@@ -539,13 +539,17 @@ async fn run(args: RunArgs) -> Result<()> {
     };
     drop(guard);
     let firewall = Arc::new(Mutex::new(firewall));
+    let store = feed.as_ref().map(|(_, store)| store.clone());
     let served = enforce(&args, initial, tls, &firewall, ha_state, feed, &mut stop).await;
+    // Kept until the end: an update takes this lock before that of the store.
+    let firewall = firewall.lock().await;
+    store.iter().for_each(finish_saving);
     // Whatever ended it, a persisting agent leaves its pinned hooks enforcing
     // for the next one rather than detaching them (DP-12).
-    firewall.lock().await.keep_attached_for_restart();
+    firewall.keep_attached_for_restart();
     served?;
 
-    match firewall.lock().await.read_stats() {
+    match firewall.read_stats() {
         Ok(stats) => {
             write_statistics("Final", &stats);
         }
@@ -635,9 +639,13 @@ async fn wait_for_config(
     feed: &mut ConfigFeed,
     guard: &SharedGuard,
     recovery: &recovery::Plan,
+    unusable: Option<String>,
     stop: &mut Shutdown,
 ) -> Option<(NodeConfig, RuntimeConfig)> {
-    notify::status("Waiting for a configuration from a controller");
+    let reason = unusable.map_or_else(String::new, |reason| format!(". {reason}"));
+    notify::status(&format!(
+        "Waiting for a configuration from a controller{reason}"
+    ));
     let first = first_config(feed);
     tokio::pin!(first);
     let is_recovering = firewall::lock(guard).is_recovering();
@@ -669,15 +677,6 @@ fn keep_applied(store: &mut Store, config: &NodeConfig, guests: &BTreeSet<String
     if let Err(error) = store.save(config, guests) {
         error!("the next start will not have this configuration: {error:#}");
     }
-}
-
-/// Shared by the task that saves configurations and the one that tries again.
-type SharedStore = Arc<std::sync::Mutex<Store>>;
-
-fn locked(store: &SharedStore) -> std::sync::MutexGuard<'_, Store> {
-    store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The interfaces that the host needs itself, as far as they are known before
@@ -1010,10 +1009,10 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
-        let mut is_unsaved = false;
+        let mut has_problem = false;
         if let Some(store) = &store {
             let mut store = locked(store);
-            if store.problem().is_some() && saved.elapsed() >= SAVE_INTERVAL {
+            if store.is_unsaved() && saved.elapsed() >= SAVE_INTERVAL {
                 saved = tokio::time::Instant::now();
                 match store.retry() {
                     Ok(()) => info!("the configuration is on disk now"),
@@ -1021,12 +1020,12 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
                 }
             }
             if let Some(problem) = store.problem() {
-                is_unsaved = true;
+                has_problem = true;
                 status = format!("{status}. {problem}");
             }
         }
         let changed = before.as_ref() != Some(&status);
-        if changed && (is_unsaved || !unfiltered.is_empty()) {
+        if changed && (has_problem || !unfiltered.is_empty()) {
             error!("{status}");
         }
         if !ready && (unfiltered.is_empty() || started.elapsed() >= READY_AT_THE_LATEST) {
@@ -1104,15 +1103,22 @@ async fn watch_updates(
                 continue;
             }
         };
-        let (applied, guests) = {
+        let applied = {
             let mut firewall = firewall.lock().await;
+            // Taken first, see `finish_saving`.
+            let mut store = locked(&store);
             let applied = firewall.reconfigure(&cfg);
-            (applied, firewall.known_guests().clone())
+            let guests = firewall.known_guests().clone();
+            // Saving can take long, and others wait for the firewall.
+            drop(firewall);
+            if applied.is_ok() {
+                keep_applied(&mut store, &node_config, &guests);
+            }
+            applied
         };
         match applied {
             Ok(()) => {
                 backoff.reset();
-                keep_applied(&mut locked(&store), &node_config, &guests);
                 log_policy(
                     &format!("applied controller update v{}", node_config.version),
                     &cfg,

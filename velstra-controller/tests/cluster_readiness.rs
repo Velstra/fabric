@@ -22,6 +22,7 @@ use velstra_proto::{
     velstra_control_client::VelstraControlClient,
     velstra_orchestrator_client::VelstraOrchestratorClient,
 };
+use velstra_raft::network::pb::{RaftMsg, raft_service_client::RaftServiceClient};
 
 /// Longer than an election or a confirmation takes, also on a busy machine.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -352,6 +353,43 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     while member.try_wait().unwrap().is_none() {
         assert!(asked.elapsed() < Duration::from_secs(5), "still running");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Tell the leader what a third member would that has seen a later change of the
+/// settings. The others refuse it.
+async fn report_a_later_change(cluster: &Cluster) {
+    for member in 0..2 {
+        let report = r#"{"member":3,"applied":0,"cluster":0,"changed":1000000}"#;
+        let message = RaftMsg {
+            data: report.into(),
+        };
+        let mut client = RaftServiceClient::new(cluster.channel(0, member));
+        let _ = client.confirm(message).await;
+    }
+}
+
+/// The leader ran an earlier version when an override was set, so its state is
+/// complete and still lacks it. It waits for the member that knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_that_lacks_settings_does_not_answer() {
+    let mut cluster = Cluster::new("lacks", false);
+    cluster.start(0);
+    cluster.start(1);
+    cluster.write(add_host).await;
+    for member in 0..2 {
+        cluster.served(member).await;
+    }
+    let end = Instant::now() + PATIENCE;
+    let is_silent = async |member| unavailable(cluster.config(member, "h1").await);
+    while !is_silent(0).await && !is_silent(1).await {
+        assert!(Instant::now() < end, "the leader still answers");
+        report_a_later_change(&cluster).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // That member is gone, and nobody else has more.
+    for member in 0..2 {
+        cluster.served(member).await;
     }
 }
 

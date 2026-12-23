@@ -463,6 +463,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_that_missed_a_change_lacks_settings() {
+        let node = RaftNode::start(1).await.unwrap();
+        assert!(!node.lacks_settings(&Confirmed::default()).await);
+        let changed = Confirmed {
+            changed: 5,
+            ..Confirmed::default()
+        };
+        assert!(node.lacks_settings(&changed).await);
+    }
+
+    #[tokio::test]
     async fn three_node_cluster_replicates_a_port_to_all_members() {
         // Three nodes, each with a raft gRPC server on a localhost port.
         let addrs = ["127.0.0.1:24021", "127.0.0.1:24022", "127.0.0.1:24023"];

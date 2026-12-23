@@ -3,8 +3,8 @@
 //! Wren sends what it knows at once, but after a reboot its BGP sessions are
 //! still coming up, and a config without their routes would take these away from
 //! agents that have them. Wren does not tell when it is done, so this asks for
-//! its sessions: once all of them are up and no route has come for a while,
-//! nothing more is expected.
+//! its sessions: once all of them are up, there are routes, and no more have come
+//! for a while, nothing more is expected.
 
 use std::{
     path::{Path, PathBuf},
@@ -109,7 +109,8 @@ impl Settling {
         match (routes, sessions) {
             (_, Some(Sessions::None)) => true,
             (None, _) => false,
-            (Some(_), Some(Sessions::AllUp)) => is_quiet || is_late,
+            // A route reflector sends its routes only once it has them itself.
+            (Some(count), Some(Sessions::AllUp)) => (is_quiet && count > 0) || is_late,
             // A neighbour that is gone for good.
             (Some(_), Some(Sessions::SomeUp)) => is_late,
             (Some(count), _) => is_late && count > 0,
@@ -192,8 +193,14 @@ mod tests {
         use Sessions::{AllDown, AllUp, SomeUp};
         // Without EVPN there is nothing to wait for.
         assert_eq!(seconds(|_| (None, Some(Sessions::None))).await, Some(0));
-        // A fabric without routes.
-        assert_eq!(seconds(|_| (Some(0), Some(AllUp))).await, Some(3));
+        // A fabric without routes looks like one whose route reflector is up and
+        // sends them later.
+        assert_eq!(seconds(|_| (Some(0), Some(AllUp))).await, Some(30));
+        let reflected = |at| match at {
+            0..12 => (Some(0), Some(AllUp)),
+            _ => (Some(5), Some(AllUp)),
+        };
+        assert_eq!(seconds(reflected).await, Some(15));
         // The first list has one route, and the others are still coming.
         let converging = |at| match at {
             0..5 => (Some(1), Some(SomeUp)),

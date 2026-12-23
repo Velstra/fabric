@@ -59,7 +59,9 @@ Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints
 
 Agents ask the controllers in an order that depends on the node ID, so they spread over all of them. An agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in its order, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
 
-The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. The agent does not use a file that is damaged, that is from another node ID, that others can write, or that a later version wrote with settings this one does not know. Without a usable file it closes the guests' ports it knows, which it keeps in a second file, and waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. The agent does not use a file that is damaged, that is from another node ID, that others can write, or that a later version wrote with settings this one does not know. Its log and its status say why. Without a usable file it closes the guests' ports it knows, which it keeps in a second file, and waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+
+If a newer configuration cannot be applied, the one before stays in force and on disk, so a restart does not change what is enforced. The agent logs the error and tries again.
 
 If the agent cannot save a configuration, for example because the disk is full, it removes the older one, because that might open what is closed now. Its status says so, and it tries again every 10 seconds. If the node restarts before that works, it waits for a controller.
 
@@ -158,7 +160,7 @@ A controller gives out a configuration only if it knows it to be current:
 
 - A node that no topology, file or override names gets the error `not found`, not an empty configuration.
 - A member of a cluster needs a leader, contact with the majority, and everything committed so far. It confirms this every second. Without a confirmation for 10 seconds it ends its config streams, and its agents ask the others.
-- A controller with `--wren-socket` waits after its start until Wren's BGP sessions are up and its routes have not changed for 3 seconds. Otherwise its agents would lose learned routes until then. After 30 seconds it stops waiting, unless Wren has neither a route nor a session. Agents that have a configuration then keep it for up to two minutes after the controller's start and get no changes, while agents without one are served. Without EVPN in Wren there is nothing to wait for.
+- A controller with `--wren-socket` waits after its start until Wren's BGP sessions are up, it has routes, and these have not changed for 3 seconds. Otherwise its agents would lose learned routes until then. After 30 seconds it stops waiting, unless Wren has neither a route nor a session. Agents that have a configuration then keep it for up to two minutes after the controller's start and get no changes, while agents without one are served. That includes a configuration set with `admin set`: to close a guest in that time, run `ip link set <port> down` on its node. Without EVPN in Wren there is nothing to wait for.
 - A node file that cannot be used is not served. Its node keeps the last valid configuration, or gets an error if there never was one. The same holds for all nodes while the directory cannot be read. The controller logs an error, `velstra-controller admin list` shows the problem, and `GET /v1/nodes` counts them in `problems`.
 
 In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.
@@ -173,16 +175,7 @@ Its agent then gets an empty configuration. Once `admin list` shows a new versio
 
 A controller that has just started cannot know which files were there before. If an agent asks for a node that nothing names, the controller warns, and `admin list` shows the node.
 
-Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A configuration set with `admin set` needs no copy. The cluster keeps it on every member until `admin delete`. Send both commands to the leader.
-
-`admin set` replaces everything the node has, and until `admin delete` no change of the fabric reaches the node. A file that names only the guest to be closed therefore cuts off all others: their ports close, or lose their network. `admin set` prints a warning with the ports concerned, and `admin list` shows it. To stop a single guest from sending, bind its port to a security group that drops by default. This replaces the group the port had, changes nothing for the others, and still holds after the guest has moved:
-
-```sh
-velstra-controller orch add-security-group --name quarantine --default-action drop --drop-icmp true
-velstra-controller orch bind-port --port <port> --group quarantine
-```
-
-The group's `egress_default_drop` also refuses what others send to the guest. It can be set only through the API.
+Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A [configuration set by hand](#set-a-configuration-by-hand) needs no copy.
 
 A controller without a cluster keeps these configurations in `overrides.toml` in its `--state-dir`, `/var/lib/velstra-controller` by default. It refuses `admin set` if it cannot write there, and does not start if it cannot use the file, because agents would then get the configuration that was replaced. That is so if the file is damaged, if a later version wrote it with settings this one does not know, or if everyone can write it. In a container, put the directory on a volume.
 
@@ -191,6 +184,72 @@ A cluster does not use this file. A controller that starts as a member (`--node-
 The controller uses a file that is new or has changed only after it has read it twice alike, half a second apart. It cannot see that a file was cut off for good at the end of a line, so write files next to the directory and move them into it.
 
 During an upgrade, a controller of this version answers agents once the leader runs this version too. See [Upgrade from 0.6](#upgrade-from-06).
+
+### Set a configuration by hand
+
+`velstra-controller admin set` puts a file in force on one node, whatever the fabric or its node file says, for example to close a guest at once. **It replaces the whole configuration of the node.** A guest's port that the file does not name is closed. One that it names without its `vni`, or without the overlay, is cut off from its network. So write down everything the node needs, not only what changes. `admin set` prints a warning with the ports that it cuts off, and `admin list` shows it.
+
+If only one guest has to stop sending, a security group that drops by default is simpler. It replaces the group its port had, changes nothing for the others, and still holds after the guest has moved:
+
+```sh
+velstra-controller orch add-security-group --name quarantine --default-action drop --drop-icmp true
+velstra-controller orch bind-port --port <port> --group quarantine
+```
+
+The group's `egress_default_drop` also refuses what others send to the guest. It can be set only through the API.
+
+This closes `tap-a` and keeps `tap-b`, which reaches a guest on another node through a tunnel:
+
+```toml
+# node1.toml
+[[policy]]                      # for the guest to close
+id = 1
+default_action = "drop"
+drop_icmp = true
+
+[[policy]]                      # for all others
+id = 2
+
+[overlay]
+local_vtep = "10.0.0.1"
+underlay_iface = "eth0"
+
+[[interface]]
+name = "tap-a"
+policy = 1
+vni = 5000
+
+[[interface]]
+name = "tap-b"
+policy = 2
+vni = 5000
+bind_mac = "02:00:00:00:00:0b"
+
+[[neighbor]]                    # tap-b
+vni = 5000
+ip = "192.168.100.11"
+mac = "02:00:00:00:00:0b"
+
+[[neighbor]]                    # the guest on the other node
+vni = 5000
+ip = "192.168.100.12"
+mac = "02:00:00:00:00:0c"
+
+[[tunnel]]
+vni = 5000
+inner_dst = "192.168.100.12"
+remote_vtep = "10.0.0.2"
+via_mac = "02:00:00:00:01:02"   # the next hop
+out_iface = "eth0"
+```
+
+```sh
+velstra validate node1.toml
+velstra-controller admin --endpoint <leader admin URL> set --node node1 --file node1.toml
+velstra-controller admin --endpoint <leader admin URL> delete --node node1   # back to the fabric
+```
+
+Routes, services and rules of the node belong into the file as well. While it is in force, changes of the fabric do not reach the node. A cluster keeps it on every member until `admin delete`. Send both commands to the leader.
 
 ### After restoring a cluster
 
@@ -203,6 +262,8 @@ Every configuration from a cluster carries its place in the cluster's history, a
    ```
 
    Otherwise it has the ID of the old one, and its history grows with every change. An agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete.
+
+   To keep the agents of other nodes away until then, start every member with `--listen 127.0.0.1:50051`. Agents get their configuration only through this address, so leave the other options as they are. When `admin list` shows the new ID, start the members one by one with the usual `--listen`.
 2. Bring the fabric up to date: hosts, networks, ports and security groups that were added or changed after the backup, and configurations set with `admin set`.
 3. Make the agents accept it:
 
@@ -237,7 +298,7 @@ Step 3 needs an empty node because an agent of 0.6 takes its filters with it whe
 | the new agent without it | 2 to 4 seconds |
 | back to the agent of 0.6 | 1.5 to 4.5 seconds |
 
-A slower or busier machine takes longer, and so does installing the new agent between the two. This happens once: later agents take the filters over.
+A slower or busier machine takes longer, and so does installing the new agent between the two. This happens once: later agents take the filters over, except with `--persist false` or without a bpffs (see [While no agent runs](#while-no-agent-runs)).
 
 While controllers of both versions run:
 

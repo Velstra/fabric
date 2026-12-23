@@ -69,7 +69,8 @@
 ### Fixed
 
 - **A restarted controller waits for the routes from Wren** before it answers
-  agents, until BGP has converged. They used to lose the learned routes
+  agents, until BGP has converged. If all sessions are up and there is no route,
+  it waits 30 seconds for one, because a route reflector may send them later. They used to lose the learned routes
   meanwhile. See [When a controller does not
   answer](docs/agent.md#when-a-controller-does-not-answer).
 - **Differences between controllers show up.** The leader warns if a node's file

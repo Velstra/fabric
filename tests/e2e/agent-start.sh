@@ -114,7 +114,7 @@ interrupted() {
   state_lost
   # By name, which takes an answer from the name server as well.
   CONTROLLER=http://controller.test:50051
-  hold_policy "a start without a controller and without a configuration" 5 agent_begin --iface eth0
+  hold_closed "a start without a controller and without a configuration" 5 agent_begin --iface eth0
   CONTROLLER=
   if live; then bad "the agent runs without a configuration"; fi
   if wait_for 10 host_answers && opens 22; then
@@ -160,7 +160,11 @@ rebooted() {
   local digest
   digest=$(find "$STATE" -type f -name applied)
   truncate -s -1 "$digest"
-  agent_begin --iface eth0 --guest-prefix 'tap-*'
+  python3 ./probe.py notified "$WORKDIR/status" true >"$WORKDIR/status.txt" &
+  local listener=$!
+  _AGENTS+=("$listener")
+  wait_for 5 test -S "$WORKDIR/status"
+  NOTIFY="$WORKDIR/status" agent_begin --iface eth0 --guest-prefix 'tap-*'
   if wait_for 10 refused && wait_for 5 routed_refused && ! live; then
     ok "without a usable one guests are closed until a controller answers"
   else
@@ -175,6 +179,12 @@ rebooted() {
   else
     bad "a guest that starts meanwhile is open"
   fi
+  if grep -q 'cannot use .*applied' "$WORKDIR/status.txt"; then
+    ok "its status says why it waits"
+  else
+    bad "its status does not say why it waits: $(tail -1 "$WORKDIR/status.txt")"
+  fi
+  kill "$listener"
   controller
   if wait_for 20 live && wait_for 10 routed && refused; then
     ok "the configuration opens the ports it names"
@@ -241,7 +251,8 @@ stuck() {
   nsenter -t "$KEEPER" -m -n python3 "$PWD/probe.py" gates /sys/fs/bpf/velstra 1 &
   local writer=$!
   _AGENTS+=("$writer")
-  hold_policy "a start fails after it took the hooks over" 8 agent_begin --iface eth0
+  # Its gate stays closed for guests until a controller answers.
+  hold_closed "a start fails after it took the hooks over" 8 agent_begin --iface eth0
   # The writer has to hit a short moment of the start, and can miss it.
   for _ in 1 2 3; do
     grep -q 'cannot apply the last configuration' "$LAST_LOG" && break
@@ -378,7 +389,8 @@ crowded() {
   local crowd=$!
   _AGENTS+=("$crowd")
   wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
-  hold_policy "a port that cannot be closed" 8 without_refused
+  # Every further try closes the whole node for some seconds.
+  hold_closed "a port that cannot be closed" 8 without_refused
   if grep -q 'could not close' "$LAST_LOG"; then
     ok "the agent says so"
   else

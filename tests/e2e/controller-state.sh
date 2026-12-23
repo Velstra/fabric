@@ -138,7 +138,7 @@ cluster() {
   hold "a new fabric knows only the host, and has the longer history" 5 grow_the_log
   after=$(last_entry 1)
   [ "$after" -gt "$before" ] || bad "it has not: $after entries after $before"
-  hold_policy "an operator makes agents accept it before it is complete" 8 adopt
+  hold_closed "an operator makes agents accept it before it is complete" 8 adopt
   # An agent without a controller asks again only every few seconds.
   if wait_for 10 disconnected; then
     ok "ports that the fabric does not know yet are closed"
@@ -184,7 +184,7 @@ overrides() {
     bad "an override cuts guests off without a word: $warning"
   fi
   quarantine "1 2 3"
-  wait_for 10 refused || { bad "the override is not in force"; return; }
+  wait_for 10 refused && connected || { bad "the override is not in force"; return; }
   for id in 1 2 3; do
     nse ops "$CTL" admin --endpoint "$(admin "$id")" list | grep -q "leader $id," && leader=$id
   done
@@ -266,7 +266,7 @@ files() {
   valid_file
   hold "the controller restarts before its directory is there" 8 restart_without_directory
   mv "$WORKDIR/unmounted" "$WORKDIR/nodes"
-  hold_policy "the file names no interface" 8 without_interfaces
+  hold_closed "the file names no interface" 8 without_interfaces
   if wait_for 10 unnamed_is_closed; then
     ok "a port that the file no longer names is closed"
   else
