@@ -416,7 +416,7 @@ impl Guard {
         if !self.guests.close {
             return persist.sweep_unused_generations();
         }
-        for hook in persist.cut_off_hooks()? {
+        for hook in persist.cut_off_hooks(RECOVERY_PROGRAM)? {
             if self.is_a_guests(&hook.iface) {
                 info!("{}: closed since an interrupted update", hook.iface);
                 continue;

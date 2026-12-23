@@ -128,7 +128,8 @@ rebooted() {
   section "agent start — after a reboot"
   controller_kill 1
   reboot
-  if refused; then bad "the reboot leaves filters behind, so nothing here proves anything"; fi
+  # The kernel detaches them a moment later.
+  wait_for 5 answered || bad "the reboot leaves filters behind, so nothing here proves anything"
   agent_begin --iface eth0
   if wait_for 20 live && refused && routed; then
     ok "the last configuration is in force before a controller answers"
@@ -192,7 +193,7 @@ devices() {
   agent_end KILL
   nse node ip link del tap-refused
   refused_link
-  if refused; then bad "a new device has a filter, so nothing here proves anything"; fi
+  wait_for 5 answered || bad "a new device has a filter, so nothing here proves anything"
   agent_begin --iface eth0
   if wait_for 20 live && wait_for 6 refused; then
     ok "a device that was created again while no agent ran is filtered"
@@ -207,6 +208,68 @@ devices() {
     ok "so is one with the same index while it runs"
   else
     bad "a new device with an old index is open"
+  fi
+}
+
+# A member of the cluster on the node itself, which its peers reach through the
+# uplink of the agent.
+member() { # ns id address
+  mkdir -p "$WORKDIR/raft/$2"
+  local extra=()
+  [ "$2" = 1 ] && extra=(--bootstrap --peer "1=$UPLINK:50053" --peer "2=10.99.0.2:50053" \
+    --peer "3=10.99.0.3:50053")
+  ip netns exec "$1" "$CTL" serve --node-id "$2" --raft-dir "$WORKDIR/raft/$2" \
+    --listen "$3:50051" --admin-listen "$3:50052" --raft-listen "$3:50053" \
+    --config-dir "$WORKDIR/nodes" --poll-interval 1 "${extra[@]}" >>"$WORKDIR/m$2.log" 2>&1 &
+  CTL_PID[$2]=$!
+  _AGENTS+=("$!")
+}
+the_others_return() {
+  agent_begin --iface eth0 --controller "http://$UPLINK:50051"
+  sleep 2
+  opens 50053 || bad "the peers cannot reach the controller"
+  member c2 2 10.99.0.2
+}
+colocated() {
+  section "agent start — a controller on the same node"
+  agent_end TERM
+  controller_kill 1
+  STATE="$WORKDIR/state-colocated"
+  machine c2 2
+  machine c3 3
+  member c3 3 10.99.0.3
+  member c2 2 10.99.0.2
+  member node 1 "$UPLINK"
+  agent_begin --iface eth0 --controller "http://$UPLINK:50051"
+  if ! wait_for 40 live || ! wait_for 10 refused; then
+    bad "agent start"
+    return
+  fi
+  # A power failure during an update, which the file of the last configuration
+  # and one of the controllers do not survive.
+  killed_during_an_update
+  controller_kill 1
+  controller_kill 2
+  controller_kill 3
+  state_lost
+  member node 1 "$UPLINK"
+  agent_begin --iface eth0 --controller "http://$UPLINK:50051" --recovery-tcp-port 22
+  sleep 2
+  if opens 50053; then
+    bad "peers are let in without being asked for, so nothing here proves anything"
+  fi
+  agent_end TERM
+  hold_policy "the cluster forms again through the closed uplink" 12 the_others_return
+  if grep -q '22, 179, 50051, 50053' "$LAST_LOG"; then
+    ok "the log names what is let in"
+  else
+    bad "nobody hears what is let in"
+  fi
+  if wait_for 40 live && wait_for 10 routed && refused; then
+    ok "and the node gets its configuration from it"
+  else
+    bad "the controllers do not find each other"
+    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
   fi
 }
 
@@ -309,6 +372,7 @@ main() {
   rebooted
   devices
   failed
+  colocated
 }
 
 main "$@"

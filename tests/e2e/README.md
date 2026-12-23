@@ -24,7 +24,8 @@ round trip; verify the backend application and the return path separately. See [
 
 Losing controllers has two scripts of its own, `controller-failover.sh` (also
 needs `ss`) and `controller-state.sh` (also needs `python3`). `agent-restart.sh` (`python3`,
-kernel 6.6) restarts the agent. Each takes about three minutes.
+kernel 6.6) restarts the agent, and `agent-start.sh` (the same) starts it under
+bad conditions. Each takes three to four minutes.
 
 Shortest Path Bridging has its own script, which also needs a wren with SPB:
 `sudo WREN_BIN=/path/to/wren ./tests/e2e/spb.sh` (see [the handbook page](../../docs/spb.md)).

@@ -219,8 +219,10 @@ struct RunArgs {
     state_dir: PathBuf,
 
     /// TCP ports on which an uplink admits new connections while the agent has
-    /// no configuration and the one before was killed during an update. 0 is no
-    /// port. At most eight.
+    /// no configuration and the one before was killed during an update. The
+    /// default is ssh, BGP and a controller with its usual ports; name the ports
+    /// of etcd or of a controller that listens elsewhere. 0 is no port. At most
+    /// eight.
     #[arg(long, value_delimiter = ',', default_values_t = velstra_common::RECOVERY_TCP_PORTS)]
     recovery_tcp_port: Vec<u16>,
 

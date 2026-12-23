@@ -8,8 +8,10 @@
 //! and guests have closed hooks of their own.
 
 /// The TCP ports on which a new connection is admitted unless the operator
-/// names others: ssh and BGP.
-pub const RECOVERY_TCP_PORTS: [u16; 2] = [22, 179];
+/// names others: ssh, BGP, and a controller on this host, for its agents and for
+/// its peers. Without the last one a cell whose controllers run on its own nodes
+/// might never form its cluster again after a power failure.
+pub const RECOVERY_TCP_PORTS: [u16; 4] = [22, 179, 50051, 50053];
 /// How many the operator can name.
 pub const MAX_RECOVERY_TCP_PORTS: u32 = 8;
 

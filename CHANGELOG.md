@@ -36,8 +36,28 @@
   are in place, so that guests can be started after it. See
   [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).
 
+- **The agent keeps its last configuration on disk** (`--state-dir`) and applies
+  it at its start, before a controller answers. `velstra forget-configuration`
+  removes it.
+
+### Changed
+
+- **With a controller, a guest's port without a policy is closed.** A port that a
+  configuration no longer names used to lose its filter. `--auto-attach` without
+  a valid `--auto-policy` closes ports the configuration does not name, and
+  `--guest-prefix` closes ports from the agent's start on. See [Ports without a
+  policy](docs/agent.md#ports-without-a-policy).
+- **Upgrade the controllers before the agents**, and read [Upgrade from
+  0.6](docs/agent.md#upgrade-from-06) first: guests on a node are not filtered
+  while its agent is replaced this time.
+
 ### Fixed
 
+- **An agent killed during an update no longer locks the host out.** The next one
+  applies the configuration on disk. Without one the uplink lets in what the
+  host needs to get a configuration (`--recovery-tcp-port`).
+- **Hooks follow their devices.** A port that was created again or renamed while
+  no agent ran could count as filtered without a filter.
 - **A restart no longer opens interfaces or ends connections.** An agent with
   persistence that failed during its start detached the hooks it had already
   taken over. One with `--auto-attach` detached those of all guests at every

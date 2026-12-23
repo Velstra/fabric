@@ -200,31 +200,38 @@ impl Persist {
     }
 
     /// The hooks whose programs refuse everything, because the agent they belong
-    /// to was interrupted while it changed its configuration.
-    pub fn cut_off_hooks(&self) -> Result<Vec<PinnedHook>> {
+    /// to was interrupted while it changed its configuration, and those that run
+    /// `recovery` since an earlier start.
+    pub fn cut_off_hooks(&self, recovery: &str) -> Result<Vec<PinnedHook>> {
         let shut: HashSet<u32> = (self.generations()?.iter())
             .filter_map(|generation| generation.gate)
             .filter(|(_, state)| *state != CONFIG_READY)
             .map(|(id, _)| id)
             .collect();
-        if shut.is_empty() {
-            return Ok(Vec::new());
-        }
         let hooks = self.hooks()?;
-        let maps = maps_of_programs(&hooks);
+        let programs = programs_of(&hooks);
         Ok((hooks.into_iter())
             .filter(|hook| {
-                (maps.get(&hook.facts.program))
-                    .is_some_and(|maps| maps.iter().any(|map| shut.contains(map)))
+                (programs.get(&hook.facts.program)).is_some_and(|program| {
+                    program.is_called(recovery) || program.maps.iter().any(|map| shut.contains(map))
+                })
             })
             .collect())
     }
 
-    /// Remove the programs of starts that failed. Those a hook still runs stay.
+    /// Remove the programs of starts that failed. Those a hook still runs stay,
+    /// and all of them if that is not known of every hook.
     pub fn sweep_unused_generations(&self) -> Result<()> {
         let generations = self.generations()?;
         let hooks = self.hooks()?;
-        let used: HashSet<u32> = (maps_of_programs(&hooks).into_values()).flatten().collect();
+        let programs = programs_of(&hooks);
+        let known = |hook: &PinnedHook| programs.contains_key(&hook.facts.program);
+        if hooks.len() != self.link_pins()?.len() || !hooks.iter().all(known) {
+            return Ok(());
+        }
+        let used: HashSet<u32> = (programs.values())
+            .flat_map(|program| program.maps.iter().copied())
+            .collect();
         for generation in generations {
             if generation.gate.is_some_and(|(id, _)| !used.contains(&id)) {
                 info!("removing the programs of a start that failed");
@@ -269,8 +276,21 @@ fn read_gate(path: &std::path::Path) -> Result<(u32, u32)> {
     Ok((id, gate.get(&0, 0)?))
 }
 
-/// The maps each program behind `hooks` uses.
-fn maps_of_programs(hooks: &[PinnedHook]) -> HashMap<u32, Vec<u32>> {
+/// What the kernel knows about a program behind a hook.
+struct Loaded {
+    /// The kernel keeps the first 15 bytes.
+    name: Vec<u8>,
+    maps: Vec<u32>,
+}
+
+impl Loaded {
+    fn is_called(&self, name: &str) -> bool {
+        !self.name.is_empty() && self.name == name.as_bytes()[..name.len().min(15)]
+    }
+}
+
+/// The programs behind `hooks`, by their kernel ID.
+fn programs_of(hooks: &[PinnedHook]) -> HashMap<u32, Loaded> {
     let wanted: HashSet<u32> = hooks.iter().map(|hook| hook.facts.program).collect();
     if wanted.is_empty() {
         return HashMap::new();
@@ -279,6 +299,12 @@ fn maps_of_programs(hooks: &[PinnedHook]) -> HashMap<u32, Vec<u32>> {
     aya::programs::loaded_programs()
         .filter_map(Result::ok)
         .filter(|program| wanted.contains(&program.id()))
-        .filter_map(|program| Some((program.id(), program.map_ids().ok()??)))
+        .filter_map(|program| {
+            let loaded = Loaded {
+                name: program.name().to_vec(),
+                maps: program.map_ids().ok()??,
+            };
+            Some((program.id(), loaded))
+        })
         .collect()
 }

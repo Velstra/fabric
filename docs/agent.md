@@ -59,31 +59,61 @@ Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints
 
 Agents ask the controllers in an order that depends on the node ID, so they spread over all of them. An agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in its order, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
 
-At its start the agent waits until a controller has a configuration for its node ID, and attaches nothing before that. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. A damaged file, or one of another node ID, is not used. Without a usable file the agent waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+
+### Ports without a policy
+
+With a controller, a guest's port that the configuration does not name is closed in both directions. That is what happens when a fabric is rebuilt and does not know all its ports yet, or when a node file loses an `[[interface]]`. The port opens with its policy as soon as a configuration names it. `systemctl status` and the log name closed ports.
+
+An interface counts as a guest's port if one of these is true:
+
+- It belongs to a network (`vni`), or is a tap or veth, and a configuration has named it before. The agent remembers the names, also across restarts.
+- Its name starts with `--guest-prefix`.
+- Its name starts with `--auto-attach`, and `--auto-policy` is not given or names a policy that does not exist.
+
+The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an overlay, or an interface that it was never asked to filter. A guest's port that no configuration has named yet is such an interface, so set `--guest-prefix` if all guests' ports share one. A network card, bond, bridge or VLAN that a configuration no longer names loses its filter, as before. With a local `--config` nothing is closed: the file is the operator's own.
 
 ### While no agent runs
 
-With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent waits for its configuration, replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing.
+With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.
 
-This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
+An XDP hook that is taken over keeps its attach mode. To change `--xdp-mode`, run `velstra release-datapath` between two agents.
+
+This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning, its status says that nothing filters the node once it stops, and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it, and a second one with `--controller` ends. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
 
 To take the filters away for good, stop the agent and run `velstra release-datapath`.
 
 Not covered:
 
 - A guest interface created while no agent runs has no filter until the agent is back.
-- The first start after an agent that kept nothing, for example one of an earlier version, finds nothing to take over.
+- The first start after an agent that kept nothing, for example one of an earlier version, finds nothing to take over. See [Upgrade from 0.6](#upgrade-from-06).
 - SPB ports (`[spb]`) are not kept.
+
+### An agent that was killed during an update
+
+While it changes its configuration the agent refuses all packets, and if it is killed at that moment, its hooks go on doing so. If the uplink is an `--iface`, that cuts the host off as well. The next agent repairs this with the configuration on disk.
+
+If that is missing or damaged, guests stay closed, and the uplink lets in only this until a controller has sent a configuration:
+
+- answers to connections that the host opened, and to its DNS and DHCP requests
+- ICMP, OSPF and BFD
+- new TCP connections to the ports in `--recovery-tcp-port`
+
+The default ports are 22 (ssh), 179 (BGP), 50051 and 50053 (a controller on this host, for agents and for its peers). If the host runs etcd, or a controller on other ports, name all of them, for example `--recovery-tcp-port 22,179,2379,2380,50051,50053`. Otherwise controllers that run on such nodes may not find each other after a power failure. The agent logs which ports it lets in.
 
 ### Start guests after the agent
 
-After a boot nothing filters a guest until the agent is there. The agent tells systemd that it is ready (`Type=notify`) once every interface its configuration names and that exists has its hooks. Order whatever starts guests after it:
+After a boot nothing filters a guest until the agent is there. The agent tells systemd that it is ready (`Type=notify`) once every interface its configuration names and that exists has its hooks. If one cannot be filtered, it is ready after 30 seconds all the same, and its status names the interface. Order whatever starts guests after it:
 
 ```ini
 # velstra-agent.service
 [Service]
 Type=notify
 ExecStart=/usr/bin/velstra run --iface eth0 --controller https://10.0.0.1:50051 ...
+StateDirectory=velstra
+StateDirectoryMode=0700
+# Stopping the agent leaves its filters in place. `velstra release-datapath`
+# removes them, and opens the guests on this node.
 Restart=always
 # The agent waits for a controller as long as it takes.
 TimeoutStartSec=infinity
@@ -130,6 +160,15 @@ Do not leave this out for a cluster restored from a backup. It has the ID of the
 
 All controllers must run a version that knows the ID. A controller of an earlier version drops it, and the cluster gets a new one after the next upgrade. After going back to such a version and forward again, check the fabric and run the command.
 
-An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. If you go back to such a version, restart the agents.
+An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. The information is on disk, so a restart does not change that. If you go back to such a version, stop each agent, run `velstra forget-configuration` and start it again. Guests' ports stay closed in between.
+
+### Upgrade from 0.6
+
+Upgrade the controllers first, then the agents one node at a time. Add nodes only with the new agent.
+
+- A running agent of 0.6 keeps its configuration while the controllers are replaced.
+- An agent of 0.6 that is not registered yet cannot start against a new controller. It asks for its configuration before it registers its host, and the new controller has none for it. The new agent registers first.
+- An agent of 0.6 takes its hooks with it when it stops, and with them the filters of its guests. Move the guests away or stop them before you replace the agent on a node.
+- Set `--guest-prefix` in the new agent's unit before its first start. It then closes these ports before it asks a controller, so guests that did keep running are cut off for a moment instead of open. Between the end of the old agent and the start of the new one they are open even so.
 
 [Controller setup](quickstart.md) · [Mutual TLS in Kubernetes](kubernetes.md#mtls)
