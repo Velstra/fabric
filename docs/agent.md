@@ -179,13 +179,14 @@ During an upgrade, a controller of this version answers agents once the leader r
 
 `velstra-controller admin set` puts a file in force on one node, whatever the fabric or its node file says, for example to close a guest at once. **It replaces the whole configuration of the node.** A guest's port that the file does not name is closed. One that it names without its `vni`, or without the overlay, is cut off from its network. So write down everything the node needs, not only what changes.
 
-This closes `tap-a` and keeps `tap-b`, which reaches a guest on another node through a tunnel:
+This closes `tap-a` in both directions and keeps `tap-b`, which reaches a guest on another node through a tunnel:
 
 ```toml
 # node1.toml
 [[policy]]                      # for the guest to close
 id = 1
-default_action = "drop"
+default_action = "drop"         # what it sends
+egress_default_drop = true      # what others send to it
 drop_icmp = true
 
 [[policy]]                      # for all others
