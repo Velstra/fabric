@@ -3488,6 +3488,9 @@ mod tests {
             .unwrap();
         assert!(config.overlay.is_some());
         assert_eq!(config.interfaces.len(), 2);
+        let closed = &config.policies.iter().find(|p| p.id == 1).unwrap().global;
+        assert_eq!(closed.default_action(), Action::Drop);
+        assert!(closed.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
         assert!(config.interfaces.iter().all(|i| i.vni == 5000));
         assert_eq!((config.neighbors.len(), config.tunnels.len()), (2, 1));
     }

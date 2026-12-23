@@ -198,13 +198,14 @@ velstra-controller orch bind-port --port <port> --group quarantine
 
 The group's `egress_default_drop` also refuses what others send to the guest. It can be set only through the API.
 
-This closes `tap-a` and keeps `tap-b`, which reaches a guest on another node through a tunnel:
+This closes `tap-a` in both directions and keeps `tap-b`, which reaches a guest on another node through a tunnel:
 
 ```toml
 # node1.toml
 [[policy]]                      # for the guest to close
 id = 1
-default_action = "drop"
+default_action = "drop"         # what it sends
+egress_default_drop = true      # what others send to it
 drop_icmp = true
 
 [[policy]]                      # for all others
