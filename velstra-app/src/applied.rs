@@ -13,6 +13,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -52,7 +53,12 @@ pub struct Store {
     node: String,
     guests: Content<BTreeSet<String>>,
     config: Content<Vec<u8>>,
-    problem: Option<String>,
+    /// Who may own the files.
+    owner: u32,
+    /// Why what was on disk could not be used, until it is replaced.
+    unusable: Option<String>,
+    /// What could not be saved.
+    unsaved: Option<String>,
 }
 
 /// The content of a file: what this process has written, and what should be there
@@ -78,12 +84,15 @@ impl Store {
             node: node.to_owned(),
             guests: Content::default(),
             config: Content::default(),
-            problem: None,
+            // SAFETY: the call cannot fail and touches no memory of ours.
+            owner: unsafe { libc::geteuid() },
+            unusable: None,
+            unsaved: None,
         }
     }
 
     /// What was saved. A file that does not exist is no problem.
-    pub fn load(&self) -> Applied {
+    pub fn load(&mut self) -> Applied {
         let mut applied = Applied::default();
         let config = self.read(CONFIG, |bytes| decode(bytes, &self.node));
         match config {
@@ -94,6 +103,12 @@ impl Store {
             Ok(guests) => applied.guests = guests.unwrap_or_default(),
             Err(error) => applied.problems.push(error),
         }
+        self.unusable = joined(
+            applied
+                .problems
+                .iter()
+                .map(|problem| format!("{problem:#}")),
+        );
         applied
     }
 
@@ -105,10 +120,8 @@ impl Store {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
-            // SAFETY: the call cannot fail and touches no memory of ours.
-            let own = unsafe { libc::geteuid() };
             ensure!(
-                metadata.uid() == own && metadata.mode() & 0o022 == 0,
+                metadata.uid() == self.owner && metadata.mode() & 0o022 == 0,
                 "others can write it"
             );
             decode(&std::fs::read(&path)?).map(Some)
@@ -133,9 +146,10 @@ impl Store {
         let guests = self.save_guests();
         let config = self.save_config();
         let problems = [&config, &guests].map(|saved| saved.as_ref().err());
-        let problems = problems.into_iter().flatten().map(|(problem, _)| problem);
-        let problems = problems.cloned().collect::<Vec<_>>().join(". ");
-        self.problem = Some(problems).filter(|problems| !problems.is_empty());
+        self.unsaved = joined(problems.into_iter().flatten().map(|(text, _)| text.clone()));
+        if self.unsaved.is_none() && self.config.written.is_some() {
+            self.unusable = None;
+        }
         config.and(guests).map_err(|(_, error)| error)
     }
 
@@ -174,9 +188,18 @@ impl Store {
         Err((problem, error))
     }
 
+    pub fn is_unsaved(&self) -> bool {
+        self.unsaved.is_some()
+    }
+
     /// What an operator should know, if anything.
-    pub fn problem(&self) -> Option<&str> {
-        self.problem.as_deref()
+    pub fn problem(&self) -> Option<String> {
+        joined(
+            [&self.unusable, &self.unsaved]
+                .into_iter()
+                .flatten()
+                .cloned(),
+        )
     }
 
     /// So that a crash leaves the old or the new content.
@@ -216,6 +239,24 @@ impl Store {
         };
         remove().with_context(|| format!("removing {}", path.display()))
     }
+}
+
+fn joined(problems: impl Iterator<Item = String>) -> Option<String> {
+    let problems = problems.collect::<Vec<_>>().join(". ");
+    Some(problems).filter(|problems| !problems.is_empty())
+}
+
+/// Shared by the task that saves configurations and the one that tries again.
+pub type SharedStore = Arc<Mutex<Store>>;
+
+pub fn locked(store: &SharedStore) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait until the configuration in force is on disk. No other one is applied or
+/// saved after that, so that the end of the process cannot come in between.
+pub fn finish_saving(store: &SharedStore) {
+    std::mem::forget(locked(store));
 }
 
 /// Forget the configuration in `dir`, and with it which cluster this node
@@ -354,6 +395,11 @@ mod tests {
         set_mode(0o620);
         assert_refused(&dir, "others can write it");
         set_mode(0o600);
+        let mut foreign = Store::new(&dir.0, "n1");
+        foreign.owner += 1;
+        let applied = foreign.load();
+        assert!(applied.config.is_none() && applied.guests.is_empty());
+        assert_eq!(applied.problems.len(), 2);
         let bytes = std::fs::read(&path).unwrap();
         for length in 0..bytes.len() {
             std::fs::write(&path, &bytes[..length]).unwrap();
@@ -412,6 +458,43 @@ mod tests {
         // One that is on disk again needs no file.
         std::fs::create_dir(&blocker).unwrap();
         store.save(&config(5), &more).unwrap();
+    }
+
+    #[test]
+    fn an_unusable_file_is_a_problem_until_it_is_replaced() {
+        let dir = Dir::new("unusable");
+        let mut store = Store::new(&dir.0, "n1");
+        store.load();
+        assert_eq!(store.problem(), None);
+        store.save(&config(4), &guests()).unwrap();
+        std::fs::write(dir.0.join(CONFIG), "").unwrap();
+        let mut store = Store::new(&dir.0, "n1");
+        store.load();
+        // There is nothing to write that would end it.
+        store.retry().unwrap();
+        assert!(store.problem().unwrap().contains("cannot use"));
+        assert!(!store.is_unsaved());
+        store.save(&config(5), &guests()).unwrap();
+        assert_eq!(store.problem(), None);
+    }
+
+    #[test]
+    fn the_end_waits_for_a_slow_save_and_allows_no_other() {
+        let dir = Dir::new("slow");
+        let store = Arc::new(Mutex::new(Store::new(&dir.0, "n1")));
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let other = store.clone();
+        let saving = std::thread::spawn(move || {
+            let mut store = locked(&other);
+            begun.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            store.save(&config(5), &guests()).unwrap();
+        });
+        has_begun.recv().unwrap();
+        finish_saving(&store);
+        assert_eq!(dir.load().config, Some(config(5)));
+        assert!(store.try_lock().is_err());
+        saving.join().unwrap();
     }
 
     #[test]
