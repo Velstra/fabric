@@ -1070,7 +1070,7 @@ pub struct PortNumber {
 
 impl PortNumber {
     /// The largest number connection state has room for.
-    pub const MAX: u32 = u32::MAX >> 5;
+    pub const MAX: u32 = u32::MAX >> 6;
 }
 
 /// Enforce the source MAC on this port.
