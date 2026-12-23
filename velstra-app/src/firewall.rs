@@ -7960,12 +7960,31 @@ mod tests {
         }
     }
 
+    /// What both readers say about the interfaces `select` names. They read one
+    /// after the other, and other tests and programs add and remove links in
+    /// between, so a difference counts only if it stays.
+    fn agreed_inventory(select: impl Fn() -> Vec<ResolvedInterface>) -> Ipv4Inventory {
+        let mut last = String::new();
+        for _ in 0..40 {
+            let interfaces = select();
+            match (
+                read_ipv4_inventory(&interfaces),
+                read_ipv4_inventory_ip(&interfaces),
+            ) {
+                (Ok(native), Ok(ip)) if native == ip => return native,
+                (native, ip) => last = format!("native {native:?}\nip {ip:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the inventories differ: {last}");
+    }
+
     #[test]
     fn real_rtnetlink_inventory_distinguishes_loopback_from_an_absent_link() {
         let mut interfaces = ipv4_test_interfaces();
         interfaces[0].name = "lo".into();
         interfaces[1].name = "velstra-no-such".into();
-        let inventory = read_ipv4_inventory(&interfaces).unwrap();
+        let inventory = agreed_inventory(|| interfaces.clone());
         assert_eq!(inventory.len(), 1);
         let observed = inventory.get("lo").unwrap();
         assert_eq!(observed.ifindex, if_nametoindex("lo").unwrap());
@@ -7978,29 +7997,28 @@ mod tests {
             resolve_reply_policy([127, 0, 0, 2], &interfaces, &inventory),
             1
         );
-        assert_eq!(inventory, read_ipv4_inventory_ip(&interfaces).unwrap());
     }
 
     #[test]
     fn native_inventory_matches_ip_for_every_present_host_link() {
         let base = ipv4_test_interfaces().remove(0);
-        let interfaces: Vec<_> = crate::host_inventory::read()
-            .unwrap()
-            .into_iter()
-            .map(|link| {
-                let mut iface = base.clone();
-                iface.name = link.name;
-                iface.masquerade = true;
-                iface.snat_address = None;
-                iface.dhcp_client = link.mac.as_ref().is_some_and(|mac| mac.len() == 6);
-                iface
-            })
-            .collect();
-        assert!(!interfaces.is_empty());
-        assert_eq!(
-            read_ipv4_inventory(&interfaces).unwrap(),
-            read_ipv4_inventory_ip(&interfaces).unwrap()
-        );
+        let present = || -> Vec<_> {
+            // A read torn by a change of the links is repeated.
+            let links = (0..40).find_map(|_| crate::host_inventory::read().ok());
+            links
+                .expect("the links of this host can be read")
+                .into_iter()
+                .map(|link| {
+                    let mut iface = base.clone();
+                    iface.name = link.name;
+                    iface.masquerade = true;
+                    iface.snat_address = None;
+                    iface.dhcp_client = link.mac.as_ref().is_some_and(|mac| mac.len() == 6);
+                    iface
+                })
+                .collect()
+        };
+        assert!(!agreed_inventory(present).is_empty());
     }
 
     /// Run explicitly where user/network namespaces are available. All link
