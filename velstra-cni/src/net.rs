@@ -12,6 +12,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
+use crate::filter::Filter;
+
 /// Run an `ip` command, surfacing stderr on failure.
 fn ip(args: &[&str]) -> Result<()> {
     let out = Command::new("ip")
@@ -37,35 +39,8 @@ fn ip_output(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Whether an XDP program is attached to `host_veth`. `ip -details link show`
-/// prints an `xdp` / `xdpgeneric` / `xdpoffload` line once the agent has attached
-/// its firewall program to the interface. A transient failure to resolve the
-/// interface is reported as "not yet attached", not an error, so the poll keeps
-/// waiting.
-fn xdp_attached(host_veth: &str) -> bool {
-    let Ok(out) = Command::new("ip")
-        .args(["-details", "link", "show", "dev", host_veth])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    shows_xdp(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// The parse half of [`xdp_attached`], split out so the one decision that gates
-/// admitting a pod can be tested without a kernel. `ip -details link show` names
-/// the attached program with a `prog/xdp` (or `xdpgeneric`/`xdpoffload`) token;
-/// an interface with nothing attached prints no `xdp` anywhere. Host veth names
-/// are `vel` + hex, so the interface's own name can never spell it.
-pub fn shows_xdp(link_show_output: &str) -> bool {
-    link_show_output.contains("xdp")
-}
-
-/// Block until the agent has attached its XDP firewall to `host_veth`, or
-/// `timeout` elapses (M3). Controller-mode ADD calls this *after* the pod
+/// Block until the rules of the pod are in force on `host_veth`, or `timeout`
+/// elapses (M3). Controller-mode ADD calls this *after* the pod
 /// interface is up and addressed but *before* returning success: kubelet does
 /// not start the pod's containers until ADD returns, so blocking here closes the
 /// fail-open window in which a pod could send/receive traffic before the
@@ -75,13 +50,23 @@ pub fn wait_for_xdp(host_veth: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let poll = Duration::from_millis(100);
     loop {
-        if xdp_attached(host_veth) {
+        // An interface that cannot be looked at is not filtered yet.
+        let filter = match ip_output(&["-details", "link", "show", "dev", host_veth]) {
+            Some(link) => Filter::of(&link),
+            None => Ok(Filter::Missing),
+        };
+        if matches!(filter, Ok(Filter::Rules)) {
             return Ok(());
         }
         if Instant::now() >= deadline {
+            let state = match filter {
+                Ok(Filter::Closed) => "the agent keeps it closed".into(),
+                Ok(_) => "nothing filters it".into(),
+                Err(error) => format!("{error:#}"),
+            };
             bail!(
                 "timed out after {timeout:?} waiting for the agent to attach the XDP \
-                 firewall to {host_veth}; refusing to admit an unenforced pod"
+                 firewall to {host_veth} ({state}); refusing to admit an unenforced pod"
             );
         }
         sleep(poll);
@@ -184,6 +169,8 @@ pub fn setup(
 pub struct Observed {
     /// `ip -details link show dev <host_veth>`.
     pub host_link: Option<String>,
+    /// What filters it.
+    pub filter: Filter,
     /// `ip -n <ns> -o -4 addr show dev <ifname>`.
     pub pod_addrs: Option<String>,
     /// `ip -n <ns> -4 route show default`.
@@ -199,8 +186,12 @@ pub fn observe(netns: &str, ifname: &str, host_veth: &str, ip_addr: Ipv4Addr) ->
     }
     let link = NetnsLink::create(netns)?;
     let ns = link.name();
+    let host_link = ip_output(&["-details", "link", "show", "dev", host_veth]);
     Ok(Observed {
-        host_link: ip_output(&["-details", "link", "show", "dev", host_veth]),
+        filter: host_link
+            .as_deref()
+            .map_or(Ok(Filter::Missing), Filter::of)?,
+        host_link,
         pod_addrs: ip_output(&["-n", ns, "-o", "-4", "addr", "show", "dev", ifname]),
         pod_default_routes: ip_output(&["-n", ns, "-4", "route", "show", "default"]),
         host_routes: ip_output(&["-4", "route", "show", &format!("{ip_addr}/32")]),
@@ -240,35 +231,6 @@ pub fn teardown(host_veth: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// If this fails, the poll that gates pod admission has stopped recognising
-    /// an attached XDP program (kubelet then starts the pod's containers with no
-    /// firewall on its veth), or started seeing one where there is none (the
-    /// M3 fail-closed wait becomes a no-op).
-    #[test]
-    fn an_interface_with_no_program_attached_does_not_read_as_enforced() {
-        // Real `ip -details link show dev vel1a2b3c4d` for a plain veth.
-        let bare = "7: vel1a2b3c4d@if6: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 \
-                    qdisc noqueue state UP mode DEFAULT group default \n    \
-                    link/ether 3a:9c:11:22:33:44 brd ff:ff:ff:ff:ff:ff link-netns cni-1 \n    \
-                    veth addrgenmode eui64 numtxqueues 1 numrxqueues 1";
-        assert!(
-            !shows_xdp(bare),
-            "an unenforced pod interface read as firewalled"
-        );
-
-        // The same interface once the agent attached its program.
-        for attached in [
-            "prog/xdp id 214 tag 8f9c0f2a1b3d4e5f jited",
-            "xdpgeneric/id:214",
-            "xdpoffload/id:214",
-        ] {
-            assert!(
-                shows_xdp(&format!("{bare}\n    {attached}")),
-                "an enforced pod interface read as unenforced: {attached}"
-            );
-        }
-    }
 
     /// If this fails, controller-mode ADD no longer fails closed: it would
     /// return success for a pod whose veth the agent never firewalled, and

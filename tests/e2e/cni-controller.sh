@@ -122,6 +122,8 @@ scenario_cni_controller() {
   out="$(nse host env CNI_COMMAND=ADD CNI_CONTAINERID=pod1 \
            CNI_NETNS=/var/run/netns/pod CNI_IFNAME=eth0 \
            "$CNI" <<<"$conf" 2>"$WORKDIR/cni-add.err")"
+  local filtered
+  filtered=$(grep -c 'attached config interface vel' "$LAST_LOG")
   if printf '%s' "$out" | grep -q '192\.168\.100\.'; then
     ok "CNI ADD got a controller-allocated IP [$(printf '%s' "$out" | grep -oE '192\.168\.100\.[0-9]+/[0-9]+' | head -1)]"
   else
@@ -129,6 +131,14 @@ scenario_cni_controller() {
     note "stdout: $out"
     sed 's/^/    /' "$WORKDIR/cni-add.err" >&2
     return
+  fi
+
+  # A pod starts when ADD returns. The program that closes a port until its rules
+  # are there is not what it has to wait for.
+  if [ "$filtered" = 1 ]; then
+    ok "CNI ADD returned once the rules of the pod were in force"
+  else
+    bad "CNI ADD returned before the pod had its rules"
   fi
 
   # The controller knows the port, on node-a.

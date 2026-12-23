@@ -17,6 +17,10 @@ pub const CONFIG_UPDATING: u32 = 1;
 /// Recovery failed; traffic stays blocked until reconciliation succeeds.
 pub const CONFIG_FAILED: u32 = 2;
 
+/// The XDP program on a port that is closed because its rules are not in force.
+/// Any other one means that they are.
+pub const CLOSED_PROGRAM: &str = "velstra_closed";
+
 /// The verdict applied to a packet.
 ///
 /// The numeric representation is part of the on-the-wire map ABI: it is what
