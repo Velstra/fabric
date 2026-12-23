@@ -600,7 +600,7 @@ scenario_overlay_port_rules() {
   done
   # The far MAC stays unknown, so that the answers are flooded: IPv6 leaves the
   # host no other way.
-  for scope in none in out both listed closed; do
+  for scope in none in out both listed listed-guest closed; do
     cat >"$WORKDIR/rules.toml" <<-EOF
 	default_action = "pass"
 	[overlay]
@@ -621,10 +621,11 @@ scenario_overlay_port_rules() {
 	via_mac = "$umac"
 	out_iface = "uplink0"
 	EOF
-    if [ "$scope" = listed ]; then
+    if [ "${scope%-guest}" = listed ]; then
       echo 'blocklist = ["192.168.100.2/32", "fd00:100::2/128"]' >"$WORKDIR/rule"
       echo 'blocklist_ingress_only = true' >>"$WORKDIR/rule"
       sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+      [ "$scope" = listed ] || sed -i 's/^policy = 7$/&\nguest = true/' "$WORKDIR/rules.toml"
     elif [ "$scope" = closed ]; then
       echo 'egress_default_drop = true' >"$WORKDIR/rule"
       sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
@@ -651,9 +652,9 @@ scenario_overlay_port_rules() {
       elif [ "$scope" = closed ]; then
         assert_fail "default drop: tcp/80 to $addr refused" -- tcp_answered oru "$addr" 80
         assert_cmd "default drop: the answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
-      elif [ "$scope" = listed ]; then
-        assert_fail "listed inner source: refused to $addr" -- tcp_answered oru "$addr" 80
-        assert_cmd "listed inner source: its answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
+      elif [ "${scope%-guest}" = listed ]; then
+        assert_fail "$scope inner source: refused to $addr" -- tcp_answered oru "$addr" 80
+        assert_cmd "$scope inner source: its answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
       else
         assert_fail "drop tcp/22, direction $scope: refused to $addr" -- tcp_answered oru "$addr" 22
         assert_cmd "drop tcp/22, direction $scope: tcp/80 to $addr arrives" -- tcp_answered oru "$addr" 80

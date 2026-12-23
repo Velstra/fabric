@@ -85,6 +85,8 @@
   - IP behind a VLAN tag that arrived in a tunnel is refused by every port whose
     policy, blocklist or run-time blocks can refuse something, not only by
     guests' ports, and counted as `egress_tagged_dropped`.
+  - Under `blocklist_ingress_only`, answers of a listed source that arrive in a
+    tunnel reach a guest over IPv6 as they do over IPv4.
 
   Affected: 0.5.0 and 0.6.0. **Before upgrading, read
   [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:

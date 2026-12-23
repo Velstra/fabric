@@ -5619,6 +5619,8 @@ fn try_egress_v6_inner(ctx: &TcContext) -> Result<i32, ()> {
         unsafe { &mut *key },
         unsafe { &mut *decision_slot },
     )?;
+    let listed = guest_lists_source_v6(ifindex, policy_id, hdr) as u32;
+    unsafe { (*decision_slot).flags |= listed * V6_EGRESS_LISTED };
     if link_control {
         return Ok(TC_ACT_OK as i32);
     }
@@ -5695,7 +5697,7 @@ fn egress_rules_v6(
                 ScopedAddr6::new(policy_id, destination),
             ))
             .is_some(),
-    ) | guest_lists_source_v6(ifindex, policy_id, hdr);
+    );
     // The v6 tries only; see the ingress path for why the v4 tries must not be
     // asked about an IPv6 packet (DP-11).
     let rule = rule_winner_v6(
