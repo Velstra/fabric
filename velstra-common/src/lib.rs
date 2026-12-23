@@ -119,9 +119,9 @@ pub use overlay::{
 };
 pub use packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_ENFORCE_MAC,
-    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PacketMeta, PolicyId, PortAddr4,
-    PortAddr6, PortBinding, PortKey, PortNumber, RawFraming, ScopedAddr, ScopedAddr6,
-    ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
+    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_STRICT_LINK_LOCAL, PacketMeta,
+    PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey, PortNumber, RawFraming, ScopedAddr,
+    ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
     ScopedSrcPortKey6, ethertype_is_link_control, ethertype_passes_unfiltered, icmp_reply_probe,
     icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
     llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,

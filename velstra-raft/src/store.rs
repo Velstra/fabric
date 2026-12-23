@@ -76,6 +76,8 @@ pub struct NetworkSpec {
     #[serde(default)]
     pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
+    #[serde(default)]
+    pub strict_link_local: bool,
 }
 
 /// A serializable security-group description carried in
@@ -411,6 +413,7 @@ fn network_from_spec(s: &NetworkSpec) -> Result<Network> {
         default_action: s.default_action,
         inbound_default: s.inbound_default,
         drop_icmp: s.drop_icmp,
+        strict_link_local: s.strict_link_local,
     })
 }
 
@@ -1155,6 +1158,7 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
@@ -1222,6 +1226,7 @@ mod tests {
                 apply(
                     &mut t,
                     &TopoRequest::AddNetwork(NetworkSpec {
+                        strict_link_local: false,
                         vni,
                         name: name.into(),
                         subnet: format!("192.168.{}.0/24", vni - 4900),
@@ -1286,6 +1291,7 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
@@ -1396,6 +1402,7 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
@@ -1534,6 +1541,7 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),

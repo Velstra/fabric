@@ -99,14 +99,14 @@ use velstra_common::{
     LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS,
     MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST,
     PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED,
-    PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PacketMeta,
-    PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd, PortNumber, PortalClientKey, PortalGate,
-    PortalSeenKey, RateBucket, Rewrite, RouteEntry, SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6,
-    ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
-    ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation, Srv6Config, Srv6Endpoint,
-    Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts, SynFlow, SynProxyCfg,
-    SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict,
-    admit_egress_icmp_error, admit_established_egress_reply, alias_flow, alias_index,
+    PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY,
+    PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
+    PortNumber, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry,
+    SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac,
+    ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation,
+    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts,
+    SynFlow, SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS,
+    Verdict, admit_egress_icmp_error, admit_established_egress_reply, alias_flow, alias_index,
     blocklist_refuses_egress, blocklist_refuses_ingress, build_encap, build_srv6_encap,
     check_cookie, csum_replace_u32, decide, decide_egress, decode_vni, epoch_of,
     ethertype_is_link_control, ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp,
@@ -3875,12 +3875,10 @@ fn v6_source_bound(ctx: &XdpContext, ingress_if: u32, flags: u8) -> bool {
     if src == [0u8; 16] {
         return true;
     }
-    // Link-local (`fe80::/10`): a host derives this address for itself, and
-    // neighbour discovery does not work without one. On a guest's port bound to
-    // a MAC the control plane adds the address that MAC gives (RFC 4291 appendix A)
-    // to the bound set, so it is looked up like any other. Without a MAC there
-    // is nothing to derive it from, and refusing every link-local address would
-    // take IPv6 down altogether.
+    // Link-local (`fe80::/10`): a host makes this address up for itself, and
+    // neighbour discovery does not work without one. A guest's port is asked
+    // whether the address is somebody else's; without a MAC, or without a guest,
+    // there is nobody to tell apart.
     if (flags & PORT_GUEST == 0 || flags & PORT_ENFORCE_MAC == 0)
         && src[0] == 0xfe
         && (src[1] & 0xc0) == 0x80
@@ -3894,8 +3892,41 @@ fn v6_source_bound(ctx: &XdpContext, ingress_if: u32, flags: u8) -> bool {
         (*key).ifindex = ingress_if;
         (*key)._pad = [0; 4];
         (*key).addr = src;
-        PORT_ADDRS_V6.get(&*key).is_some()
     }
+    address_may_be_used(ingress_if)
+}
+
+/// Whether the port may use the IPv6 address in [`PORT_KEY6`]: one it was given,
+/// or a link-local one that is nobody else's.
+///
+/// How a host forms its link-local address is up to the host: from its MAC
+/// (RFC 4291 appendix A), or at random (RFC 7217, RFC 8981). The first kind
+/// names the MAC, so it belongs to whoever has that MAC, known here or not. Of
+/// the second kind only those the control plane lists are known to belong to
+/// somebody, a gateway for example. With `strict_link_local` none is allowed but
+/// the one the port's MAC gives, which is among the addresses it was given.
+#[inline(never)]
+fn address_may_be_used(ingress_if: u32) -> bool {
+    let Some(key) = PORT_KEY6.get(0) else {
+        return false;
+    };
+    if unsafe { PORT_ADDRS_V6.get(key) }.is_some() {
+        return true;
+    }
+    let Some(bound) = (unsafe { PORT_BINDINGS.get(&ingress_if) }) else {
+        return false;
+    };
+    let addr = &key.addr;
+    if bound.flags & PORT_STRICT_LINK_LOCAL != 0
+        || addr[0] != 0xfe
+        || addr[1] & 0xc0 != 0x80
+        || (addr[11] == 0xff && addr[12] == 0xfe)
+    {
+        return false;
+    }
+    let vni = unsafe { IFACE_VNI.get(&ingress_if) }.copied().unwrap_or(0);
+    let known = NdKey::new(vni, *addr);
+    !unsafe { ND_TABLE.get(&known) }.is_some_and(|owner| owner.mac != bound.mac)
 }
 
 /// Whether a neighbour discovery message from this port is about an address the
@@ -3906,7 +3937,8 @@ fn v6_source_bound(ctx: &XdpContext, ingress_if: u32, flags: u8) -> bool {
 /// `probe` is the biased ICMPv6 type, `off` where the message starts.
 #[inline(never)]
 fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool {
-    if !guest_bound_v6(port_flags(ingress_if)) {
+    let flags = port_flags(ingress_if);
+    if !guest_bound_v6(flags) {
         return true;
     }
     let solicits = probe == icmp_type_probe(ICMPV6_NEIGHBOR_SOLICIT);
@@ -3931,9 +3963,11 @@ fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool
     unsafe {
         (*key).ifindex = ingress_if;
         (*key)._pad = [0; 4];
-        bpf_xdp_load_bytes(ctx.ctx, off as u32 + 8, (&raw mut (*key).addr).cast(), 16) == 0
-            && PORT_ADDRS_V6.get(&*key).is_some()
+        if bpf_xdp_load_bytes(ctx.ctx, off as u32 + 8, (&raw mut (*key).addr).cast(), 16) != 0 {
+            return false;
+        }
     }
+    address_may_be_used(ingress_if)
 }
 
 /// Whether the gate lets a frame that is neither IP nor ARP go on: always,

@@ -191,6 +191,8 @@ message NetworkSpec {
   Action default_action = 4;
   bool drop_icmp = 5;
   InboundDefault inbound_default = 6;
+  // Hold the network's guests to the IPv6 link-local address their MAC gives.
+  bool strict_link_local = 7;
 }
 
 message CreatePortRequest {
@@ -870,8 +872,11 @@ message InterfaceAssignment {
   // The EVPN Ethernet Segment this interface attaches to (an ESI naming one of
   // `NodeConfig.ethernet_segments`). Absent = single-homed.
   optional string esi = 13;
-  // A guest is behind this interface. An agent up to 0.6.0 ignores it.
+  // A guest is behind this interface. An agent up to 0.6.0 ignores it, and the
+  // one below.
   bool guest = 14;
+  // The guest may use no IPv6 link-local address but the one its MAC gives.
+  bool strict_link_local = 16;
 }
 
 message PortRule {

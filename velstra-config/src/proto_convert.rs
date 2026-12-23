@@ -222,6 +222,7 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 cgnat_block_size: u32::from(i.cgnat_block_size),
                 esi: i.esi.clone(),
                 guest: i.guest,
+                strict_link_local: i.strict_link_local,
             })
             .collect(),
         routes: cfg
@@ -509,6 +510,7 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 activate: false,
                 esi: i.esi.clone(),
                 guest: i.guest,
+                strict_link_local: i.strict_link_local,
             })
             .collect(),
         routes: cfg
@@ -1055,6 +1057,7 @@ mod every_field_survives {
             activate: false,
             esi: Some("03:02:00:5e:00:00:01:00:00:01".into()),
             guest: true,
+            strict_link_local: true,
         }
     }
 
@@ -1091,7 +1094,9 @@ mod every_field_survives {
             activate: _,
             esi,
             guest,
+            strict_link_local,
         } = after;
+        assert!(*strict_link_local, "strict_link_local");
         assert!(*guest, "guest — the port is treated as a router's");
         assert_eq!(
             *esi, before.esi,

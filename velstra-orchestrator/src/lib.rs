@@ -155,6 +155,8 @@ pub struct Network {
     pub inbound_default: Option<InboundDefault>,
     /// Whether the network's policy drops ICMP, in both directions.
     pub drop_icmp: bool,
+    /// Hold the network's guests to the IPv6 link-local address their MAC gives.
+    pub strict_link_local: bool,
 }
 
 /// Whether a default action refuses what no rule matches.
@@ -2019,6 +2021,10 @@ impl Topology {
                     // is added by whoever knows the EVPN state (the controller).
                     esi: port.esi.map(|e| velstra_config::fmt_esi(&e)),
                     guest: true,
+                    strict_link_local: self
+                        .networks
+                        .get(&port.vni)
+                        .is_some_and(|n| n.strict_link_local),
                 });
             } else if local_vnis.contains(&port.vni) {
                 // Skip a remote port whose host is absent (corrupted/partial
@@ -2341,6 +2347,8 @@ pub struct NetworkRec {
     #[serde(default)]
     pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
+    #[serde(default)]
+    pub strict_link_local: bool,
 }
 
 /// Serializable mirror of a [`SecurityGroup`] (B5). The `policy_id` is *not*
@@ -2483,6 +2491,7 @@ impl Topology {
                     default_action: n.default_action,
                     inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
+                    strict_link_local: n.strict_link_local,
                 })
                 .collect(),
             ports: self
@@ -2647,6 +2656,7 @@ impl Topology {
                     default_action: n.default_action,
                     inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
+                    strict_link_local: n.strict_link_local,
                 },
             );
         }
@@ -2877,6 +2887,33 @@ mod tests {
         assert_eq!(t.networks.get(&100).unwrap().subnet.octets, [10, 1, 0, 0]);
     }
 
+    /// What only an operator can know about a guest reaches the interface and
+    /// survives a snapshot.
+    #[test]
+    fn strict_link_local_addresses_are_derived_and_survive_a_snapshot() {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.0.0.1", 1)).unwrap();
+        t.add_network(network(100, "blue", "192.168.50.0/24"))
+            .unwrap();
+        t.add_network(Network {
+            strict_link_local: true,
+            ..network(200, "red", "192.168.60.0/24")
+        })
+        .unwrap();
+        t.create_port(100, "h1", "tap0", None, None, None).unwrap();
+        t.create_port(200, "h1", "tap1", None, None, None).unwrap();
+
+        for t in [Topology::from_snapshot(&t.to_snapshot()), t] {
+            let derived: Vec<_> = t.derive("h1").unwrap().interfaces;
+            let of = |name: &str| {
+                let i = derived.iter().find(|i| i.name == name).unwrap();
+                i.strict_link_local
+            };
+            assert_eq!(of("tap0"), false);
+            assert_eq!(of("tap1"), true);
+        }
+    }
+
     /// A port on an Ethernet Segment carries its ESI into the derived
     /// interface and through a snapshot; an SRv6 host's port is refused one.
     #[test]
@@ -2926,6 +2963,7 @@ mod tests {
 
     fn network(vni: u32, name: &str, subnet: &str) -> Network {
         Network {
+            strict_link_local: false,
             vni,
             name: name.to_string(),
             subnet: parse_cidr_v4(subnet).unwrap(),

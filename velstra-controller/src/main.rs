@@ -304,6 +304,10 @@ enum OrchAction {
         /// (`--drop-icmp true` / `--drop-icmp false`); defaults to false.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
         drop_icmp: bool,
+        /// Hold the guests to the IPv6 link-local address their MAC gives.
+        /// Systems that choose one at random then have no IPv6.
+        #[arg(long)]
+        strict_link_local: bool,
     },
     /// Create a port (VM NIC); IP/MAC auto-allocated if `--ip` is omitted.
     CreatePort {
@@ -1178,6 +1182,7 @@ fn raft_network_spec(s: NetworkSpec) -> velstra_raft::NetworkSpec {
         default_action: action_from_proto(s.default_action()),
         inbound_default: inbound_from_proto(s.inbound_default()),
         drop_icmp: s.drop_icmp,
+        strict_link_local: s.strict_link_local,
     }
 }
 
@@ -2938,6 +2943,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
             default_action,
             inbound_default,
             drop_icmp,
+            strict_link_local,
         } => {
             client
                 .add_network(NetworkSpec {
@@ -2947,6 +2953,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     default_action: parse_default_action(&default_action)? as i32,
                     inbound_default: inbound_to_proto(inbound_default) as i32,
                     drop_icmp,
+                    strict_link_local,
                 })
                 .await?;
             println!("added network vni {vni}");
@@ -3465,6 +3472,7 @@ mod port_group_tests {
         }
         for request in [
             TopoRequest::AddNetwork(velstra_raft::NetworkSpec {
+                strict_link_local: false,
                 vni: 7,
                 name: "blue".into(),
                 subnet: "198.51.100.0/24".into(),

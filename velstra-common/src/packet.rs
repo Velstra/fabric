@@ -1074,6 +1074,8 @@ pub const PORT_POLICED: u8 = 1 << 4;
 /// The port's policy has a blocklist, so what enters the guest is looked up in
 /// it by source as well.
 pub const PORT_BLOCKLIST: u8 = 1 << 5;
+/// The only link-local address of this port is the one its MAC gives.
+pub const PORT_STRICT_LINK_LOCAL: u8 = 1 << 7;
 
 impl PortBinding {
     #[inline]

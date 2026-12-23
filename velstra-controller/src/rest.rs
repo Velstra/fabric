@@ -506,6 +506,7 @@ struct NetworkJson {
     /// As stated; `null` follows `default_action`.
     inbound_default: Option<InboundDefault>,
     drop_icmp: bool,
+    strict_link_local: bool,
 }
 
 impl From<&Network> for NetworkJson {
@@ -517,6 +518,7 @@ impl From<&Network> for NetworkJson {
             default_action: action_name_str(n.default_action).to_string(),
             inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
+            strict_link_local: n.strict_link_local,
         }
     }
 }
@@ -532,6 +534,8 @@ struct CreateNetworkReq {
     inbound_default: Option<InboundDefault>,
     #[serde(default)]
     drop_icmp: bool,
+    #[serde(default)]
+    strict_link_local: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1316,6 +1320,7 @@ async fn create_network(
         default_action,
         inbound_default: inbound_to_proto(body.inbound_default) as i32,
         drop_icmp: body.drop_icmp,
+        strict_link_local: body.strict_link_local,
     };
     propose_audited(
         &state,

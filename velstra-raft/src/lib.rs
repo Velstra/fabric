@@ -287,6 +287,7 @@ mod tests {
         assert!(
             leader
                 .propose(TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
@@ -401,6 +402,7 @@ mod tests {
             .await
             .unwrap();
             node.propose(TopoRequest::AddNetwork(NetworkSpec {
+                strict_link_local: false,
                 vni: 5000,
                 name: "blue".into(),
                 subnet: "192.168.100.0/24".into(),

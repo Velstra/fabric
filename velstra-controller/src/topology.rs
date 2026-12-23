@@ -185,6 +185,8 @@ struct NetworkFile {
     inbound_default: Option<InboundDefault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     drop_icmp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strict_link_local: bool,
 }
 
 /// A first-class subnet (D2). The CIDR may be IPv4 or IPv6; a network can hold
@@ -339,6 +341,7 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
             default_action: n.default_action,
             inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
+            strict_link_local: n.strict_link_local,
         })?;
     }
     // Subnets (D2) reference a network by VNI, so add them after networks.
@@ -1225,6 +1228,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
             default_action: n.default_action,
             inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
+            strict_link_local: n.strict_link_local,
         })
         .collect();
     networks.sort_by_key(|n| n.vni);
@@ -1497,6 +1501,33 @@ mod tests {
         host = "h1"
         tap = "tapA"
     "#;
+
+    #[test]
+    fn a_strict_network_round_trips_through_the_file() {
+        let text = r#"
+            [[host]]
+            id = "h1"
+            vtep = "10.10.0.1"
+            underlay_iface = "eth0"
+            underlay_mac = "02:00:00:00:00:01"
+            [[network]]
+            vni = 5000
+            name = "blue"
+            subnet = "192.168.100.0/24"
+            strict_link_local = true
+            [[port]]
+            network = 5000
+            host = "h1"
+            tap = "tap0"
+        "#;
+        let topo = build(&toml::from_str(text).unwrap()).unwrap();
+        let saved = toml::to_string(&to_file(&topo)).unwrap();
+        for topo in [&topo, &build(&toml::from_str(&saved).unwrap()).unwrap()] {
+            let cfg = derive_configs(topo, None).unwrap();
+            let port = &cfg["h1"].interfaces[0];
+            assert!(port.strict_link_local, "{saved}");
+        }
+    }
 
     fn segment_of(cfg: &NodeConfig) -> &velstra_proto::EthernetSegment {
         assert_eq!(cfg.ethernet_segments.len(), 1, "one segment per host");
