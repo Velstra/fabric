@@ -147,7 +147,8 @@ pub use portal::{
 };
 pub use ratelimit::RateBucket;
 pub use recovery::{
-    MAX_RECOVERY_TCP_PORTS, RECOVERY_TCP_PORTS, Recovery, Transport, recovery_verdict,
+    MAX_RECOVERY_ENTRIES, RECOVERY_KEY_BITS, Recovery, RecoverySource, RecoveryUse, Transport,
+    is_overlay, recovery_key, recovery_verdict,
 };
 pub use reject::{
     ICMP_UNREACH_PREPEND, ICMP_UNREACH_TOTAL_LEN, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND,

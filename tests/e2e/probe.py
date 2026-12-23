@@ -7,6 +7,7 @@
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
+  probe.py names ADDRESS                be a name server, ADDRESS its only answer
   probe.py crowd INTERFACE              leave no place for a program at its egress
   probe.py notified PATH COMMAND... be the service manager at PATH: print its
                                     messages, after COMMAND when it is ready
@@ -86,6 +87,20 @@ def ask(port, addresses):
         print(proto, address, count)
 
 
+def names(address):
+    """Be a name server that knows one address for every name."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("0.0.0.0", 53))
+    while True:
+        query, peer = server.recvfrom(512)
+        end = query.index(0, 12) + 5  # the name, its type and its class
+        is_a = query[end - 3] == 1
+        reply = query[:2] + struct.pack(">HHHHH", 0x8180, 1, int(is_a), 0, 0) + query[12:end]
+        if is_a:
+            reply += struct.pack(">HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton(address)
+        server.sendto(reply, peer)
+
+
 def tick(port):
     peer = socket.create_server(("0.0.0.0", port)).accept()[0]
     while True:
@@ -155,6 +170,8 @@ match sys.argv[1:]:
         serve(int(port))
     case ["ask", port, *addresses]:
         ask(int(port), addresses)
+    case ["names", address]:
+        names(address)
     case ["tick", port]:
         tick(int(port))
     case ["follow", port, address]:

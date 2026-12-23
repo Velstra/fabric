@@ -63,8 +63,11 @@
   is not the same on every member, and a controller warns if an agent asks for a
   node that nothing names. `admin list` shows both, and the ID of the cluster.
 - **An agent killed during an update no longer locks the host out.** The next one
-  applies the configuration on disk. Without one the uplink lets in what the
-  host needs to get a configuration (`--recovery-tcp-port`).
+  applies the configuration on disk. Without one the uplink lets in ssh, and
+  answers from the controllers and the name servers. A node that runs a
+  controller or needs a routing protocol to reach one names more in
+  `--recovery-allow`, see [An agent that was killed during an
+  update](docs/agent.md#an-agent-that-was-killed-during-an-update).
 - **Hooks follow their devices.** A port that was created again or renamed while
   no agent ran could count as filtered without a filter.
 - **A restart no longer opens interfaces or ends connections.** An agent with

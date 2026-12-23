@@ -37,6 +37,7 @@ mod policy_tries;
 mod portal;
 mod query;
 mod reclaim;
+mod recovery;
 mod route_lookup;
 mod routes;
 mod spb;
@@ -218,13 +219,13 @@ struct RunArgs {
     #[arg(long, default_value = applied::STATE_DIR)]
     state_dir: PathBuf,
 
-    /// TCP ports on which an uplink admits new connections while the agent has
-    /// no configuration and the one before was killed during an update. The
-    /// default is ssh, BGP and a controller with its usual ports; name the ports
-    /// of etcd or of a controller that listens elsewhere. 0 is no port. At most
-    /// eight.
-    #[arg(long, value_delimiter = ',', default_values_t = velstra_common::RECOVERY_TCP_PORTS)]
-    recovery_tcp_port: Vec<u16>,
+    /// What an uplink lets in while the agent has no configuration and the one
+    /// before was killed during an update, besides answers from the controllers
+    /// and the name servers: `tcp/PORT`, `udp/PORT`, `ospf`, or `answers` to what
+    /// this host asks, each followed by `@NETWORK`. Only `tcp/22` may go without
+    /// one. Replaces the default, so name ssh too.
+    #[arg(long, value_delimiter = ',', value_name = "WHAT@NETWORK", default_value = recovery::DEFAULT)]
+    recovery_allow: Vec<recovery::Allowed>,
 
     /// XDP attach mode.
     #[arg(long, value_enum, default_value_t = AttachMode::Auto)]
@@ -387,11 +388,10 @@ async fn run(args: RunArgs) -> Result<()> {
         );
     }
 
-    anyhow::ensure!(
-        args.recovery_tcp_port.len() <= velstra_common::MAX_RECOVERY_TCP_PORTS as usize,
-        "--recovery-tcp-port takes at most {} ports",
-        velstra_common::MAX_RECOVERY_TCP_PORTS
-    );
+    let recovery = recovery::Plan::new(
+        &args.recovery_allow,
+        args.controllers.iter().chain(&args.orchestrators),
+    )?;
     // From here on a signal is kept until something waits for it.
     let mut stop = Shutdown::new()?;
 
@@ -467,7 +467,7 @@ async fn run(args: RunArgs) -> Result<()> {
         guests,
         &host_interfaces(&args, applied.config.as_ref()),
     );
-    if let Err(error) = guard.take_stock(&args.recovery_tcp_port) {
+    if let Err(error) = guard.take_stock(&recovery) {
         error!("taking stock of the previous agent's hooks: {error:#}");
     }
 
@@ -492,7 +492,7 @@ async fn run(args: RunArgs) -> Result<()> {
             Some(started) => started,
             None => {
                 let Some((received, config)) =
-                    wait_for_config(&mut from, &mut guard, &mut stop).await
+                    wait_for_config(&mut from, &mut guard, &recovery, &mut stop).await
                 else {
                     return Ok(());
                 };
@@ -600,6 +600,7 @@ fn resume(
 async fn wait_for_config(
     feed: &mut ConfigFeed,
     guard: &mut Guard,
+    recovery: &recovery::Plan,
     stop: &mut Shutdown,
 ) -> Option<(NodeConfig, RuntimeConfig)> {
     notify::status("Waiting for a configuration from a controller");
@@ -607,8 +608,14 @@ async fn wait_for_config(
     tokio::pin!(first);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let mut problem = String::new();
+    let mut controllers = guard.is_recovering().then(|| recovery.look_up());
     loop {
         tokio::select! {
+            Some(answers) = next_of(&mut controllers) => {
+                if let Err(error) = guard.admit(&answers) {
+                    error!("{error:#}");
+                }
+            }
             _ = ticker.tick() => {
                 let now = guard.close_guests().err().map_or(String::new(), |e| format!("{e:#}"));
                 if now != problem && !now.is_empty() {
@@ -619,6 +626,14 @@ async fn wait_for_config(
             config = &mut first => return Some(config),
             () = stop.requested() => return None,
         }
+    }
+}
+
+/// The next message, or a wait without end where there is no channel.
+async fn next_of<T>(channel: &mut Option<tokio::sync::mpsc::Receiver<T>>) -> Option<T> {
+    match channel {
+        Some(channel) => channel.recv().await,
+        None => std::future::pending().await,
     }
 }
 

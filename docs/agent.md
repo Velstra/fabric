@@ -95,11 +95,27 @@ While it changes its configuration the agent refuses all packets, and if it is k
 
 If that is missing or damaged, guests stay closed, and the uplink lets in only this until a controller has sent a configuration:
 
-- answers to connections that the host opened, and to its DNS and DHCP requests
-- ICMP, OSPF and BFD
-- new TCP connections to the ports in `--recovery-tcp-port`
+- ssh on TCP port 22, from anywhere
+- answers from the controllers in `--controller` and `--orchestrator`, and from the name servers in `/etc/resolv.conf`
+- ICMP, ARP and DHCP answers
 
-The default ports are 22 (ssh), 179 (BGP), 50051 and 50053 (a controller on this host, for agents and for its peers). If the host runs etcd, or a controller on other ports, name all of them, for example `--recovery-tcp-port 22,179,2379,2380,50051,50053`. Otherwise controllers that run on such nodes may not find each other after a power failure. The agent logs which ports it lets in.
+The agent logs the list. Everything else needs `--recovery-allow`, with the network it comes from. The option replaces the default, so name ssh too:
+
+```sh
+--recovery-allow tcp/22@10.0.0.0/8,tcp/179@10.0.0.0/24,answers@10.0.0.0/24
+```
+
+| Value | Lets in |
+| --- | --- |
+| `tcp/PORT@NETWORK`, `udp/PORT@NETWORK` | what is sent to this port |
+| `ospf@NETWORK` | OSPF |
+| `answers@NETWORK` | answers to connections and requests of this host |
+
+Set it on a node that
+
+- reaches its controllers through a routing protocol: `tcp/179` and `answers` for BGP, `ospf`, and `udp/3784` for BFD. Without its routes the node finds no controller.
+- runs a controller: its ports, 50051 for agents and 50053 for its peers, and `answers` from peers that `--controller` does not name. Add the ports of etcd if it runs there (2379 and 2380). Otherwise controllers that run on such nodes may not find each other after a power failure.
+- asks a local name server that forwards to others, or reaches controllers through address translation: `answers` from the addresses that really answer.
 
 ### Start guests after the agent
 

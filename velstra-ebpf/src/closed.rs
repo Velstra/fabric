@@ -6,17 +6,20 @@
 use aya_ebpf::{
     bindings::{TC_ACT_SHOT, xdp_action},
     macros::{classifier, map, xdp},
-    maps::Array,
+    maps::{LpmTrie, lpm_trie::Key},
     programs::{TcContext, XdpContext},
 };
-use velstra_common::{MAX_RECOVERY_TCP_PORTS, Recovery, Transport, recovery_verdict};
+use velstra_common::{
+    MAX_RECOVERY_ENTRIES, RECOVERY_KEY_BITS, Recovery, RecoverySource, RecoveryUse, Transport,
+    recovery_key, recovery_verdict,
+};
 
 use crate::link_layer::raw_ip;
 
-/// The TCP ports on which [`velstra_recovery`] admits new connections; zero is
-/// an unused entry.
+/// Whom [`velstra_recovery`] admits for what, by [`recovery_key`].
 #[map]
-static RECOVERY_PORTS: Array<u32> = Array::with_max_entries(MAX_RECOVERY_TCP_PORTS, 0);
+static RECOVERY_SOURCES: LpmTrie<[u8; 20], u32> =
+    LpmTrie::with_max_entries(MAX_RECOVERY_ENTRIES, 0);
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
@@ -97,18 +100,25 @@ fn ipv4(ctx: &XdpContext, offset: usize) -> Option<bool> {
     if length < 20 {
         return Some(false);
     }
-    transport(ctx, offset + length, header[9])
+    let source = [header[12], header[13], header[14], header[15]];
+    transport(ctx, offset + length, header[9], &RecoverySource::V4(source))
 }
 
 /// Extension headers are refused.
 #[inline(always)]
 fn ipv6(ctx: &XdpContext, offset: usize) -> Option<bool> {
     let header: [u8; 40] = read(ctx, offset)?;
-    transport(ctx, offset + 40, header[6])
+    let source: [u8; 16] = read(ctx, offset + 8)?;
+    transport(ctx, offset + 40, header[6], &RecoverySource::V6(source))
 }
 
 #[inline(always)]
-fn transport(ctx: &XdpContext, offset: usize, protocol: u8) -> Option<bool> {
+fn transport(
+    ctx: &XdpContext,
+    offset: usize,
+    protocol: u8,
+    source: &RecoverySource,
+) -> Option<bool> {
     let mut packet = Transport {
         protocol,
         source_port: 0,
@@ -126,16 +136,16 @@ fn transport(ctx: &XdpContext, offset: usize, protocol: u8) -> Option<bool> {
     Some(match recovery_verdict(&packet) {
         Recovery::Admit => true,
         Recovery::Refuse => false,
-        Recovery::AskPort => is_open(packet.destination_port),
+        Recovery::Ask { service, answer } => {
+            let port = packet.destination_port;
+            (service && has(recovery_key(RecoveryUse::Service, protocol, port, source)))
+                || (answer && has(recovery_key(RecoveryUse::Answer, protocol, 0, source)))
+        }
     })
 }
 
 #[inline(always)]
-fn is_open(port: u16) -> bool {
-    for index in 0..MAX_RECOVERY_TCP_PORTS {
-        if RECOVERY_PORTS.get(index).copied() == Some(port as u32) {
-            return port != 0;
-        }
-    }
-    false
+fn has(key: [u8; 20]) -> bool {
+    let bits = RECOVERY_KEY_BITS + 128;
+    RECOVERY_SOURCES.get(Key::new(bits, key)).is_some()
 }

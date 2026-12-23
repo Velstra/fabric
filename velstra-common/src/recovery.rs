@@ -3,17 +3,12 @@
 //! An agent that was killed in the middle of an update leaves a closed gate, and
 //! with the uplink among its interfaces nobody reaches the host any more, its
 //! controller included. Until a complete configuration is in force the uplink
-//! admits what bringing one in takes: the answers the host asked for, routing,
-//! and a login. Nothing here is meant for a guest: overlay packets are refused,
-//! and guests have closed hooks of their own.
+//! admits what bringing one in takes, and from those only that it takes it from:
+//! the agent writes a table of them. Nothing here is meant for a guest: overlay
+//! packets are refused, and guests have closed hooks of their own.
 
-/// The TCP ports on which a new connection is admitted unless the operator
-/// names others: ssh, BGP, and a controller on this host, for its agents and for
-/// its peers. Without the last one a cell whose controllers run on its own nodes
-/// might never form its cluster again after a power failure.
-pub const RECOVERY_TCP_PORTS: [u16; 4] = [22, 179, 50051, 50053];
-/// How many the operator can name.
-pub const MAX_RECOVERY_TCP_PORTS: u32 = 8;
+/// How many entries the table has.
+pub const MAX_RECOVERY_ENTRIES: u32 = 1024;
 
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
@@ -24,9 +19,6 @@ const OSPF: u8 = 89;
 const TCP_SYN: u8 = 0x02;
 const TCP_ACK: u8 = 0x10;
 
-const DNS: u16 = 53;
-/// BFD: single hop, echo, multihop. Without it a route to the controller goes.
-const BFD: [u16; 3] = [3784, 3785, 4784];
 /// The ports from which a host asks.
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 1024..=u16::MAX;
 
@@ -45,41 +37,90 @@ pub struct Transport {
 pub enum Recovery {
     Admit,
     Refuse,
-    /// The start of a TCP connection: admitted if its port is one of those the
-    /// operator chose.
-    AskPort,
+    /// Admitted if the table has the sender for one of these.
+    Ask {
+        /// A service of the host: [`RecoveryUse::Service`].
+        service: bool,
+        /// An answer to the host: [`RecoveryUse::Answer`].
+        answer: bool,
+    },
+}
+
+/// What the table admits a sender for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecoveryUse {
+    /// The port the packet is for.
+    Service = 0,
+    /// Answers to what the host asked, whatever their ports.
+    Answer = 1,
+}
+
+/// An address or the start of a network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySource {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+/// The leading bits of a [`recovery_key`] that every entry fixes.
+pub const RECOVERY_KEY_BITS: u32 = 32;
+
+/// The key of the table, a longest-prefix match on the source.
+#[inline(always)]
+pub fn recovery_key(
+    purpose: RecoveryUse,
+    protocol: u8,
+    port: u16,
+    source: &RecoverySource,
+) -> [u8; 20] {
+    let mut key = [0; 20];
+    key[1] = protocol;
+    let [high, low] = port.to_be_bytes();
+    (key[2], key[3]) = (high, low);
+    // The family is part of the key: no IPv6 sender passes as an IPv4 one.
+    match source {
+        RecoverySource::V4(address) => {
+            key[0] = (purpose as u8) << 4 | 4;
+            key[4..8].copy_from_slice(address);
+        }
+        RecoverySource::V6(address) => {
+            key[0] = (purpose as u8) << 4 | 6;
+            key[4..20].copy_from_slice(address);
+        }
+    }
+    key
 }
 
 /// Judge one packet. A later fragment has no transport header and is worth
 /// nothing without the first one, so the caller may admit it.
 #[inline(always)]
 pub fn recovery_verdict(packet: &Transport) -> Recovery {
-    let admit = match packet.protocol {
-        ICMP | ICMPV6 | OSPF => true,
-        TCP if packet.tcp_flags & (TCP_SYN | TCP_ACK) == TCP_SYN => return Recovery::AskPort,
-        TCP => true,
-        UDP => {
-            let (from, to) = (packet.source_port, packet.destination_port);
-            // DHCP answers, then those of a name server.
-            (from == 67 && to == 68)
-                || (from == 547 && to == 546)
-                || (from == DNS && EPHEMERAL.contains(&to) && !overlay(to))
-                || to == BFD[0]
-                || to == BFD[1]
-                || to == BFD[2]
-        }
-        _ => false,
-    };
-    if admit {
-        Recovery::Admit
-    } else {
-        Recovery::Refuse
+    let (from, to) = (packet.source_port, packet.destination_port);
+    match packet.protocol {
+        // Neighbour discovery and path MTU among them.
+        ICMP | ICMPV6 => Recovery::Admit,
+        // The host has no address without them.
+        UDP if (from == 67 && to == 68) || (from == 547 && to == 546) => Recovery::Admit,
+        UDP => Recovery::Ask {
+            service: true,
+            answer: EPHEMERAL.contains(&to) && !is_overlay(to),
+        },
+        TCP => Recovery::Ask {
+            service: true,
+            answer: packet.tcp_flags & (TCP_SYN | TCP_ACK) != TCP_SYN,
+        },
+        OSPF => Recovery::Ask {
+            service: true,
+            answer: false,
+        },
+        _ => Recovery::Refuse,
     }
 }
 
-/// VXLAN and Geneve.
+/// VXLAN and Geneve, which would reach guests.
 #[inline(always)]
-fn overlay(port: u16) -> bool {
+pub fn is_overlay(port: u16) -> bool {
     port == 4789 || port == 6081
 }
 
@@ -96,47 +137,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn answers_routing_and_diagnosis_are_admitted() {
-        for admitted in [
-            packet(TCP, 50051, 40000, TCP_SYN | TCP_ACK),
-            packet(TCP, 50051, 40000, TCP_ACK),
-            packet(TCP, 50051, 40000, 0x04), // reset
-            packet(UDP, DNS, 40000, 0),
-            packet(UDP, 67, 68, 0),
-            packet(UDP, 547, 546, 0),
-            packet(UDP, 50000, 3784, 0),
-            packet(ICMP, 0, 0, 0),
-            packet(ICMPV6, 0, 0, 0),
-            packet(OSPF, 0, 0, 0),
-        ] {
-            assert_eq!(recovery_verdict(&admitted), Recovery::Admit, "{admitted:?}");
-        }
+    fn verdict(protocol: u8, from: u16, to: u16, flags: u8) -> Recovery {
+        recovery_verdict(&packet(protocol, from, to, flags))
+    }
+
+    fn ask(service: bool, answer: bool) -> Recovery {
+        Recovery::Ask { service, answer }
     }
 
     #[test]
-    fn a_new_connection_depends_on_its_port() {
+    fn only_diagnosis_and_dhcp_do_not_depend_on_the_sender() {
+        for (protocol, from, to) in [(ICMP, 0, 0), (ICMPV6, 0, 0), (UDP, 67, 68), (UDP, 547, 546)] {
+            assert_eq!(verdict(protocol, from, to, 0), Recovery::Admit);
+        }
+        assert_eq!(verdict(OSPF, 0, 0, 0), ask(true, false));
+        assert_eq!(verdict(UDP, 50000, 3784, 0), ask(true, true));
+    }
+
+    #[test]
+    fn a_new_connection_is_never_an_answer() {
         for flags in [TCP_SYN, TCP_SYN | 0xc0, TCP_SYN | 0x01] {
-            let start = packet(TCP, 40000, 22, flags);
-            assert_eq!(recovery_verdict(&start), Recovery::AskPort);
+            assert_eq!(verdict(TCP, 50051, 40000, flags), ask(true, false));
+        }
+        for flags in [TCP_SYN | TCP_ACK, TCP_ACK, 0x04] {
+            assert_eq!(verdict(TCP, 50051, 40000, flags), ask(true, true));
         }
     }
 
     #[test]
-    fn services_and_the_overlay_are_refused() {
-        for refused in [
-            packet(UDP, 40000, 4789, 0),
-            packet(UDP, DNS, 4789, 0),
-            packet(UDP, DNS, 6081, 0),
-            packet(UDP, DNS, 161, 0),
-            packet(UDP, 40000, DNS, 0),
-            packet(UDP, 67, 53, 0),
-            packet(47, 0, 0, 0), // GRE
-            packet(4, 0, 0, 0),  // IP in IP
-            packet(41, 0, 0, 0), // SRv6 carries it as well
-            packet(43, 0, 0, 0), // routing header
-        ] {
-            assert_eq!(recovery_verdict(&refused), Recovery::Refuse, "{refused:?}");
+    fn no_answer_reaches_a_service_or_a_guest() {
+        for to in [4789, 6081, 161, 53, 68] {
+            assert_eq!(verdict(UDP, 53, to, 0), ask(true, false), "{to}");
         }
+        assert_eq!(verdict(UDP, 53, 40000, 0), ask(true, true));
+        // GRE, IP in IP, SRv6 with either of its headers
+        for protocol in [47, 4, 41, 43] {
+            assert_eq!(verdict(protocol, 0, 0, 0), Recovery::Refuse, "{protocol}");
+        }
+    }
+
+    #[test]
+    fn a_key_tells_everything_apart_but_the_host_part() {
+        let v4 = RecoverySource::V4([10, 0, 0, 1]);
+        let mut mapped = [0; 16];
+        mapped[..4].copy_from_slice(&[10, 0, 0, 1]);
+        let key = recovery_key(RecoveryUse::Service, TCP, 0x1234, &v4);
+        assert_eq!(key[..8], [0x04, TCP, 0x12, 0x34, 10, 0, 0, 1]);
+        let others = [
+            recovery_key(RecoveryUse::Answer, TCP, 0x1234, &v4),
+            recovery_key(RecoveryUse::Service, UDP, 0x1234, &v4),
+            recovery_key(RecoveryUse::Service, TCP, 0x1235, &v4),
+            recovery_key(
+                RecoveryUse::Service,
+                TCP,
+                0x1234,
+                &RecoverySource::V6(mapped),
+            ),
+        ];
+        let fixed = RECOVERY_KEY_BITS as usize / 8;
+        assert!(others.iter().all(|other| other[..fixed] != key[..fixed]));
     }
 }

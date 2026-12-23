@@ -49,6 +49,12 @@ host_answers() { nse ops ping -c1 -W1 "$UPLINK" >/dev/null 2>&1; }
 opens() { # port
   nse ops timeout 5 python3 -c "import socket; socket.create_connection(('$UPLINK', $1), 1)" 2>/dev/null
 }
+# As the answer of a name server would come.
+udp_reaches() { # port
+  nse ops timeout 5 python3 -c "import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('', 53)); s.settimeout(1); s.sendto(b'x', ('$UPLINK', $1)); s.recv(9)" 2>/dev/null
+}
 routed() { nse routed ping -c1 -W1 192.168.102.10 >/dev/null 2>&1; }
 routed_refused() { ! routed; }
 young_refused() { ! nse young ping -c1 -W1 192.168.106.10 >/dev/null; }
@@ -106,7 +112,10 @@ interrupted() {
 
   killed_during_an_update
   state_lost
+  # By name, which takes an answer from the name server as well.
+  CONTROLLER=http://controller.test:50051
   hold_policy "a start without a controller and without a configuration" 5 agent_begin --iface eth0
+  CONTROLLER=
   if live; then bad "the agent runs without a configuration"; fi
   if wait_for 10 host_answers && opens 22; then
     ok "the host answers, and accepts a login"
@@ -114,10 +123,14 @@ interrupted() {
     bad "nobody reaches the host"
     grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
   fi
-  if opens 8080; then bad "the host is open meanwhile"; else ok "its other services stay closed"; fi
+  if opens 8080 || udp_reaches 8080; then
+    bad "the host is open meanwhile"
+  else
+    ok "its other services stay closed"
+  fi
   if routed; then bad "a guest is open meanwhile"; else ok "guests stay closed"; fi
   controller
-  if wait_for 20 live && wait_for 10 routed && refused && opens 8080; then
+  if wait_for 20 live && wait_for 10 routed && refused && opens 8080 && udp_reaches 8080; then
     ok "the controller is reached through the uplink, and its configuration applies"
   else
     bad "the agent does not get its configuration"
@@ -224,10 +237,12 @@ member() { # ns id address
   CTL_PID[$2]=$!
   _AGENTS+=("$!")
 }
+PEERS=10.99.0.2/31
 the_others_return() {
-  agent_begin --iface eth0 --controller "http://$UPLINK:50051"
-  sleep 2
-  opens 50053 || bad "the peers cannot reach the controller"
+  agent_begin --iface eth0 --controller "http://$UPLINK:50051" \
+    --recovery-allow "tcp/22,tcp/50053@$PEERS,answers@$PEERS"
+  wait_for 10 grep -qs 'the agent before was interrupted' "$LAST_LOG"
+  opens 50053 && bad "others than the peers reach the controller"
   member c2 2 10.99.0.2
 }
 colocated() {
@@ -253,14 +268,16 @@ colocated() {
   controller_kill 3
   state_lost
   member node 1 "$UPLINK"
-  agent_begin --iface eth0 --controller "http://$UPLINK:50051" --recovery-tcp-port 22
-  sleep 2
-  if opens 50053; then
-    bad "peers are let in without being asked for, so nothing here proves anything"
+  agent_begin --iface eth0 --controller "http://$UPLINK:50051"
+  wait_for 10 grep -qs 'the agent before was interrupted' "$LAST_LOG"
+  if opens 22 && ! opens 50053; then
+    ok "nobody reaches the controller without being asked for"
+  else
+    bad "the controller is open to everyone"
   fi
   agent_end TERM
   hold_policy "the cluster forms again through the closed uplink" 12 the_others_return
-  if grep -q '22, 179, 50051, 50053' "$LAST_LOG"; then
+  if grep -q "tcp/22 from anywhere, tcp/50053 from $PEERS" "$LAST_LOG"; then
     ok "the log names what is let in"
   else
     bad "nobody hears what is let in"
@@ -393,6 +410,9 @@ main() {
   machine node 10
   machine ops 20
   machine c1 1
+  machine names 30
+  ip netns exec names python3 ./probe.py names 10.99.0.1 &
+  _AGENTS+=("$!")
   guests
   ns_add routed
   veth_pair node tap-routed 192.168.102.10/24 routed eth0 192.168.102.11/24
@@ -404,6 +424,8 @@ main() {
     _AGENTS+=("$!")
   done
   node_keeper || { echo "error: cannot mount a bpffs" >&2; exit 1; }
+  echo "nameserver 10.99.0.30" >"$WORKDIR/resolv.conf"
+  on_node mount --bind "$WORKDIR/resolv.conf" /etc/resolv.conf
   mkdir "$WORKDIR/nodes"
   node_file
   interrupted

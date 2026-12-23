@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use aya::{
     Ebpf,
-    maps::Array,
+    maps::lpm_trie::{Key, LpmTrie},
     programs::{
         LinkOrder, SchedClassifier, Xdp,
         tc::{NlOptions, SchedClassifierLink, TcAttachOptions, TcAttachType},
@@ -25,14 +25,17 @@ use aya::{
     },
 };
 use log::{error, info, warn};
-use velstra_common::{MAX_RECOVERY_TCP_PORTS, PolicyId};
+use velstra_common::PolicyId;
 use velstra_config::RuntimeConfig;
 
 use super::{
     AttachMode, Firewall, InterfaceLink, attach_tc, attach_with_fallback, if_nametoindex,
     kernel_interfaces, load_programs, program_link_layer, swap_pinned,
 };
-use crate::persist::{LinkRole, Persist, PinnedHook};
+use crate::{
+    persist::{LinkRole, Persist, PinnedHook},
+    recovery::{self, Allowed},
+};
 
 pub(super) const XDP_PROGRAM: &str = "velstra_closed";
 pub(super) const TC_PROGRAM: &str = "velstra_closed_tc";
@@ -429,6 +432,8 @@ pub struct Guard {
     primary: Vec<String>,
     ingress: BTreeMap<String, Ingress>,
     egress: BTreeMap<String, Egress>,
+    /// Whether an uplink runs the recovery filter.
+    is_recovering: bool,
 }
 
 impl Guard {
@@ -446,13 +451,14 @@ impl Guard {
             primary: primary.to_vec(),
             ingress: BTreeMap::new(),
             egress: BTreeMap::new(),
+            is_recovering: false,
         }
     }
 
     /// Put the pins of the agent before in order, and with a controller give the
-    /// host its uplinks back. New TCP connections are admitted on `tcp_ports`.
+    /// host its uplinks back, as far as `plan` says.
     /// A local configuration needs no way to the host: it is there already.
-    pub fn take_stock(&mut self, tcp_ports: &[u16]) -> Result<()> {
+    pub fn take_stock(&mut self, plan: &recovery::Plan) -> Result<()> {
         let Some(persist) = self.persist.clone() else {
             return Ok(());
         };
@@ -465,11 +471,11 @@ impl Guard {
                 info!("{}: closed since an interrupted update", hook.iface);
                 continue;
             }
-            self.recover(&hook, tcp_ports)
+            self.recover(&hook, plan)
                 .with_context(|| format!("giving {} back to the host", hook.iface))?;
             warn!(
                 "{}: the agent before was interrupted during an update; until a configuration \
-                 is in force only answers, routing and new connections to TCP {tcp_ports:?} pass",
+                 is in force it lets in only {plan}",
                 hook.iface
             );
         }
@@ -481,19 +487,33 @@ impl Guard {
             && (self.guests.contains(name) || connects_a_guest(name))
     }
 
-    fn recover(&mut self, hook: &PinnedHook, tcp_ports: &[u16]) -> Result<()> {
+    /// Let in one more source, of a controller for example.
+    pub fn admit(&mut self, allowed: &Allowed) -> Result<()> {
+        let mut table: LpmTrie<_, [u8; 20], u32> = LpmTrie::try_from(
+            self.ebpf()?
+                .map_mut("RECOVERY_SOURCES")
+                .ok_or_else(|| anyhow!("RECOVERY_SOURCES map missing"))?,
+        )?;
+        for (bits, key) in allowed.entries() {
+            table
+                .insert(&Key::new(bits, key), 1, 0)
+                .with_context(|| format!("letting in {allowed}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn is_recovering(&self) -> bool {
+        self.is_recovering
+    }
+
+    fn recover(&mut self, hook: &PinnedHook, plan: &recovery::Plan) -> Result<()> {
         match hook.role {
             LinkRole::Xdp(_) => {
+                for allowed in &plan.allowed {
+                    self.admit(allowed)?;
+                }
                 let ebpf = self.ebpf()?;
                 program_link_layer(ebpf, &hook.iface)?;
-                let mut open: Array<_, u32> = Array::try_from(
-                    ebpf.map_mut("RECOVERY_PORTS")
-                        .ok_or_else(|| anyhow!("RECOVERY_PORTS map missing"))?,
-                )?;
-                for index in 0..MAX_RECOVERY_TCP_PORTS {
-                    let port = tcp_ports.get(index as usize).copied().unwrap_or(0);
-                    open.set(index, u32::from(port), 0)?;
-                }
                 load(ebpf, &[RECOVERY_PROGRAM])?;
                 let program: &mut Xdp = ebpf
                     .program_mut(RECOVERY_PROGRAM)
@@ -503,6 +523,7 @@ impl Guard {
                     let id = program.attach_to_link(link)?;
                     Ok(program.take_link(id)?)
                 })?;
+                self.is_recovering = true;
             }
             // What the host sends is its own.
             LinkRole::Egress => crate::persist::remove_pin(&hook.path)?,

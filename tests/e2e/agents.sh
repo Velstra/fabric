@@ -19,7 +19,7 @@ agent_begin() { # args...
   LAST_LOG="$WORKDIR/agent-$RANDOM.log"
   # Not through a function: the PID must be the agent's own.
   nsenter -t "$KEEPER" -m -n env ${NOTIFY:+NOTIFY_SOCKET="$NOTIFY"} "$BIN" run --xdp-mode skb \
-    --stats-interval 1 --state-dir "$STATE" --node-id n1 --controller "$(control 1)" \
+    --stats-interval 1 --state-dir "$STATE" --node-id n1 --controller "${CONTROLLER:-$(control 1)}" \
     "$@" >"$LAST_LOG" 2>&1 &
   LAST_PID=$!
   _AGENTS+=("$LAST_PID")
