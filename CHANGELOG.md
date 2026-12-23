@@ -13,6 +13,11 @@
   arrives over VXLAN or Geneve is delivered past the port's TC egress hook, and
   the stage that does so looked only at IPv4 rules. It now evaluates IPv6 rules
   and connection state as that hook does. A port whose policy is not programmed receives nothing on this path.
+- **The blocklist is asked about the source inside a tunnel.** For a frame that
+  arrived over VXLAN, Geneve or SRv6 only the outer source was looked up. The
+  source inside is now compared as well when the data plane delivers the frame
+  to a port itself. Under `blocklist_ingress_only` a listed source may still
+  answer.
 
 ### Changed
 
