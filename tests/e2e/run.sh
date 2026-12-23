@@ -515,6 +515,97 @@ scenario_overlay_mac_fdb() {
   agent_stop
 }
 
+# Whether a connection attempt gets an answer, a reset counting as one: no
+# listener is needed to tell a packet that arrived from one that was dropped.
+tcp_answered() { # ns host port
+  nse "$1" timeout 2 bash -c "exec 3<>/dev/tcp/$2/$3" 2>/dev/null
+  [ $? -ne 124 ]
+}
+
+# A frame that arrives in a tunnel is redirected into the tenant port, past the
+# port's TC egress hook. The rules for what leaves through the port have to hold
+# all the same, over IPv6 as over IPv4. The kernel's own VXLAN device is the far
+# end. The same goes for the blocklist and the source inside the tunnel, which
+# no port has looked at before: a listed address may only answer the tenant.
+scenario_overlay_port_rules() {
+  section "Port rules for frames that arrive in a tunnel"
+  ns_add orh  # host (VTEP)
+  ns_add orc  # tenant VM
+  ns_add oru  # remote VTEP, and the tenant VM behind it
+  veth_pair orh tap0 - orc tap0c 192.168.100.1/24
+  veth_pair orh uplink0 10.20.0.1/24 oru under0 10.20.0.2/24
+  add6 orc tap0c fd00:100::1/64
+  local umac vmac peer_mac="02:00:00:00:0b:02" scope addr
+  umac="$(nse oru cat /sys/class/net/under0/address)"
+  vmac="$(nse orc cat /sys/class/net/tap0c/address)"
+  nse oru ip link add vx0 address "$peer_mac" mtu 1400 type vxlan id 5000 \
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0
+  nse oru ip addr add 192.168.100.2/24 dev vx0
+  add6 oru vx0 fd00:100::2/64
+  nse oru ip link set vx0 up
+  _no_offload oru vx0
+  # A native XDP redirect into a veth needs NAPI on its far end.
+  have ethtool && nse orc ethtool -K tap0c gro on >/dev/null 2>&1
+  for addr in 192.168.100. fd00:100::; do
+    nse orc ip neigh replace "${addr}2" lladdr "$peer_mac" dev tap0c
+    nse oru ip neigh replace "${addr}1" lladdr "$vmac" dev vx0
+  done
+  # The far MAC stays unknown, so that the answers are flooded: IPv6 leaves the
+  # host no other way.
+  for scope in none out both listed; do
+    cat >"$WORKDIR/rules.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	[[policy]]
+	id = 7
+	name = "tenant"
+	default_action = "pass"
+	stateful = true
+	[[interface]]
+	name = "tap0"
+	policy = 7
+	vni = 5000
+	[[flood_vtep]]
+	vni = 5000
+	remote_vtep = "10.20.0.2"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+    if [ "$scope" = listed ]; then
+      echo 'blocklist = ["192.168.100.2/32", "fd00:100::2/128"]' >"$WORKDIR/rule"
+      echo 'blocklist_ingress_only = true' >>"$WORKDIR/rule"
+      sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+    elif [ "$scope" != none ]; then
+      cat >"$WORKDIR/rule" <<-EOF
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 22
+	action = "drop"
+	EOF
+      [ "$scope" = out ] && echo 'direction = "out"' >>"$WORKDIR/rule"
+      sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+    fi
+    agent_start orh -- --iface tap0 --iface uplink0 --config "$WORKDIR/rules.toml" \
+      || { bad "agent start"; return; }
+    # The host learns which port the tenant's MAC is behind from what it sends.
+    nse orc ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+    for addr in 192.168.100.1 fd00:100::1; do
+      if [ "$scope" = none ]; then
+        assert_cmd "no rule: tcp/22 to $addr arrives" -- tcp_answered oru "$addr" 22
+      elif [ "$scope" = listed ]; then
+        assert_fail "listed inner source: refused to $addr" -- tcp_answered oru "$addr" 80
+        assert_cmd "listed inner source: its answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
+      else
+        assert_fail "drop tcp/22, direction $scope: refused to $addr" -- tcp_answered oru "$addr" 22
+        assert_cmd "drop tcp/22, direction $scope: tcp/80 to $addr arrives" -- tcp_answered oru "$addr" 80
+      fi
+    done
+    agent_stop
+  done
+}
+
 # B9 — SRv6 per-MAC End.DT2U encap. The SRv6 analogue of `overlay_mac_fdb`:
 # programs an `[srv6]` endpoint + a `[[srv6_route]]` (and NO `[overlay]`), so the
 # ONLY way a tenant frame leaves is by matching its inner destination MAC in
@@ -1389,7 +1480,7 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing
 )
 

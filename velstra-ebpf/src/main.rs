@@ -855,6 +855,10 @@ const V6_EGRESS_ICMP_DROP: u32 = 32;
 /// [`V6_EGRESS_ICMP_DROP`] under a policy that keeps no state and does not drop
 /// by default: errors pass all the same.
 const V6_EGRESS_ERRORS: u32 = 64;
+/// The blocklist names the source of a frame that arrived in a tunnel.
+const V6_EGRESS_LISTED: u32 = 128;
+/// What a listed source may still send: answers to a connection to it.
+const V6_EGRESS_LISTED_ANSWERS: u32 = 256;
 #[map]
 static V6_EGRESS_DECISION: PerCpuArray<V6EgressDecision> = PerCpuArray::with_max_entries(1, 0);
 /// The same decision for a frame XDP delivers into a port itself, between
@@ -1178,23 +1182,31 @@ fn guest_bound_v6(flags: u8) -> bool {
 /// Whether the blocklist of a guest's policy names the source of a packet about
 /// to enter the guest. The egress hook otherwise asks about destinations, and
 /// on a guest port the destination is the guest itself.
-#[inline(never)]
+#[inline(always)]
 fn guest_lists_source(ifindex: u32, policy_id: PolicyId, source: [u8; 4]) -> bool {
-    port_flags(ifindex) & PORT_BLOCKLIST != 0
-        && BLOCKLIST
-            .get(Key::new(
-                ScopedAddr::FULL_PREFIX,
-                ScopedAddr::new(policy_id, lpm_key_addr(source)),
-            ))
-            .is_some()
+    port_flags(ifindex) & PORT_BLOCKLIST != 0 && lists_source(policy_id, source)
+}
+
+/// Whether a policy's blocklist names this source.
+#[inline(never)]
+fn lists_source(policy_id: PolicyId, source: [u8; 4]) -> bool {
+    BLOCKLIST
+        .get(Key::new(
+            ScopedAddr::FULL_PREFIX,
+            ScopedAddr::new(policy_id, lpm_key_addr(source)),
+        ))
+        .is_some()
 }
 
 /// The IPv6 half of [`guest_lists_source`], from the fixed header.
-#[inline(never)]
+#[inline(always)]
 fn guest_lists_source_v6(ifindex: u32, policy_id: PolicyId, hdr: &[u8; 40]) -> bool {
-    if port_flags(ifindex) & PORT_BLOCKLIST == 0 {
-        return false;
-    }
+    port_flags(ifindex) & PORT_BLOCKLIST != 0 && lists_source_v6(policy_id, hdr)
+}
+
+/// The IPv6 half of [`lists_source`], from the fixed header.
+#[inline(never)]
+fn lists_source_v6(policy_id: PolicyId, hdr: &[u8; 40]) -> bool {
     let source: [u8; 16] = [
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17],
         hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
@@ -1296,8 +1308,7 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
             ScopedAddr::FULL_PREFIX,
             ScopedAddr::new(policy_id, lpm_key_addr(dst)),
         ))
-        .is_some()
-        | guest_lists_source(target, policy_id, src);
+        .is_some();
     let rule = rule_winner_v4(
         policy_id,
         proto,
@@ -1343,7 +1354,13 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
     let icmp_error = proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type);
     let asked_for = ct == 1
         || stateful && verdict.counter == Counter::DroppedDefault && ct_dhcp_answer(key, target);
+    // No port asked about the inner source yet: the frame entered this host
+    // inside a tunnel, and only the outer source was looked up.
+    let listed = lists_source(policy_id, src);
+    let answer = listed && ct == 1 && ct_is_answer(key, control);
+    let source_refused = blocklist_refuses_ingress(&cfg, listed, answer);
     let allowed = ct != 2
+        && !source_refused
         && if icmp_error {
             admit_egress_icmp_error(verdict, &cfg, action, || {
                 icmp_related::related_v4_guest(ctx, policy_id, ihl as u32, target)
@@ -1357,6 +1374,8 @@ fn admit_decapped_guest(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
         Counter::FirewallStateWriteFailed
+    } else if source_refused {
+        Counter::DroppedBlocklist
     } else if allowed && verdict.action != Action::Pass {
         Counter::EstablishedAllowed
     } else {
@@ -1795,7 +1814,7 @@ fn guest_rules_v6(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
     unsafe { *slot = *source };
     let hdr = unsafe { &*slot };
     let key = CT_INGRESS6_KEY.get_ptr_mut(0).ok_or(())?;
-    egress_rules_v6(
+    let link_control = egress_rules_v6(
         ctx.data(),
         ctx.data_end(),
         hdr,
@@ -1804,7 +1823,15 @@ fn guest_rules_v6(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
         &cfg,
         unsafe { &mut *key },
         unsafe { &mut *decision },
-    )
+    )?;
+    // As for IPv4: no port asked about the inner source yet.
+    let listed = lists_source_v6(policy_id, hdr) as u32;
+    let answers = cfg.has_flag(ConfigFlags::BLOCKLIST_INGRESS_ONLY) as u32;
+    unsafe {
+        (*decision).flags |=
+            listed * V6_EGRESS_LISTED | listed * answers * V6_EGRESS_LISTED_ANSWERS;
+    }
+    Ok(link_control)
 }
 
 /// The state stage behind [`velstra_guest_v6`], and the only one of the two
@@ -5781,7 +5808,10 @@ fn egress_state_v6(
         && ct != 1
         && icmp_error
         && is_related();
+    let source_refused = flags & V6_EGRESS_LISTED != 0
+        && !(flags & V6_EGRESS_LISTED_ANSWERS != 0 && ct == 1 && ct_is_answer(fwkey, control));
     let allowed = ct != 2
+        && !source_refused
         && (flags & V6_EGRESS_PASS != 0
             || (flags & V6_EGRESS_DEFAULT_DROP != 0
                 && (ct == 1 || stateful && ct_dhcp_answer(fwkey, decision.ifindex)))
@@ -5794,6 +5824,8 @@ fn egress_state_v6(
     let reason = if publication_failed {
         bump(Counter::FirewallStateWriteFailed);
         Counter::FirewallStateWriteFailed as u32
+    } else if source_refused {
+        Counter::DroppedBlocklist as u32
     } else {
         decision.counter
     };

@@ -78,6 +78,9 @@
     unless its port is marked `router`.
   - A port whose policy is not programmed receives nothing over the redirect
     paths, instead of being treated as open.
+  - The blocklist is asked about the source inside a VXLAN, Geneve or SRv6
+    tunnel as well, when the data plane delivers the frame to a port itself.
+    Under `blocklist_ingress_only` a listed source may still answer.
 
   Affected: 0.5.0 and 0.6.0. **Before upgrading, read
   [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:
