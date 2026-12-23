@@ -30,7 +30,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "ti
 tokio-stream = { workspace = true, features = ["sync"] }
 # REST/JSON northbound gateway (D1). axum 0.7 shares hyper 1 / http 1
 # with the tonic gRPC stack already in the tree, so no duplicate HTTP runtime.
-axum = { version = "0.7", default-features = true }
+axum = { version = "0.8", default-features = true }
 serde_json = { workspace = true }
 
 # Native TLS for the REST northbound gateway. Reuses the rustls/ring stack the
