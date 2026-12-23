@@ -621,6 +621,9 @@ fn resume(
             Some(started)
         }
         Err(error) => {
+            if let Err(error) = firewall::lock(guard).close_guests_again() {
+                error!("guests are not filtered: {error:#}");
+            }
             error!("cannot apply the last configuration, waiting for a controller: {error:#}");
             None
         }

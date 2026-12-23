@@ -615,6 +615,13 @@ impl Guard {
         self.hooked.remove(&ifindex);
     }
 
+    /// The firewall did not start, and its hooks are gone with it, except pinned
+    /// ones. Those of ports that were closed before are among them.
+    pub fn close_guests_again(&mut self) -> Result<()> {
+        self.hooked.clear();
+        self.close_guests()
+    }
+
     /// Close the guests' ports that no hook filters. Call it again when there may
     /// be new ones.
     pub fn close_guests(&mut self) -> Result<()> {

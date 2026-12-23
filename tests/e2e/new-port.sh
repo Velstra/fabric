@@ -244,6 +244,33 @@ automatic() {
   quiet e1 e2
 }
 
+# The last configuration was applied, and then the start fails: the pins of the
+# agent before cannot be removed. No hook is left, and no controller answers.
+failed() {
+  section "new port — the start with the saved configuration fails"
+  local since
+  guest f1
+  configure "f1:8"
+  agent_again TERM 0 --iface eth0
+  sleep 3
+  controller_kill 1
+  agent_end TERM
+  on_node mount --bind /sys/fs/bpf/velstra /sys/fs/bpf/velstra
+  listen
+  agent_begin --iface eth0 --persist false --guest-prefix 'tap-*'
+  wait_for 20 grep -q 'cannot apply the last configuration' "$LAST_LOG" \
+    || bad "the start did not fail, so nothing here proves anything"
+  since=$(now)
+  sleep 3
+  listened
+  if [ "$(open_for f1)" -lt 500 ]; then
+    bad "a guest that may send was not heard, so nothing here proves anything"
+  fi
+  report "a guest's port after that" "$(open_for f1 "$since")"
+  on_node umount /sys/fs/bpf/velstra
+  quiet f1
+}
+
 main() {
   require_root
   require_bin
@@ -263,6 +290,7 @@ main() {
   busy
   automatic
   restarted
+  failed
 }
 
 main "$@"
