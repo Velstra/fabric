@@ -33,7 +33,13 @@
   takes `--default-action`.
 - `guest = true` on an agent's `[[interface]]`: a guest is behind it. The
   controller sets it on every port.
-- `tests/e2e/port-policy.sh` checks a port's policy on every path into it. It
+- `router` on a port lets its guest send router advertisements, redirects and
+  DHCP answers. `strict_link_local` on a network holds its guests to the IPv6
+  link-local address formed from their MAC. Both in the API, the topology file
+  and the `orch` command line.
+- `tests/e2e/port-policy.sh` checks a port's policy on the paths into it: from
+  the same host (redirected, bridged, routed, load-balanced) and from another
+  host over VXLAN and Geneve. It
   and `tests/e2e/srv6-controller.sh` now run in CI on every pull request, and so
   does `tests/e2e/port-state.sh`, which checks whose connection state counts at
   which port.
@@ -65,15 +71,20 @@
     protocols, unresolvable IPv6 extension headers) are dropped on a port whose
     policy can refuse something, except link control.
   - A port is held to its IPv6 addresses like to its IPv4 address, and may not
-    claim others in ARP or neighbour discovery.
-  - A port whose policy is not programmed receives nothing, instead of being
-    treated as open.
+    claim others in ARP or neighbour discovery. Frames in which that cannot be
+    checked, such as ARP in VLAN 0, do not leave it. It may use any link-local
+    address that is not known to be somebody else's.
+  - Router advertisements, redirects and DHCP answers no longer leave a guest,
+    unless its port is marked `router`.
+  - A port whose policy is not programmed receives nothing over the redirect
+    paths, instead of being treated as open.
 
   Affected: 0.5.0 and 0.6.0. **Before upgrading, read
-  [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-060-or-earlier)**:
+  [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:
   groups and networks with `default_action = drop` close to unmatched inbound
-  traffic, members of one group on one host need a rule to reach each other, and
-  a guest may use only the link-local address formed from its MAC. A transfer on
+  traffic, those with `drop_icmp` to ICMP, members of such a group on one host
+  need a rule to reach each other, and a guest that is a router or DHCP server
+  has to be marked. A transfer on
   which a guest only receives while its agent is replaced can stall. Controllers
   and agents both need the upgrade.
 

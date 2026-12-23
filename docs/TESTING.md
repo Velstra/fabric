@@ -10,7 +10,8 @@ Choose the check that answers your question. Use a disposable Linux host for pri
 | Does a policy affect traffic? | `sudo ./tests/e2e/run.sh fw_pass fw_icmp` | The namespace cases compare allowed traffic and the expected ICMP drop. |
 | Did both overlay endpoints process a frame? | `sudo ./tests/e2e/run.sh srv6_roundtrip` | Sender encapsulation and receiver decapsulation counters advance. |
 | Does connection state count only for the guest it belongs to? | `sudo ./tests/e2e/port-state.sh` | Answers reach a guest that has sent, and no port with the same addresses, a reused interface index or a replaced interface. |
-| Does a port's policy hold on every path into it? | `sudo ./tests/e2e/port-policy.sh` | The same probes arrive or are refused from the same host (bridged, routed, redirected) and from another host over each overlay. |
+| What happens to connections when an older agent is replaced? | `sudo ./tests/e2e/upgrade-from.sh v0.6.0` | The same suite, plus TCP connections that stay open while the agent built from that tag is replaced. |
+| Does a port's policy hold whatever way a packet takes? | `sudo ./tests/e2e/port-policy.sh` | The same probes arrive or are refused from the same host (bridged, routed, load-balanced, redirected), from another host over VXLAN and Geneve, and from the guest itself. |
 | Does the CNI create a controller-managed port? | `sudo ./tests/e2e/cni-controller.sh` | CNI, the controller and the node agent agree on the allocated port and interface. |
 
 ## Run a focused dataplane check
@@ -48,7 +49,7 @@ Other integration fixtures target different layers:
 
 - [Controller-driven CNI](https://github.com/Velstra/fabric/blob/main/tests/e2e/cni-controller.sh) exercises allocation and attachment in a disposable namespace. The [Kubernetes guide](kubernetes.md) covers a cluster deployment.
 - [Live reconciliation](https://github.com/Velstra/fabric/blob/main/tests/e2e/reconcile.sh) exercises a policy update pushed by the controller to a running agent; install `bpftool` for its map checks.
-- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along every path into a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. It also covers tagged frames, extension headers, fragments, ICMP errors, DHCP answers and packets in another port's name. `MODES`, `ENCAPS` and `POLICIES` narrow it.
+- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along the paths into and out of a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. It also covers tagged frames, extension headers, fragments, ICMP errors, DHCP answers, and the addresses a guest may use or claim. Delivery from another host over SRv6 is not covered. `MODES`, `ENCAPS` and `POLICIES` narrow it.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.

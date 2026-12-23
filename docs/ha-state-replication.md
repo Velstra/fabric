@@ -22,6 +22,10 @@ On the second node, swap the listen and peer addresses. Replication requires aut
 2. Establish a test connection through the active node. Allow the initial snapshot and subsequent changes to reach the standby.
 3. During a planned failover exercise, check progress on that **same connection**. A new client connection only demonstrates that the service is reachable again.
 
+## Connections of guests
+
+On a guest's port that drops unmatched inbound traffic, connection state counts only for the port that has sent on the connection. That is a matter of one node, so it is not replicated. After a guest or its traffic has moved to the other node, what comes in on an existing connection is dropped there until the guest sends its next packet on it. A connection on which the guest only receives stalls at **every** such move, not only at an upgrade, until the guest sends, its TCP keepalive asks, or the application connects again. A rule that allows the traffic avoids it. Interfaces of a router, without `guest = true`, are not affected.
+
 ## How replication works
 
 ```mermaid
