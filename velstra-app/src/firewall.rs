@@ -824,8 +824,11 @@ pub struct Firewall {
     /// policy gives them to the firewall's own programs, egress first.
     closed_ingress: BTreeMap<String, (XdpMode, InterfaceLink<XdpLink>)>,
     closed_egress: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
-    /// Guests' ports that just lost a hook, for the guard to take down.
-    unfiltered: Vec<String>,
+    /// Ports without a policy that could not be closed. A hook that one still has
+    /// is no reason to bring it up.
+    unclosed: BTreeSet<String>,
+    /// Those of them that were taken down, for the guard to keep, with the index.
+    taken_down: BTreeMap<String, u32>,
     /// A device with a hook has another name since the last reconcile.
     renamed: bool,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
@@ -1366,7 +1369,8 @@ impl Firewall {
             guard: guard.clone(),
             closed_ingress,
             closed_egress,
-            unfiltered: Vec::new(),
+            unclosed: BTreeSet::new(),
+            taken_down: BTreeMap::new(),
             renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),

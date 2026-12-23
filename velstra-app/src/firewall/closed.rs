@@ -220,6 +220,20 @@ fn attach_first(
     }
 }
 
+/// Without a hook nothing else keeps a guest from sending. Returns the index of
+/// the device, unless it is gone or was down before.
+fn take_down(name: &str) -> Result<Option<u32>> {
+    let Ok(ifindex) = if_nametoindex(name) else {
+        return Ok(None);
+    };
+    if link_is_down(name) {
+        return Ok(None);
+    }
+    set_link(name, "down").context("taking it down failed")?;
+    error!("{name} cannot be filtered and was taken down. It comes up again once it can be");
+    Ok(Some(ifindex))
+}
+
 fn load(ebpf: &mut Ebpf, names: &[&'static str]) -> Result<()> {
     for (name, result) in load_programs(ebpf, names, 1) {
         result.with_context(|| format!("loading {name}"))?;
@@ -243,11 +257,9 @@ impl Firewall {
 
     /// Tell `guard` which ports are guests' and which it has to leave alone.
     pub(super) fn tell(&mut self, guard: &mut Guard) {
-        for name in std::mem::take(&mut self.unfiltered) {
-            guard.take_down(&name);
-        }
+        guard.down.append(&mut self.taken_down);
         guard.bring_up(|name| {
-            self.xdp_links.contains_key(name)
+            (self.xdp_links.contains_key(name) && !self.unclosed.contains(name))
                 || (self.closed_ingress.contains_key(name) && self.closed_egress.contains_key(name))
         });
         guard.hooked = (self.xdp_links.values())
@@ -275,14 +287,18 @@ impl Firewall {
         }
     }
 
-    /// Close every guest's port that `cfg` gives no policy. Fails if one that a
-    /// hook filters stays open; one without a hook is tried again later.
+    /// Close every guest's port that `cfg` gives no policy. One that cannot be
+    /// closed is taken down, so that it does not keep the node from `cfg`. Fails
+    /// if not even that works for one that a hook filtered; one without a hook is
+    /// tried again later.
     pub(super) fn close_ports_without_policy(&mut self, cfg: &RuntimeConfig) -> Result<()> {
         if !self.guests.close {
             return Ok(());
         }
+        let present = kernel_interfaces()?;
+        self.unclosed.clear();
         let mut failed = Vec::new();
-        for name in self.ports_to_close(cfg, &kernel_interfaces()?) {
+        for name in self.ports_to_close(cfg, &present) {
             let filtered = self.xdp_links.contains_key(&name);
             let mode = (self.attached.iter())
                 .find(|(attached, _)| *attached == name)
@@ -298,20 +314,27 @@ impl Firewall {
             }
             let is_egress_closed = self.closed_egress.contains_key(&name);
             hooks.egress = hooks.egress.or_else(|| self.closed_egress.remove(&name));
-            let had_egress = hooks.egress.is_some();
             let persist = self.persist.as_ref();
             let closed = close(&mut self.ebpf, &name, self.attach_mode, persist, &mut hooks);
-            if hooks.ingress.is_none() || (had_egress && hooks.egress.is_none()) {
-                self.unfiltered.push(name.clone());
-            }
             // Also if only its hook told that it is a guest's, and that is gone.
             self.guests.remember([name.clone()]);
             self.put_back(&name, hooks, closed.is_ok() || is_egress_closed);
             match closed {
                 Ok(()) => warn!("{name} is closed: the configuration does not name this port"),
                 Err(_) if if_nametoindex(&name).is_err() => {}
-                Err(error) if filtered => failed.push(format!("{name}: {error:#}")),
-                Err(error) => error!("{name} is open, closing it failed: {error:#}"),
+                Err(error) => {
+                    self.unclosed.insert(name.clone());
+                    match take_down(&name) {
+                        Ok(index) => {
+                            warn!("closing {name} failed: {error:#}");
+                            self.taken_down.extend(index.map(|index| (name, index)));
+                        }
+                        Err(down) if filtered => {
+                            failed.push(format!("{name}: {error:#}; {down:#}"));
+                        }
+                        Err(down) => error!("{name} is open: {error:#}; {down:#}"),
+                    }
+                }
             }
         }
         if !failed.is_empty() {
@@ -677,7 +700,10 @@ impl Guard {
                 .ebpf()
                 .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), &mut hooks));
             if hooks.ingress.is_none() {
-                self.take_down(&name);
+                match take_down(&name) {
+                    Ok(index) => self.down.extend(index.map(|index| (name.clone(), index))),
+                    Err(error) => error!("{name} is open: {error:#}"),
+                }
             }
             // All that this guard attaches is closed.
             (self.ingress).extend(hooks.ingress.map(|hook| (name.clone(), hook)));
@@ -697,25 +723,6 @@ impl Guard {
             bail!("could not close {}", failed.join("; "));
         }
         Ok(())
-    }
-
-    /// Without a hook nothing else keeps a guest from sending.
-    fn take_down(&mut self, name: &str) {
-        let Ok(ifindex) = if_nametoindex(name) else {
-            return;
-        };
-        if link_is_down(name) {
-            return;
-        }
-        match set_link(name, "down") {
-            Ok(()) => {
-                error!(
-                    "{name} cannot be filtered and was taken down. It comes up again once it can be"
-                );
-                self.down.insert(name.to_owned(), ifindex);
-            }
-            Err(error) => error!("{name} is open, and taking it down failed: {error:#}"),
-        }
     }
 
     /// Bring the ports up again that have their hooks now.

@@ -389,12 +389,15 @@ crowded() {
   local crowd=$!
   _AGENTS+=("$crowd")
   wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
-  # Every further try closes the whole node for some seconds.
-  hold_closed "a port that cannot be closed" 8 without_refused
-  if grep -q 'could not close' "$LAST_LOG"; then
-    ok "the agent says so"
-  else
+  hold_policy "a port that cannot be closed" 8 without_refused
+  if ! grep -q 'closing the egress of tap-refused' "$LAST_LOG"; then
     bad "closing did not fail, so nothing here proves anything"
+  elif grep -q 'failed to apply' "$LAST_LOG"; then
+    bad "it keeps the whole node from its configuration"
+  elif nse node ip -br link show tap-refused | grep -q 'UP'; then
+    bad "it is up"
+  else
+    ok "it is down, and the rest of the configuration is in force"
   fi
   kill "$crowd"
   nse node tc filter del dev tap-refused egress prio 1
@@ -405,6 +408,7 @@ crowded() {
   fi
   node_file
   wait_for 10 grep -q 'attached config interface tap-refused' "$LAST_LOG" || bad "it stays closed"
+  nse node ip -br link show tap-refused | grep -q 'UP' || bad "it stays down"
 }
 without_refused() {
   cat >"$WORKDIR/nodes/.n1" <<TOML
