@@ -65,7 +65,9 @@ impl Cluster {
         }
         command
             .arg("--raft-dir")
-            .arg(self.dir.join(member.to_string()));
+            .arg(self.dir.join(member.to_string()))
+            .arg("--state-dir")
+            .arg(self.dir.join(format!("state-{member}")));
         if member == 0 {
             command.arg("--bootstrap");
             for (n, port) in self.ports[..3].iter().enumerate() {

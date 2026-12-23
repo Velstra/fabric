@@ -41,7 +41,7 @@ use settings::{Report, Reports, restatement};
 pub use store::{
     Applied, ClusterRequest, FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec,
     Mark, NetworkSpec, NodeId, PortRecord, SecurityGroupSpec, Settings, SubnetSpec, TopoRequest,
-    TopoResponse, TypeConfig, apply,
+    TopoResponse, TypeConfig, apply, read_applied,
 };
 use store::{LogStore, StateMachineStore};
 

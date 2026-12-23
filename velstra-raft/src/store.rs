@@ -969,6 +969,28 @@ pub fn load_snapshot(dir: &Path) -> Result<Option<StoredSnapshot>> {
     }
 }
 
+/// What a member that no longer runs had applied, read from its directory without
+/// changing it. Entries that it did not know to be committed are left out.
+pub async fn read_applied(dir: &Path) -> Result<Applied> {
+    let snapshot = load_snapshot(dir)?;
+    let log = load_log(dir)?;
+    if snapshot.is_none() && log.is_none() {
+        bail!("{} has no state of a cluster", dir.display());
+    }
+    let mut sm = StateMachineStore::new(None, snapshot)?;
+    if let Some(log) = log
+        && let Some(committed) = log.committed
+    {
+        let applied = (sm.inner.lock().await.last_applied).map_or(0, |log| log.index);
+        let entries = log.log.into_values().filter(|entry| {
+            let index = entry.log_id.index;
+            index > applied && index <= committed.index
+        });
+        sm.apply(entries.collect::<Vec<_>>()).await?;
+    }
+    Ok(sm.applied().await)
+}
+
 #[derive(Default)]
 struct SmInner {
     last_applied: Option<LogId<NodeId>>,

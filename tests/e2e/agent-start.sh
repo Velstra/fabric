@@ -301,7 +301,7 @@ member() { # ns id address
   local extra=()
   [ "$2" = 1 ] && extra=(--bootstrap --peer "1=$UPLINK:50053" --peer "2=10.99.0.2:50053" \
     --peer "3=10.99.0.3:50053")
-  ip netns exec "$1" "$CTL" serve --node-id "$2" --raft-dir "$WORKDIR/raft/$2" \
+  ip netns exec "$1" "$CTL" serve --node-id "$2" --raft-dir "$WORKDIR/raft/$2" --state-dir "$WORKDIR/m$2-state" \
     --listen "$3:50051" --admin-listen "$3:50052" --raft-listen "$3:50053" \
     --config-dir "$WORKDIR/nodes" --poll-interval 1 "${extra[@]}" >>"$WORKDIR/m$2.log" 2>&1 &
   CTL_PID[$2]=$!

@@ -21,6 +21,8 @@ controller_start() { # id
   [ "$1" = 1 ] && extra=(--bootstrap --peer "1=10.99.0.1:50053" \
     --peer "2=10.99.0.2:50053" --peer "3=10.99.0.3:50053")
   [ -n "${RAFT_DIRS:-}" ] && extra+=(--raft-dir "$RAFT_DIRS/$1")
+  # Version 0.6 has no such option.
+  [ "$CTL" = "${VELSTRA_OLD_CTL:-}" ] || extra+=(--state-dir "$WORKDIR/c$1-state")
   ip netns exec "c$1" "$CTL" serve --node-id "$1" \
     --listen "10.99.0.$1:50051" --admin-listen "10.99.0.$1:50052" \
     --raft-listen "10.99.0.$1:50053" "${extra[@]}" >>"$WORKDIR/c$1.log" 2>&1 &

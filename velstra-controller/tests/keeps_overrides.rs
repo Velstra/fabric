@@ -19,7 +19,9 @@ use velstra_proto::{
 struct Controller {
     dir: PathBuf,
     state: PathBuf,
-    ports: [u16; 2],
+    ports: [u16; 3],
+    /// Whether it starts as the only member of a cluster.
+    in_cluster: bool,
     process: Option<Child>,
 }
 
@@ -42,12 +44,13 @@ impl Controller {
             state: dir.join("state"),
             dir,
             ports: support::free_ports(),
+            in_cluster: false,
             process: None,
         }
     }
 
     fn start(&mut self) {
-        let [agents, admin] = self.ports.map(|port| format!("127.0.0.1:{port}"));
+        let [agents, admin, raft] = self.ports.map(|port| format!("127.0.0.1:{port}"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_velstra-controller"));
         command
             .args(["serve", "--listen", &agents, "--admin-listen", &admin])
@@ -55,6 +58,12 @@ impl Controller {
             .arg(self.dir.join("nodes"))
             .arg("--state-dir")
             .arg(&self.state);
+        if self.in_cluster {
+            command
+                .args(["--node-id", "1", "--raft-listen", &raft])
+                .args(["--bootstrap", "--peer", &format!("1={raft}"), "--raft-dir"])
+                .arg(self.dir.join("raft"));
+        }
         self.process = Some(command.spawn().expect("spawn controller"));
     }
 
@@ -118,6 +127,15 @@ impl Controller {
         let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
         let answer = client.set_config(request).await;
         answer.map(drop).map_err(|refusal| refusal.code())
+    }
+
+    /// The same, once the cluster has a leader.
+    async fn quarantine_in_cluster(&self, node: &str) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while let Err(code) = self.quarantine(node).await {
+            assert!(Instant::now() < limit, "{code}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn release(&self, node: &str) {
@@ -210,4 +228,56 @@ async fn a_file_that_is_not_right_keeps_the_controller_from_starting() {
     set_mode(0o600);
     controller.start();
     assert!(controller.quarantined("a").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_that_left_its_cluster_keeps_what_was_set_there() {
+    let mut controller = Controller::new("left");
+    controller.start();
+    controller.quarantine("a").await.unwrap();
+    controller.kill();
+
+    controller.in_cluster = true;
+    controller.start();
+    controller.quarantine_in_cluster("b").await;
+    controller.quarantine_in_cluster("c").await;
+    controller.release("c").await;
+    controller.kill();
+
+    controller.in_cluster = false;
+    for _ in 0..2 {
+        controller.restart();
+        assert!(controller.quarantined("b").await);
+        // From before the cluster, which never had it.
+        assert!(!controller.quarantined("a").await);
+    }
+    controller.release("b").await;
+    controller.quarantine("a").await.unwrap();
+    controller.restart();
+    assert!(controller.quarantined("a").await);
+}
+
+/// A guest that was closed in the cluster would be open, and nobody would know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_that_cannot_read_its_clusters_state_asks_first() {
+    let mut controller = Controller::new("lost");
+    controller.start();
+    controller.quarantine("a").await.unwrap();
+    controller.kill();
+    controller.in_cluster = true;
+    controller.start();
+    controller.quarantine_in_cluster("b").await;
+    controller.kill();
+
+    controller.in_cluster = false;
+    std::fs::rename(
+        controller.dir.join("raft"),
+        controller.dir.join("elsewhere"),
+    )
+    .unwrap();
+    controller.start();
+    assert!(!controller.ended().await.success());
+    std::fs::remove_file(controller.state.join("cluster.toml")).unwrap();
+    controller.start();
+    assert!(!controller.quarantined("a").await);
 }

@@ -55,6 +55,10 @@
   configuration on every member. It used to live in the memory of one
   controller, and was gone when that one stopped. A controller without a cluster
   keeps it in its new `--state-dir`, and refuses `admin set` if it cannot.
+- **A controller that leaves its cluster keeps what was set there with `admin
+  set`**, and does not start if it cannot read it. It used to go back to its own
+  file from before the cluster. Give controllers on the same machine a
+  `--state-dir` each.
 - **`admin set` warns about ports it cuts off.** It replaces all a node has, so a
   file for one guest takes the network of the others. `admin list` shows it too.
   In the API, `SetConfig` answers with a `SetConfigResponse`.

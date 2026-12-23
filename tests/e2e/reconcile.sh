@@ -58,7 +58,7 @@ ctl_orch() { # ns args...
 
 controller_start() { # ns
   local ns=$1 log="$WORKDIR/controller.log" i
-  nse "$ns" "$CTL" serve --node-id 1 --bootstrap \
+  nse "$ns" "$CTL" serve --node-id 1 --bootstrap --state-dir "$WORKDIR/ctl-state" \
     --listen 127.0.0.1:50061 --admin-listen 127.0.0.1:50062 --raft-listen 127.0.0.1:50063 \
     >"$log" 2>&1 &
   _AGENTS+=("$!")

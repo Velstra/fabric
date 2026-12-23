@@ -45,7 +45,7 @@ ctl_orch() { # ns args...
 # admin API answers. Its PID joins _AGENTS so the cleanup trap reaps it.
 controller_start() { # ns
   local ns=$1 log="$WORKDIR/controller.log" i
-  nse "$ns" "$CTL" serve --node-id 1 --bootstrap \
+  nse "$ns" "$CTL" serve --node-id 1 --bootstrap --state-dir "$WORKDIR/ctl-state" \
     --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 --raft-listen 127.0.0.1:50053 \
     >"$log" 2>&1 &
   _AGENTS+=("$!")

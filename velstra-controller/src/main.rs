@@ -2775,19 +2775,15 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let mut shared = Shared::new(args.topology.clone(), raft.clone());
     let store = overrides::Store::new(&args.state_dir);
     if raft.is_none() {
-        let overrides = store.load()?;
+        let overrides = store.load().await?;
         if !overrides.is_empty() {
             let (count, path) = (overrides.len(), store.path());
             info!("loaded {count} override(s) from {}", path.display());
         }
         shared.state.get_mut().overrides = overrides;
         shared.overrides = Some(store);
-    } else if store.path().exists() {
-        let path = store.path();
-        warn!(
-            "{} belongs to a single controller and is not used: set the configurations in it again",
-            path.display()
-        );
+    } else {
+        store.leave_to_cluster(args.raft_dir.as_deref())?;
     }
     let shared = Arc::new(shared);
     if args.wren_socket.is_some() {

@@ -47,7 +47,7 @@ orch() { nse h1 "$CTL" orch --endpoint "$ADMIN" "$@"; }
 
 controller_start() {
   local log="$WORKDIR/controller.log" i
-  ip netns exec h1 "$CTL" serve --node-id 1 --bootstrap \
+  ip netns exec h1 "$CTL" serve --node-id 1 --bootstrap --state-dir "$WORKDIR/ctl-state" \
     --listen "$CTL_ADDR:50051" --admin-listen "$CTL_ADDR:50052" \
     --raft-listen "$CTL_ADDR:50053" >"$log" 2>&1 &
   _AGENTS+=("$!")

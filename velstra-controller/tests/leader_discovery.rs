@@ -61,6 +61,7 @@ async fn leader_probe_tracks_election_and_failover() {
     let admin = [ports[6], ports[7], ports[8]];
     let mut children = Vec::new();
     // Start followers before the bootstrap node so all peer listeners exist.
+    let dir = std::env::temp_dir().join(format!("velstra-leader-{}", std::process::id()));
     for i in [1, 2, 0] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_velstra-controller"));
         command
@@ -75,6 +76,8 @@ async fn leader_probe_tracks_election_and_failover() {
                 "--admin-listen",
                 &format!("127.0.0.1:{}", admin[i]),
             ])
+            .arg("--state-dir")
+            .arg(dir.join(i.to_string()))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if i == 0 {
@@ -120,4 +123,5 @@ async fn leader_probe_tracks_election_and_failover() {
         })
         .await
         .expect("new leader accepts a write");
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -4,6 +4,9 @@
 //! one that cannot be kept is refused, and a file that cannot be read ends the
 //! start: without a controller agents keep what they have, while one that forgot
 //! an override would give them the weaker configuration.
+//!
+//! A cluster keeps them in its log. A member notes that it is one, so that it
+//! does not go back to its own old file if it runs alone later.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -14,18 +17,28 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use log::{info, warn};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use velstra_proto::{InterfaceAssignment, NodeConfig};
 
 const FILE: &str = "overrides.toml";
 const FORMAT: u32 = 1;
+/// There if the controller last ran in a cluster.
+const CLUSTER_FILE: &str = "cluster.toml";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     format: u32,
     overrides: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Membership {
+    /// Absent if the cluster was only in memory.
+    raft_dir: Option<PathBuf>,
 }
 
 pub struct Store {
@@ -41,12 +54,83 @@ impl Store {
         self.dir.join(FILE)
     }
 
-    /// What was saved last; nothing if nothing ever was.
-    pub fn load(&self) -> Result<HashMap<String, NodeConfig>> {
+    /// Note that the cluster keeps the overrides from now on, and put the file of
+    /// this controller aside.
+    pub fn leave_to_cluster(&self, raft_dir: Option<&Path>) -> Result<()> {
+        let own = self.path();
+        let has_own = own.try_exists().unwrap_or(true);
+        let raft_dir = raft_dir.map(std::path::absolute).transpose()?;
+        let text = toml::to_string(&Membership { raft_dir })?;
+        // First the note: with it, the file does not count any more.
+        if let Err(error) = self.replace(&self.dir.join(CLUSTER_FILE), text.as_bytes()) {
+            ensure!(
+                !has_own,
+                "{} would be used again later: {error:#}",
+                own.display()
+            );
+            warn!(
+                "{error:#}. If this controller runs without the cluster later, it does not know \
+                 what was set there with `admin set`"
+            );
+            return Ok(());
+        }
+        if has_own {
+            let aside = own.with_extension("toml.old");
+            std::fs::rename(&own, &aside).with_context(|| format!("renaming {}", own.display()))?;
+            warn!(
+                "the cluster does not know the configurations set on this controller alone: set \
+                 those still needed again. The file is now {}",
+                aside.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// What was set last, here or in the cluster this controller was in.
+    pub async fn load(&self) -> Result<HashMap<String, NodeConfig>> {
+        let note = self.dir.join(CLUSTER_FILE);
+        let text = match std::fs::read_to_string(&note) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return self.load_own(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", note.display())),
+        };
+        let from_cluster = async {
+            let membership: Membership = toml::from_str(&text)?;
+            let dir = (membership.raft_dir).context("the cluster was only in memory")?;
+            let applied = velstra_raft::read_applied(&dir).await?;
+            let nodes = applied.overrides.iter();
+            let overrides: HashMap<_, _> = nodes
+                .map(|(node, text)| Ok((node.clone(), decode(text)?)))
+                .collect::<Result<_>>()?;
+            info!(
+                "this controller was in a cluster: {} override(s) taken over from {}, as of \
+                 entry {}",
+                overrides.len(),
+                dir.display(),
+                applied.mark.map_or(0, |mark| mark.index)
+            );
+            Ok::<_, anyhow::Error>(overrides)
+        };
+        let overrides = from_cluster.await.with_context(|| {
+            format!(
+                "this controller was in a cluster, and what was set there with `admin set` cannot \
+                 be read. Restore the cluster's --raft-dir, or remove {} to start without it",
+                note.display()
+            )
+        })?;
+        self.save(&overrides)?;
+        std::fs::remove_file(&note).with_context(|| format!("removing {}", note.display()))?;
+        Ok(overrides)
+    }
+
+    fn load_own(&self) -> Result<HashMap<String, NodeConfig>> {
         let path = self.path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                info!("no {}: starting without overrides", path.display());
+                return Ok(HashMap::new());
+            }
             Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
         };
         let metadata = std::fs::metadata(&path)?;
@@ -89,15 +173,48 @@ impl Store {
             format: FORMAT,
             overrides: nodes.map(|(node, c)| (node.clone(), encode(c))).collect(),
         };
-        let text = toml::to_string(&saved)?;
+        self.replace(&self.path(), toml::to_string(&saved)?.as_bytes())
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        velstra_raft::replace_file(&self.path(), text.as_bytes())
-            .with_context(|| format!("writing {}", self.path().display()))
+        replace_or_restore(path, bytes, velstra_raft::replace_file)
+            .with_context(|| format!("writing {}", path.display()))
     }
+}
+
+/// Replace a file, or leave the old content there. An error of `replace` can come
+/// after it wrote the new content, which would then apply after a restart although
+/// it was refused.
+fn replace_or_restore(
+    path: &Path,
+    bytes: &[u8],
+    replace: impl Fn(&Path, &[u8]) -> io::Result<()>,
+) -> Result<()> {
+    let read = || match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let old = read()?;
+    let Err(error) = replace(path, bytes) else {
+        return Ok(());
+    };
+    if read().ok() != Some(old.clone()) {
+        let _ = match &old {
+            Some(old) => replace(path, old),
+            None => std::fs::remove_file(path),
+        };
+        ensure!(
+            read().ok() == Some(old),
+            "{error}. The new content is there all the same and applies after a restart"
+        );
+    }
+    Err(error.into())
 }
 
 /// The ports that lose their network by `set`, which replaces all of `beneath`.
@@ -154,6 +271,32 @@ mod tests {
             interfaces: ports.iter().map(port).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_change_that_is_refused_is_not_on_disk() {
+        let dir = std::env::temp_dir().join(format!("velstra-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        // As if the directory could not be synced after the renaming.
+        let unsynced = |path: &Path, bytes: &[u8]| {
+            std::fs::write(path, bytes)?;
+            Err(io::Error::other("injected"))
+        };
+        assert!(replace_or_restore(&path, b"new", unsynced).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, b"old").unwrap();
+        let error = replace_or_restore(&path, b"new", unsynced).unwrap_err();
+        assert_eq!(error.to_string(), "injected");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        // Nor can the old content be put back.
+        let stuck = |path: &Path, _: &[u8]| {
+            std::fs::write(path, b"new")?;
+            Err(io::Error::other("injected"))
+        };
+        let error = replace_or_restore(&path, b"new", stuck).unwrap_err();
+        assert!(error.to_string().contains("after a restart"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
