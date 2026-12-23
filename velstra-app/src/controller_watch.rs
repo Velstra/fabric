@@ -14,7 +14,7 @@ use std::{
 use log::{info, warn};
 use tokio::time::timeout;
 use tonic::Streaming;
-use velstra_proto::{FabricMark, NodeConfig};
+use velstra_proto::{FabricMark, NodeConfig, NodeRequest};
 
 use crate::controller_client::{CALL_TIMEOUT, TlsOptions, watch_any};
 
@@ -34,6 +34,8 @@ pub struct ConfigFeed {
     next: usize,
     stream: Option<Open>,
     backoff: Backoff,
+    /// Whether the node has a config already.
+    has_config: bool,
     /// The mark of the last config returned.
     held: Option<FabricMark>,
     /// Since when each controller has sent only configs that are not applied.
@@ -57,6 +59,7 @@ impl ConfigFeed {
             next: 0,
             stream: None,
             backoff: Backoff::new(),
+            has_config: false,
             held: None,
             refused: BTreeMap::new(),
         }
@@ -66,6 +69,7 @@ impl ConfigFeed {
     /// node back from it is refused.
     pub fn resume(&mut self, config: &NodeConfig) {
         self.held = config.mark;
+        self.has_config = true;
     }
 
     /// Wait for the next config. The first one after every (re)connect is
@@ -92,6 +96,7 @@ impl ConfigFeed {
                         self.backoff.reset();
                         open.version = Some(config.version);
                         self.refused.remove(&open.endpoint);
+                        self.has_config = true;
                         return config;
                     }
                     Err(reason) => {
@@ -127,7 +132,11 @@ impl ConfigFeed {
     }
 
     async fn connect(&mut self) {
-        match watch_any(&self.endpoints, self.next, &self.node_id, &self.tls).await {
+        let request = NodeRequest {
+            node_id: self.node_id.clone(),
+            has_config: self.has_config,
+        };
+        match watch_any(&self.endpoints, self.next, &request, &self.tls).await {
             Ok((messages, index)) => {
                 let endpoint = self.endpoints[index].clone();
                 info!("watching config from {endpoint}");

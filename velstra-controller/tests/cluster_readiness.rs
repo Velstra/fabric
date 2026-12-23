@@ -115,6 +115,7 @@ impl Cluster {
     async fn config(&self, member: usize, node: &str) -> Result<NodeConfig, Status> {
         let request = NodeRequest {
             node_id: node.into(),
+            ..Default::default()
         };
         let answer = self.control(member).get_config(request).await?;
         Ok(answer.into_inner())
@@ -209,7 +210,14 @@ async fn set_override(channel: Channel, config: Option<NodeConfig>) -> Result<()
                 .set_config(SetConfigRequest { node_id, config })
                 .await
         }
-        None => client.delete_config(NodeRequest { node_id }).await,
+        None => {
+            client
+                .delete_config(NodeRequest {
+                    node_id,
+                    ..Default::default()
+                })
+                .await
+        }
     }
     .map(drop)
 }
@@ -271,6 +279,7 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     // The majority goes. The survivor ends its streams and stops answering.
     let request = NodeRequest {
         node_id: "h1".into(),
+        ..Default::default()
     };
     let mut stream = cluster
         .control(1)
@@ -325,6 +334,7 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     // Asked to stop, it sends its agents away instead of waiting for them.
     let request = NodeRequest {
         node_id: "h1".into(),
+        ..Default::default()
     };
     let stream = cluster.control(1).watch_config(request).await.unwrap();
     let mut stream = stream.into_inner();

@@ -93,7 +93,7 @@ async fn call<T>(
 pub async fn watch_any(
     endpoints: &[String],
     first: usize,
-    node_id: &str,
+    request: &NodeRequest,
     tls: &Option<TlsOptions>,
 ) -> Result<(Streaming<NodeConfig>, usize)> {
     let mut refusals = Vec::new();
@@ -101,10 +101,8 @@ pub async fn watch_any(
         let endpoint = &endpoints[index];
         let opened = async {
             let mut client = VelstraControlClient::new(connect(endpoint, tls).await?);
-            let request = NodeRequest {
-                node_id: node_id.to_string(),
-            };
-            call(endpoint, "WatchConfig", client.watch_config(request)).await
+            let request = client.watch_config(request.clone());
+            call(endpoint, "WatchConfig", request).await
         };
         match opened.await {
             Ok(stream) => return Ok((stream, index)),

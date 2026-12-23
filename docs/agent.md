@@ -150,7 +150,7 @@ A controller gives out a configuration only if it knows it to be current:
 
 - A node that no topology, file or override names gets the error `not found`, not an empty configuration.
 - A member of a cluster needs a leader, contact with the majority, and everything committed so far. It confirms this every second. Without a confirmation for 10 seconds it ends its config streams, and its agents ask the others.
-- A controller with `--wren-socket` waits after its start until Wren has sent routes, for at most 30 seconds. Otherwise its agents would lose the learned routes until then. If BGP is slower than that, routes are missing until it has converged.
+- A controller with `--wren-socket` waits after its start until Wren's BGP sessions are up and its routes have not changed for 3 seconds. Otherwise its agents would lose learned routes until then. After 30 seconds it stops waiting, unless Wren has neither a route nor a session. Agents that have a configuration then keep it for up to two minutes after the controller's start and get no changes, while agents without one are served. Without EVPN in Wren there is nothing to wait for.
 - A node file that cannot be used is not served. Its node keeps the last valid configuration, or gets an error if there never was one. The same holds for all nodes while the directory cannot be read. The controller logs an error, `velstra-controller admin list` shows the problem, and `GET /v1/nodes` counts them in `problems`.
 
 In all these cases a running agent keeps the configuration it has. If the majority of a cluster is lost, nodes keep working and changes wait.

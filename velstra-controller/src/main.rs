@@ -760,8 +760,11 @@ impl Shared {
 
     /// The config to give `node`, or why there is none to give. A config is
     /// never made up, because an agent applies what it gets.
-    async fn config_for(&self, node: &str) -> Result<NodeConfig, Status> {
-        self.readiness.check().map_err(Status::unavailable)?;
+    /// `has_config` is what the agent said when it asked.
+    async fn config_for(&self, node: &str, has_config: bool) -> Result<NodeConfig, Status> {
+        self.readiness
+            .check(has_config)
+            .map_err(Status::unavailable)?;
         let state = self.state.read().await;
         let Some(mut config) = state.served.get(node).cloned() else {
             // The files come last, so they can only matter for a node that no
@@ -816,7 +819,7 @@ impl Shared {
         if let Some(raft) = &self.raft {
             must_lead(raft)?;
             // Without this a deletion right after the start might find nothing.
-            self.readiness.check().map_err(Status::unavailable)?;
+            self.readiness.check(false).map_err(Status::unavailable)?;
             let existed = raft.applied().await.overrides.contains_key(&node);
             if config.is_some() || existed {
                 let config = config.as_ref().map(overrides::encode);
@@ -1112,7 +1115,10 @@ impl VelstraControl for ControlSvc {
         request: Request<NodeRequest>,
     ) -> Result<Response<NodeConfig>, Status> {
         let caller = caller_of(&request);
-        let node = request.into_inner().node_id;
+        let NodeRequest {
+            node_id: node,
+            has_config,
+        } = request.into_inner();
         // A node's derived config exposes the whole fabric from its vantage — peer
         // VTEP IPs, underlay/neighbour MACs and inner IPs, policy/SG rules — so a
         // read must be scoped to the caller's own host, mirroring the write path
@@ -1121,7 +1127,7 @@ impl VelstraControl for ControlSvc {
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("get config for node {node:?}")));
         }
-        let config = self.shared.config_for(&node).await;
+        let config = self.shared.config_for(&node, has_config).await;
         match &config {
             Ok(config) => info!("GetConfig({node:?}) -> v{}", config.version),
             Err(status) => info!("GetConfig({node:?}) -> {}", status.message()),
@@ -1136,7 +1142,10 @@ impl VelstraControl for ControlSvc {
         request: Request<NodeRequest>,
     ) -> Result<Response<Self::WatchConfigStream>, Status> {
         let caller = caller_of(&request);
-        let node = request.into_inner().node_id;
+        let NodeRequest {
+            node_id: node,
+            has_config,
+        } = request.into_inner();
         // Same scoping as get_config: a node may only watch its own config stream.
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("watch config for node {node:?}")));
@@ -1145,7 +1154,7 @@ impl VelstraControl for ControlSvc {
         // Before the first look, so that no change falls in between.
         let mut notify = shared.notify.subscribe();
         // An agent that gets no config is told so at once and asks elsewhere.
-        let first = match shared.config_for(&node).await {
+        let first = match shared.config_for(&node, has_config).await {
             Ok(first) => first,
             Err(status) => {
                 info!("WatchConfig({node:?}) refused: {}", status.message());
@@ -1173,7 +1182,7 @@ impl VelstraControl for ControlSvc {
                     // until the next change.
                     _ = tx.closed() => break,
                 }
-                let config = match shared.config_for(&node).await {
+                let config = match shared.config_for(&node, has_config).await {
                     Ok(config) if id_of(&config) == last_sent => continue,
                     Ok(config) => config,
                     // Nobody knows better, so the agent may as well stay.
@@ -2847,6 +2856,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
     // unset the controller behaves exactly as before.
     if let Some(socket) = &args.wren_socket {
         tokio::spawn(evpn::run_evpn_monitor(socket.clone(), shared.clone()));
+        tokio::spawn(evpn::settled::wait_for_routes(
+            socket.clone(),
+            shared.clone(),
+        ));
     }
 
     // Admin + orchestrator server on its own (localhost-by-default) port. It
@@ -3083,6 +3096,7 @@ async fn admin(args: AdminArgs) -> Result<()> {
             let ack = client
                 .delete_config(NodeRequest {
                     node_id: node.clone(),
+                    ..Default::default()
                 })
                 .await?
                 .into_inner();

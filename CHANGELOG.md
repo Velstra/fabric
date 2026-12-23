@@ -60,7 +60,9 @@
 ### Fixed
 
 - **A restarted controller waits for the routes from Wren** before it answers
-  agents, for at most 30 seconds. They used to lose the learned routes meanwhile.
+  agents, until BGP has converged. They used to lose the learned routes
+  meanwhile. See [When a controller does not
+  answer](docs/agent.md#when-a-controller-does-not-answer).
 - **Differences between controllers show up.** The leader warns if a node's file
   is not the same on every member, and a controller warns if an agent asks for a
   node that nothing names. `admin list` shows both, and the ID of the cluster.

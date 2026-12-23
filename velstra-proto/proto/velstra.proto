@@ -517,6 +517,8 @@ message NodeSummary {
 // Identifies the calling node.
 message NodeRequest {
   string node_id = 1;
+  // The agent has a configuration, and loses more by a worse one than by none.
+  bool has_config = 2;
 }
 
 message Ack {

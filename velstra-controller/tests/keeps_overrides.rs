@@ -96,7 +96,12 @@ impl Controller {
     async fn quarantined(&self, node: &str) -> bool {
         let mut client = VelstraControlClient::new(self.channel(self.ports[0]).await);
         let node_id = node.to_string();
-        let config = client.get_config(NodeRequest { node_id }).await;
+        let config = client
+            .get_config(NodeRequest {
+                node_id,
+                ..Default::default()
+            })
+            .await;
         config.unwrap().into_inner().drop_icmp
     }
 
@@ -116,7 +121,13 @@ impl Controller {
     async fn release(&self, node: &str) {
         let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
         let node_id = node.to_string();
-        client.delete_config(NodeRequest { node_id }).await.unwrap();
+        client
+            .delete_config(NodeRequest {
+                node_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
 }
 

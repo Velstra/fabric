@@ -9,7 +9,7 @@
 //! keep what they have.
 //!
 //! A controller that takes routes from Wren does not have them right after its
-//! start, so it waits for them, but not forever.
+//! start, so it waits for them, but not forever ([`crate::evpn::settled`]).
 
 use std::{
     collections::BTreeMap,
@@ -37,8 +37,12 @@ const FIRST_INTERVAL: Duration = Duration::from_millis(200);
 /// come while a member runs an earlier version.
 const ID_PATIENCE: Duration = Duration::from_secs(10);
 /// How long it waits for Wren's routes. BGP needs that long to bring them after
-/// a reboot, and none come if the fabric has none.
-const ROUTES_PATIENCE: Duration = Duration::from_secs(30);
+/// a reboot.
+pub const ROUTES_PATIENCE: Duration = Duration::from_secs(30);
+/// How long an agent with a configuration has to keep it if there are no routes
+/// and nobody they could come from. That is how long a running controller keeps
+/// them when Wren goes away.
+pub const UNKNOWN_ROUTES_PATIENCE: Duration = crate::evpn::STALE_HOLD;
 /// After this time a difference between the controllers' node files is none that
 /// somebody is just removing.
 const FILES_PATIENCE: Duration = Duration::from_secs(30);
@@ -52,8 +56,9 @@ pub struct Readiness {
     clustered: bool,
     /// Everything committed before this moment is in the served state.
     confirmed: Mutex<Option<Instant>>,
-    /// The routes from Wren are not known before this moment.
-    routes_by: Mutex<Option<Instant>>,
+    /// Since when the routes from Wren are awaited, unless they are known.
+    routes_awaited: Mutex<Option<Instant>>,
+    has_a_dump: AtomicBool,
     stopping: AtomicBool,
 }
 
@@ -62,7 +67,8 @@ impl Readiness {
         Self {
             clustered,
             confirmed: Mutex::new(None),
-            routes_by: Mutex::new(None),
+            routes_awaited: Mutex::new(None),
+            has_a_dump: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         }
     }
@@ -74,19 +80,33 @@ impl Readiness {
 
     /// Agents get no answer until [`routes_are_known`](Self::routes_are_known).
     pub fn wait_for_routes(&self) {
-        *lock(&self.routes_by) = Some(Instant::now() + ROUTES_PATIENCE);
+        *lock(&self.routes_awaited) = Some(Instant::now());
     }
 
     pub fn routes_are_known(&self) {
-        *lock(&self.routes_by) = None;
+        *lock(&self.routes_awaited) = None;
     }
 
-    /// Why agents get no answer now, if so.
-    pub fn check(&self) -> Result<(), &'static str> {
+    /// Wren has sent all routes that it knew at that moment.
+    pub fn dump_is_there(&self) {
+        self.has_a_dump.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_a_dump(&self) -> bool {
+        self.has_a_dump.load(Ordering::Relaxed)
+    }
+
+    /// Why agents get no answer now, if so. One that has a configuration keeps it
+    /// longer while its routes are in doubt.
+    pub fn check(&self, has_config: bool) -> Result<(), &'static str> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err("this controller is stopping");
         }
-        if lock(&self.routes_by).is_some_and(|end| Instant::now() < end) {
+        let patience = match has_config {
+            true => UNKNOWN_ROUTES_PATIENCE,
+            false => ROUTES_PATIENCE,
+        };
+        if lock(&self.routes_awaited).is_some_and(|since| since.elapsed() < patience) {
             return Err("this controller is still waiting for the routes from Wren");
         }
         if !self.clustered {
@@ -135,7 +155,7 @@ pub async fn follow_cluster(shared: Arc<Shared>, raft: Arc<RaftNode>) {
         if let Some(at) = confirm(&shared, &raft, id_by).await {
             shared.readiness.confirm(at);
         }
-        let now = shared.readiness.check();
+        let now = shared.readiness.check(false);
         if now.is_ok() != answering {
             answering = now.is_ok();
             match now {
@@ -207,25 +227,28 @@ mod tests {
 
     #[test]
     fn a_cluster_member_answers_only_on_a_recent_confirmation() {
-        assert!(Readiness::new(false).check().is_ok());
+        assert!(Readiness::new(false).check(false).is_ok());
         let readiness = Readiness::new(true);
-        assert!(readiness.check().is_err());
+        assert!(readiness.check(false).is_err());
         readiness.confirm(Instant::now());
-        assert!(readiness.check().is_ok());
+        assert!(readiness.check(false).is_ok());
         readiness.confirm(Instant::now().checked_sub(VALIDITY).unwrap());
-        assert!(readiness.check().is_err());
+        assert!(readiness.check(false).is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_routes_from_wren_are_awaited_for_a_while() {
         let readiness = Readiness::new(false);
         readiness.wait_for_routes();
-        assert!(readiness.check().is_err());
+        assert!(readiness.check(false).is_err());
         readiness.routes_are_known();
-        assert!(readiness.check().is_ok());
+        assert!(readiness.check(true).is_ok());
 
         readiness.wait_for_routes();
         tokio::time::advance(ROUTES_PATIENCE).await;
-        assert!(readiness.check().is_ok());
+        assert!(readiness.check(false).is_ok());
+        assert!(readiness.check(true).is_err());
+        tokio::time::advance(UNKNOWN_ROUTES_PATIENCE - ROUTES_PATIENCE).await;
+        assert!(readiness.check(true).is_ok());
     }
 }

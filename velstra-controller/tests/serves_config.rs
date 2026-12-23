@@ -98,6 +98,7 @@ async fn controller_serves_and_updates_config() {
     let cfg = client
         .get_config(NodeRequest {
             node_id: "node-a".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
@@ -122,6 +123,7 @@ async fn controller_serves_and_updates_config() {
     // An unknown node gets no config, not an empty one.
     let nope = NodeRequest {
         node_id: "nope".into(),
+        ..Default::default()
     };
     let unknown = client.get_config(nope.clone()).await.unwrap_err();
     assert_eq!(unknown.code(), tonic::Code::NotFound);
@@ -141,6 +143,7 @@ async fn controller_serves_and_updates_config() {
     let mut stream = client
         .watch_config(NodeRequest {
             node_id: "node-a".into(),
+            ..Default::default()
         })
         .await
         .expect("WatchConfig")
@@ -198,6 +201,7 @@ async fn controller_serves_and_updates_config() {
     let served = client
         .get_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
@@ -219,12 +223,14 @@ async fn controller_serves_and_updates_config() {
     admin
         .delete_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("DeleteConfig");
     let reverted = client
         .get_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
@@ -233,7 +239,10 @@ async fn controller_serves_and_updates_config() {
     assert!(reverted.intentionally_empty);
 
     // A file with an error in it changes nothing for its node, and is shown.
-    let node = |id: &str| NodeRequest { node_id: id.into() };
+    let node = |id: &str| NodeRequest {
+        node_id: id.into(),
+        ..Default::default()
+    };
     std::fs::write(dir.join("node-a.toml"), "default_action = oops").unwrap();
     std::fs::write(dir.join("node-c.toml"), "default_action = oops").unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
