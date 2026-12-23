@@ -3,6 +3,7 @@
 # Sourced after lib.sh, controllers.sh and enforcement.sh.
 
 STATE="$WORKDIR/state" # what the agent keeps for its next start
+LAST_PID=
 
 # `ip netns exec` gives every command a new /sys, and with it no bpffs. One
 # process keeps a mount namespace in which the pins of the node outlive agents.

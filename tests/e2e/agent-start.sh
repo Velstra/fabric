@@ -150,10 +150,15 @@ rebooted() {
   else
     bad "the node waits for a controller"
   fi
+  if grep -B99 'Velstra is live' "$LAST_LOG" | grep -q 'tap-refused: closed until'; then
+    ok "guests are closed while the data plane loads"
+  else
+    bad "guests are open while the data plane loads"
+  fi
 
   reboot
   local digest
-  digest=$(find "$STATE" -type f)
+  digest=$(find "$STATE" -type f -name applied)
   truncate -s -1 "$digest"
   agent_begin --iface eth0 --guest-prefix 'tap-*'
   if wait_for 10 refused && wait_for 5 routed_refused && ! live; then
@@ -222,6 +227,71 @@ devices() {
   else
     bad "a new device with an old index is open"
   fi
+}
+
+# The start takes the uplink over and then fails, with the gate closed.
+stuck() {
+  section "agent start — a start that fails halfway"
+  agent_end TERM
+  agent_begin --iface eth0
+  wait_for 20 live && wait_for 10 refused || { bad "agent start"; return; }
+  controller_kill 1
+  agent_end KILL
+  # Not through a function: the PID must be the one of the writer.
+  nsenter -t "$KEEPER" -m -n python3 "$PWD/probe.py" gates /sys/fs/bpf/velstra 1 &
+  local writer=$!
+  _AGENTS+=("$writer")
+  hold_policy "a start fails after it took the hooks over" 8 agent_begin --iface eth0
+  kill "$writer"
+  if ! grep -q 'cannot apply the last configuration' "$LAST_LOG"; then
+    bad "the start did not fail, so nothing here proves anything"
+  elif wait_for 10 host_answers && opens 22; then
+    ok "the host answers, and accepts a login"
+  else
+    bad "the host stays cut off"
+    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
+  fi
+  controller
+  if wait_for 20 live && wait_for 10 routed && refused; then
+    ok "a controller's configuration ends it"
+  else
+    bad "the agent does not get its configuration"
+  fi
+}
+
+# The configuration on disk is older than the one in force, and opens a port
+# that is closed now.
+unsaved() {
+  section "agent start — a configuration that could not be saved"
+  agent_end TERM
+  agent_begin --iface eth0
+  wait_for 20 live && wait_for 10 routed || { bad "agent start"; return; }
+  mkdir "$STATE/applied.new"
+  node_file $'[[policy]]\nid = 9\ndefault_action = "drop"\ndrop_icmp = true'
+  sed 's/^policy = 8/policy = 9/' "$WORKDIR/nodes/n1.toml" >"$WORKDIR/nodes/.n1"
+  mv "$WORKDIR/nodes/.n1" "$WORKDIR/nodes/n1.toml"
+  wait_for 10 routed_refused || bad "the update does not apply"
+  if wait_for 5 grep -q 'not on disk' "$LAST_LOG"; then ok "the agent says so"; else bad "nobody hears about it"; fi
+  controller_kill 1
+  reboot
+  agent_begin --iface eth0
+  sleep 4
+  if wait_for 5 routed_refused && refused && ! live; then
+    ok "a start does not apply the older one"
+  else
+    bad "an outdated configuration opens a port"
+  fi
+  controller
+  wait_for 20 live || bad "the agent does not get its configuration"
+  wait_for 5 grep -q 'not on disk' "$LAST_LOG" || bad "nobody hears about it after the start"
+  rmdir "$STATE/applied.new"
+  if wait_for 20 test -f "$STATE/applied"; then
+    ok "it is saved once that works"
+  else
+    bad "nobody tries again"
+  fi
+  node_file
+  wait_for 10 routed || bad "the policy stays"
 }
 
 # A member of the cluster on the node itself, which its peers reach through the
@@ -432,6 +502,8 @@ main() {
   rebooted
   devices
   crowded
+  stuck
+  unsaved
   failed
   colocated
 }

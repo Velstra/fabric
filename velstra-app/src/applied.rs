@@ -3,14 +3,15 @@
 //! An agent that starts applies it at once instead of leaving the node with
 //! half an update, or without filters after a reboot, until a controller
 //! answers. It also says how old a controller's configuration may be: the mark in
-//! it outlives the agent. And it names the ports that were guests', so that one
-//! which a later configuration does not know is closed.
+//! it outlives the agent. A second file names the ports that were guests', so
+//! that one which a later configuration does not know is closed. It is apart,
+//! because it still counts when the configuration cannot be used.
 
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -22,29 +23,38 @@ use velstra_proto::NodeConfig;
 
 /// Where it is unless `--state-dir` says otherwise.
 pub const STATE_DIR: &str = "/var/lib/velstra";
-const FILE: &str = "applied";
+const CONFIG: &str = "applied";
+const GUESTS: &str = "guests";
 const FORMAT: u32 = 1;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Default, PartialEq)]
+/// What can be used of the files.
+#[derive(Debug, Default)]
 pub struct Applied {
     pub config: Option<NodeConfig>,
     pub guests: BTreeSet<String>,
+    /// Why the rest cannot.
+    pub problems: Vec<anyhow::Error>,
 }
 
-/// The first line of the file. The configuration follows it.
+/// The first line of the file with the configuration, which follows it.
 #[derive(Serialize, Deserialize)]
 struct Header {
     format: u32,
+    /// The version of the agent that wrote it.
+    version: String,
     node: String,
-    guests: BTreeSet<String>,
-    /// Of the configuration; there is none if it is missing here.
-    digest: Option<String>,
+    digest: String,
 }
 
 pub struct Store {
     dir: PathBuf,
     node: String,
+    written_guests: Option<BTreeSet<String>>,
     written: Vec<u8>,
+    /// What should be there instead of `written`.
+    unwritten: Option<Vec<u8>>,
+    problem: Option<String>,
 }
 
 impl Store {
@@ -52,43 +62,99 @@ impl Store {
         Self {
             dir: dir.to_owned(),
             node: node.to_owned(),
+            written_guests: None,
             written: Vec::new(),
+            unwritten: None,
+            problem: None,
         }
     }
 
-    /// What was saved. Nothing is an empty answer; a file that cannot be read or
-    /// is damaged is an error.
-    pub fn load(&self) -> Result<Applied> {
-        let path = self.dir.join(FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Applied::default()),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        let (header, applied) =
-            decode(&bytes).with_context(|| format!("{} is damaged", path.display()))?;
-        ensure!(
-            header.node == self.node,
-            "{} is from node {:?}, this is {:?}",
-            path.display(),
-            header.node,
-            self.node
-        );
-        Ok(applied)
+    /// What was saved. A file that does not exist is no problem.
+    pub fn load(&self) -> Applied {
+        let mut applied = Applied::default();
+        let config = self.read(CONFIG, |bytes| decode(bytes, &self.node));
+        match config {
+            Ok(config) => applied.config = config,
+            Err(error) => applied.problems.push(error),
+        }
+        match self.read(GUESTS, |bytes| Ok(serde_json::from_slice(bytes)?)) {
+            Ok(guests) => applied.guests = guests.unwrap_or_default(),
+            Err(error) => applied.problems.push(error),
+        }
+        applied
     }
 
-    /// Replace what was saved, so that a crash leaves the old or the new one.
-    pub fn save(&mut self, config: Option<&NodeConfig>, guests: &BTreeSet<String>) -> Result<()> {
-        let bytes = encode(&self.node, config, guests)?;
+    fn read<T>(&self, file: &str, decode: impl Fn(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        let path = self.dir.join(file);
+        let read = || -> Result<Option<T>> {
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            // SAFETY: the call cannot fail and touches no memory of ours.
+            let own = unsafe { libc::geteuid() };
+            ensure!(
+                metadata.uid() == own && metadata.mode() & 0o022 == 0,
+                "others can write it"
+            );
+            decode(&std::fs::read(&path)?).map(Some)
+        };
+        read().with_context(|| format!("cannot use {}", path.display()))
+    }
+
+    /// Replace what was saved. If that fails, the older configuration goes: after
+    /// a reboot it might open what the present one closes. [`Self::retry`] tries
+    /// again.
+    pub fn save(&mut self, config: &NodeConfig, guests: &BTreeSet<String>) -> Result<()> {
+        if self.written_guests.as_ref() != Some(guests) {
+            self.replace(GUESTS, &serde_json::to_vec(guests)?)?;
+            self.written_guests = Some(guests.clone());
+        }
+        let bytes = encode(&self.node, config)?;
         if bytes == self.written {
+            self.unwritten = None;
             return Ok(());
         }
+        self.unwritten = Some(bytes);
+        self.retry()
+    }
+
+    /// Write what could not be written, if there is anything.
+    pub fn retry(&mut self) -> Result<()> {
+        let Some(bytes) = self.unwritten.take() else {
+            return Ok(());
+        };
+        let Err(error) = self.replace(CONFIG, &bytes) else {
+            (self.written, self.problem) = (bytes, None);
+            return Ok(());
+        };
+        self.unwritten = Some(bytes);
+        self.written.clear();
+        self.problem = Some(match self.remove() {
+            Ok(_) => "The configuration is not on disk: after a reboot this node waits for a \
+                      controller"
+                .into(),
+            Err(error) => {
+                format!("An older configuration would be applied after a reboot: {error:#}")
+            }
+        });
+        Err(error)
+    }
+
+    /// What an operator should know, if anything.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// So that a crash leaves the old or the new content.
+    fn replace(&self, file: &str, bytes: &[u8]) -> Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let (path, new) = (self.dir.join(FILE), self.dir.join(format!("{FILE}.new")));
+        let (path, new) = (self.dir.join(file), self.dir.join(format!("{file}.new")));
         let write = || -> io::Result<()> {
             // One left behind may have been created with other rights.
             match std::fs::remove_file(&new) {
@@ -100,72 +166,71 @@ impl Store {
                 .create_new(true)
                 .mode(0o600)
                 .open(&new)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             std::fs::rename(&new, &path)?;
             File::open(&self.dir)?.sync_all()
         };
-        write().with_context(|| format!("writing {}", path.display()))?;
-        self.written = bytes;
-        Ok(())
+        write().with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Remove the configuration; the result says whether there was one.
+    fn remove(&self) -> Result<bool> {
+        let path = self.dir.join(CONFIG);
+        let remove = || match std::fs::remove_file(&path) {
+            Ok(()) => File::open(&self.dir)?.sync_all().map(|()| true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        remove().with_context(|| format!("removing {}", path.display()))
     }
 }
 
 /// Forget the configuration in `dir`, and with it which cluster this node
 /// follows. Its guests' ports stay known. Returns whether there was one.
 pub fn forget(dir: &Path) -> Result<bool> {
-    let path = dir.join(FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    match decode(&bytes) {
-        Ok((header, applied)) => {
-            Store::new(dir, &header.node).save(None, &applied.guests)?;
-            Ok(applied.config.is_some())
-        }
-        Err(_) => {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("removing the damaged {}", path.display()))?;
-            Ok(true)
-        }
-    }
+    Store::new(dir, "").remove()
 }
 
-fn encode(node: &str, config: Option<&NodeConfig>, guests: &BTreeSet<String>) -> Result<Vec<u8>> {
-    let body = config.map(Message::encode_to_vec);
+fn encode(node: &str, config: &NodeConfig) -> Result<Vec<u8>> {
+    let body = config.encode_to_vec();
     let header = Header {
         format: FORMAT,
+        version: VERSION.into(),
         node: node.to_owned(),
-        guests: guests.clone(),
-        digest: body.as_deref().map(digest),
+        digest: digest(&body),
     };
     let mut bytes = serde_json::to_vec(&header)?;
     bytes.push(b'\n');
-    bytes.extend(body.unwrap_or_default());
+    bytes.extend(body);
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<(Header, Applied)> {
+fn decode(bytes: &[u8], node: &str) -> Result<NodeConfig> {
     let end = (bytes.iter())
         .position(|byte| *byte == b'\n')
         .context("it has no header")?;
     let header: Header = serde_json::from_slice(&bytes[..end]).context("reading its header")?;
-    ensure!(header.format == FORMAT, "unknown format {}", header.format);
+    let version = &header.version;
+    ensure!(
+        header.format == FORMAT,
+        "version {version} wrote it in the format {}",
+        header.format
+    );
+    ensure!(
+        header.node == node,
+        "it is from node {:?}, this is {node:?}",
+        header.node
+    );
     let body = &bytes[end + 1..];
-    let config = match &header.digest {
-        None => None,
-        Some(expected) => {
-            ensure!(
-                digest(body) == *expected,
-                "the configuration is not complete"
-            );
-            Some(NodeConfig::decode(body).context("reading the configuration")?)
-        }
-    };
-    let guests = header.guests.clone();
-    Ok((header, Applied { config, guests }))
+    ensure!(digest(body) == header.digest, "it is not complete");
+    let config = NodeConfig::decode(body).context("reading the configuration")?;
+    // Decoding drops what it does not know, and that may be what closes a port.
+    ensure!(
+        config.encoded_len() == body.len(),
+        "version {version} wrote it, with settings that this version, {VERSION}, does not know"
+    );
+    Ok(config)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -187,6 +252,10 @@ mod tests {
             let name = format!("velstra-applied-{name}-{}", std::process::id());
             Self(std::env::temp_dir().join(name))
         }
+
+        fn load(&self) -> Applied {
+            Store::new(&self.0, "n1").load()
+        }
     }
 
     impl Drop for Dir {
@@ -195,9 +264,9 @@ mod tests {
         }
     }
 
-    fn config() -> NodeConfig {
+    fn config(version: u64) -> NodeConfig {
         NodeConfig {
-            version: 4,
+            version,
             mark: Some(FabricMark {
                 cluster: 9,
                 epoch: 1,
@@ -211,46 +280,110 @@ mod tests {
         ["tap-a".to_string()].into()
     }
 
+    /// The configuration is refused, and the guests are known all the same.
+    fn assert_refused(dir: &Dir, why: &str) {
+        let applied = dir.load();
+        assert_eq!((applied.config, applied.guests), (None, guests()), "{why}");
+        assert_eq!(applied.problems.len(), 1, "{why}");
+        let problem = format!("{:#}", applied.problems[0]);
+        assert!(problem.contains(why), "{problem}");
+    }
+
     #[test]
     fn what_was_saved_is_loaded_and_only_root_can_read_it() {
         let dir = Dir::new("round-trip");
         let mut store = Store::new(&dir.0, "n1");
-        assert_eq!(store.load().unwrap(), Applied::default());
-        store.save(Some(&NodeConfig::default()), &guests()).unwrap();
-        store.save(Some(&config()), &guests()).unwrap();
-        let applied = Store::new(&dir.0, "n1").load().unwrap();
-        assert_eq!(applied.config, Some(config()));
+        let nothing = store.load();
+        assert!(nothing.config.is_none() && nothing.problems.is_empty());
+        store.save(&NodeConfig::default(), &guests()).unwrap();
+        store.save(&config(4), &guests()).unwrap();
+        let applied = dir.load();
+        assert_eq!(applied.config, Some(config(4)));
         assert_eq!(applied.guests, guests());
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir.0.join(FILE)), 0o600);
         assert_eq!(mode(&dir.0), 0o700);
-        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        for file in std::fs::read_dir(&dir.0).unwrap() {
+            assert_eq!(mode(&file.unwrap().path()), 0o600);
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 
     #[test]
-    fn a_damaged_file_and_one_of_another_node_are_errors() {
+    fn a_file_that_is_not_right_is_refused() {
         let dir = Dir::new("damaged");
         let mut store = Store::new(&dir.0, "n1");
-        store.save(Some(&config()), &guests()).unwrap();
-        assert!(Store::new(&dir.0, "n2").load().is_err());
-        let path = dir.0.join(FILE);
+        store.save(&config(4), &guests()).unwrap();
+        let elsewhere = Store::new(&dir.0, "n2").load();
+        assert!(elsewhere.config.is_none() && elsewhere.problems.len() == 1);
+        let path = dir.0.join(CONFIG);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o620);
+        assert_refused(&dir, "others can write it");
+        set_mode(0o600);
         let bytes = std::fs::read(&path).unwrap();
         for length in 0..bytes.len() {
             std::fs::write(&path, &bytes[..length]).unwrap();
-            assert!(store.load().is_err(), "{length} of {} bytes", bytes.len());
+            assert_refused(&dir, "cannot use");
         }
         assert!(forget(&dir.0).unwrap());
-        assert_eq!(store.load().unwrap(), Applied::default());
+        assert!(dir.load().problems.is_empty());
+    }
+
+    #[test]
+    fn settings_of_a_later_version_are_not_dropped_silently() {
+        let dir = Dir::new("later");
+        Store::new(&dir.0, "n1")
+            .save(&config(4), &guests())
+            .unwrap();
+        let mut body = config(4).encode_to_vec();
+        // Field 1000, a number: 1.
+        body.extend([0xc0, 0x3e, 1]);
+        let header = Header {
+            format: FORMAT,
+            version: "99.1.0".into(),
+            node: "n1".into(),
+            digest: digest(&body),
+        };
+        let mut bytes = serde_json::to_vec(&header).unwrap();
+        bytes.push(b'\n');
+        bytes.extend(body);
+        std::fs::write(dir.0.join(CONFIG), bytes).unwrap();
+        assert_refused(&dir, "version 99.1.0 wrote it");
+    }
+
+    #[test]
+    fn an_older_configuration_goes_if_the_present_one_cannot_be_saved() {
+        let dir = Dir::new("full");
+        let mut store = Store::new(&dir.0, "n1");
+        store.save(&config(4), &guests()).unwrap();
+        // Not even root can create a file of that name now.
+        let blocker = dir.0.join(format!("{CONFIG}.new"));
+        std::fs::create_dir(&blocker).unwrap();
+        store.save(&config(5), &guests()).unwrap_err();
+        assert!(store.problem().unwrap().contains("not on disk"));
+        let applied = dir.load();
+        assert_eq!((applied.config, applied.guests), (None, guests()));
+        store.retry().unwrap_err();
+        std::fs::remove_dir(&blocker).unwrap();
+        store.retry().unwrap();
+        assert_eq!(store.problem(), None);
+        assert_eq!(dir.load().config, Some(config(5)));
+        // One that is on disk again needs no file.
+        std::fs::create_dir(&blocker).unwrap();
+        store.save(&config(5), &guests()).unwrap();
     }
 
     #[test]
     fn forgetting_the_configuration_keeps_the_guests() {
         let dir = Dir::new("forget");
         assert!(!forget(&dir.0).unwrap());
-        let mut store = Store::new(&dir.0, "n1");
-        store.save(Some(&config()), &guests()).unwrap();
+        Store::new(&dir.0, "n1")
+            .save(&config(4), &guests())
+            .unwrap();
         assert!(forget(&dir.0).unwrap());
-        let applied = store.load().unwrap();
+        let applied = dir.load();
         assert_eq!((applied.config, applied.guests), (None, guests()));
         assert!(!forget(&dir.0).unwrap());
     }

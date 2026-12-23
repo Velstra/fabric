@@ -59,7 +59,9 @@ Repeat `--controller` for failover. For a remote deployment, use HTTPS endpoints
 
 Agents ask the controllers in an order that depends on the node ID, so they spread over all of them. An agent stays with the controller that answered until the connection fails. It probes a quiet connection every 5 seconds and gives it up if no answer comes within another 5, so a controller that lost its power or its network is left after about 10 seconds. It then asks the next controller in its order, and the failed one last. If none answers it retries with growing pauses of up to 10 seconds. Reconnecting does not touch the data plane unless the configuration has changed. Changes made after the loss of a controller reach the agent once it has moved, normally within 15 seconds.
 
-The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. A damaged file, or one of another node ID, is not used. Without a usable file the agent waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+The agent writes every configuration that it has applied completely into `--state-dir` (`/var/lib/velstra`), readable by root only. At its next start it applies that one at once, then asks the controllers for a newer one. The agent does not use a file that is damaged, that is from another node ID, that others can write, or that a later version wrote with settings this one does not know. Without a usable file it closes the guests' ports it knows, which it keeps in a second file, and waits until a controller has a configuration for its node ID. A node that is not registered in the fabric waits until it is, and logs the node ID it asks for.
+
+If the agent cannot save a configuration, for example because the disk is full, it removes the older one, because that might open what is closed now. Its status says so, and it tries again every 10 seconds. If the node restarts before that works, it waits for a controller.
 
 ### Ports without a policy
 
@@ -71,7 +73,7 @@ An interface counts as a guest's port if one of these is true:
 - Its name starts with `--guest-prefix`.
 - Its name starts with `--auto-attach`, and `--auto-policy` is not given or names a policy that does not exist.
 
-The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an overlay, or an interface that it was never asked to filter. A guest's port that no configuration has named yet is such an interface, so set `--guest-prefix` if all guests' ports share one. A network card, bond, bridge or VLAN that a configuration no longer names loses its filter, as before. With a local `--config` nothing is closed: the file is the operator's own.
+The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an overlay, or an interface that it was never asked to filter. A guest's port that no configuration has named yet is such an interface, so set `--guest-prefix` if all guests' ports share one. Without it the agent warns at its start. A network card, bond, bridge or VLAN that a configuration no longer names loses its filter, as before. A veth is not one of these: if the host is managed through a veth that a configuration named, make it an `--iface` before you take it out of the configuration, or it is closed. With a local `--config` nothing is closed: the file is the operator's own.
 
 ### While no agent runs
 

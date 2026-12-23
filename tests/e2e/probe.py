@@ -7,12 +7,16 @@
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
+  probe.py gates DIRECTORY VALUE    the same for every APPLY_STATE below it, until
+                                    SIGTERM
   probe.py names ADDRESS                be a name server, ADDRESS its only answer
   probe.py crowd INTERFACE              leave no place for a program at its egress
   probe.py notified PATH COMMAND... be the service manager at PATH: print its
                                     messages, after COMMAND when it is ready
 """
 import ctypes
+import glob
+import os
 import platform
 import select
 import signal
@@ -153,6 +157,18 @@ def gate(path, value):
     struct.pack_into("I", entry, 0, value)
     fd = bpf(BPF_OBJ_GET, struct.pack("QII", address(name), 0, 0))
     bpf(BPF_MAP_UPDATE_ELEM, struct.pack("IIQQQ", fd, 0, address(key), address(entry), 0))
+    return fd
+
+
+def gates(directory, value):
+    """Keep the gates of every agent under `directory` as they are for `gate`."""
+    while True:
+        for path in glob.glob(f"{directory}/**/APPLY_STATE", recursive=True):
+            try:
+                fd = gate(path, value)
+                os.close(fd)
+            except OSError:
+                pass  # the agent removed it
 
 
 def notified(path, command):
@@ -178,6 +194,8 @@ match sys.argv[1:]:
         follow(int(port), address)
     case ["gate", path, value]:
         gate(path, int(value))
+    case ["gates", directory, value]:
+        gates(directory, int(value))
     case ["crowd", interface]:
         crowd(interface)
     case ["notified", path, *command]:

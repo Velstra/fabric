@@ -439,13 +439,13 @@ async fn run(args: RunArgs) -> Result<()> {
     let node_id = args.node_id.clone().unwrap_or_else(default_node_id);
     let mut store = Store::new(&args.state_dir, &node_id);
     let applied = if with_controller {
-        store.load().unwrap_or_else(|error| {
-            error!("cannot use the last configuration: {error:#}");
-            Default::default()
-        })
+        store.load()
     } else {
         Default::default()
     };
+    for problem in &applied.problems {
+        error!("{problem:#}");
+    }
     let guests = GuestPorts {
         prefix: args
             .auto_attach
@@ -461,6 +461,11 @@ async fn run(args: RunArgs) -> Result<()> {
         close: with_controller,
         known: applied.guests,
     };
+    if with_controller && guests.reserved.is_none() && guests.prefix.is_none() {
+        warn!(
+            "without --guest-prefix, the port of a new guest is open until a configuration names it"
+        );
+    }
     let mut guard = Guard::new(
         args.xdp_mode,
         pins,
@@ -469,6 +474,11 @@ async fn run(args: RunArgs) -> Result<()> {
     );
     if let Err(error) = guard.take_stock(&recovery) {
         error!("taking stock of the previous agent's hooks: {error:#}");
+    }
+    // Loading the datapath takes a while, and after a boot nothing filters the
+    // guests until it is done.
+    if let Err(error) = guard.close_guests() {
+        error!("guests are not filtered yet: {error:#}");
     }
 
     let mut feed = None;
@@ -484,7 +494,14 @@ async fn run(args: RunArgs) -> Result<()> {
         let resumed = match &applied.config {
             Some(config) => {
                 from.resume(config);
-                resume(&args, config, persist, &mut guard)
+                let resumed = resume(&args, config, persist, &mut guard);
+                // It may have taken the uplink over and not opened its gate.
+                if resumed.is_none()
+                    && let Err(error) = guard.take_stock(&recovery)
+                {
+                    error!("taking stock after the failed start: {error:#}");
+                }
+                resumed
             }
             None => None,
         };
@@ -502,7 +519,7 @@ async fn run(args: RunArgs) -> Result<()> {
                 (initial, firewall, ha_state)
             }
         };
-        feed = Some((from, store));
+        feed = Some((from, Arc::new(std::sync::Mutex::new(store))));
         started
     };
     drop(guard);
@@ -640,9 +657,18 @@ async fn next_of<T>(channel: &mut Option<tokio::sync::mpsc::Receiver<T>>) -> Opt
 /// Write down what is in force. Without that the node still works, but a start
 /// without a controller does not.
 fn keep_applied(store: &mut Store, config: &NodeConfig, guests: &BTreeSet<String>) {
-    if let Err(error) = store.save(Some(config), guests) {
+    if let Err(error) = store.save(config, guests) {
         error!("the next start will not have this configuration: {error:#}");
     }
+}
+
+/// Shared by the task that saves configurations and the one that tries again.
+type SharedStore = Arc<std::sync::Mutex<Store>>;
+
+fn locked(store: &SharedStore) -> std::sync::MutexGuard<'_, Store> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The interfaces that the host needs itself, as far as they are known before
@@ -701,7 +727,7 @@ async fn enforce(
     tls: Option<controller_client::TlsOptions>,
     firewall: &Arc<Mutex<Firewall>>,
     ha_state: ha::Shared,
-    feed: Option<(ConfigFeed, Store)>,
+    feed: Option<(ConfigFeed, SharedStore)>,
     stop: &mut Shutdown,
 ) -> Result<()> {
     let _ha_lifetime = ha::register_agent(initial.ha.is_some())?;
@@ -777,9 +803,11 @@ async fn enforce(
 
     // In controller mode, apply pushed updates in the background — reconnecting
     // (and failing over to another controller) whenever the stream breaks.
-    if let Some((feed, store)) = feed {
+    let mut store = None;
+    if let Some((feed, saved)) = feed {
         let persist = initial.state.persist;
-        tokio::spawn(watch_updates(firewall.clone(), feed, persist, store));
+        store = Some(saved.clone());
+        tokio::spawn(watch_updates(firewall.clone(), feed, persist, saved));
     }
 
     // B4b: local MAC learning → EVPN advertise. When a local Wren control socket
@@ -946,7 +974,7 @@ async fn enforce(
     };
 
     let lasting = initial.state.persist || args.controllers.is_empty();
-    tokio::spawn(report_state(firewall.clone(), lasting));
+    tokio::spawn(report_state(firewall.clone(), lasting, store));
     serve(firewall, args.stats_interval, reporter, stop).await
 }
 
@@ -954,11 +982,15 @@ async fn enforce(
 /// Everything else on the node waits with it.
 const READY_AT_THE_LATEST: Duration = Duration::from_secs(30);
 
+/// How often a configuration that could not be saved is tried again.
+const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Tell the service manager once every interface is filtered, and what is not as
 /// it should be from then on. The loops above attach what the start could not.
 /// `lasting` says that the filters outlive the agent.
-async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool) {
+async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Option<SharedStore>) {
     let started = tokio::time::Instant::now();
+    let mut saved = started;
     let mut ready = false;
     let mut before = None;
     loop {
@@ -967,9 +999,24 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool) {
             let closed = firewall.closed_ports().cloned().collect::<BTreeSet<_>>();
             (firewall.unfiltered_interfaces(), closed)
         };
-        let status = status_line(&unfiltered, &closed, lasting);
+        let mut status = status_line(&unfiltered, &closed, lasting);
+        let mut is_unsaved = false;
+        if let Some(store) = &store {
+            let mut store = locked(store);
+            if store.problem().is_some() && saved.elapsed() >= SAVE_INTERVAL {
+                saved = tokio::time::Instant::now();
+                match store.retry() {
+                    Ok(()) => info!("the configuration is on disk now"),
+                    Err(error) => log::debug!("saving the configuration again: {error:#}"),
+                }
+            }
+            if let Some(problem) = store.problem() {
+                is_unsaved = true;
+                status = format!("{status}. {problem}");
+            }
+        }
         let changed = before.as_ref() != Some(&status);
-        if changed && !unfiltered.is_empty() {
+        if changed && (is_unsaved || !unfiltered.is_empty()) {
             error!("{status}");
         }
         if !ready && (unfiltered.is_empty() || started.elapsed() >= READY_AT_THE_LATEST) {
@@ -1033,7 +1080,7 @@ async fn watch_updates(
     firewall: Arc<Mutex<Firewall>>,
     mut feed: ConfigFeed,
     persist: bool,
-    mut store: Store,
+    store: SharedStore,
 ) {
     let mut backoff = Backoff::new();
     loop {
@@ -1055,7 +1102,7 @@ async fn watch_updates(
         match applied {
             Ok(()) => {
                 backoff.reset();
-                keep_applied(&mut store, &node_config, &guests);
+                keep_applied(&mut locked(&store), &node_config, &guests);
                 log_policy(
                     &format!("applied controller update v{}", node_config.version),
                     &cfg,

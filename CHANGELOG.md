@@ -38,7 +38,9 @@
 
 - **The agent keeps its last configuration on disk** (`--state-dir`) and applies
   it at its start, before a controller answers. `velstra forget-configuration`
-  removes it.
+  removes it. If it cannot be saved, the older one is removed as well and the
+  status says so. A configuration with settings that this version does not know
+  is not used.
 
 ### Changed
 
