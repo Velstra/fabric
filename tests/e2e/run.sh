@@ -687,6 +687,35 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
   done
 }
 
+# A block at run time goes into every policy. If the table has no room for all
+# of them it is refused, and then nothing of it may stay behind: nobody would
+# lift it. Policy 0 comes first and takes the one free entry.
+scenario_block_without_room() {
+  section "A run-time block the table has no room for"
+  ns_add bfh
+  ns_add bfc
+  veth_pair bfh tap0 192.168.100.254/24 bfc tap0c 192.168.100.1/24
+  {
+    echo 'default_action = "pass"'
+    echo '[[interface]]'
+    echo 'name = "tap0"'
+    echo 'policy = 0'
+    echo '[[policy]]'
+    echo 'id = 5'
+    python3 -c 'import ipaddress
+print("blocklist = [%s]" % ",".join("\"%s/32\"" % (ipaddress.ip_address("10.0.0.0") + n) for n in range(262143)))'
+  } >"$WORKDIR/full.toml"
+  agent_start bfh -- --iface tap0 --config "$WORKDIR/full.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  assert_cmd "the neighbour is reached" -- ping_answered bfc 192.168.100.254
+  case "$(query block 192.168.100.1 600)" in
+    *"no space"* | *"No space"* | *error*) ok "the block is refused" ;;
+    *) bad "the block is refused" ;;
+  esac
+  assert_cmd "the neighbour is still reached" -- ping_answered bfc 192.168.100.254
+  agent_stop
+}
+
 # B9 — SRv6 per-MAC End.DT2U encap. The SRv6 analogue of `overlay_mac_fdb`:
 # programs an `[srv6]` endpoint + a `[[srv6_route]]` (and NO `[overlay]`), so the
 # ONLY way a tenant frame leaves is by matching its inner destination MAC in
@@ -1561,7 +1590,7 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing
 )
 

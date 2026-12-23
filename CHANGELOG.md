@@ -98,6 +98,10 @@
   pass an inbound default drop, so path MTU discovery and address renewal work
   without a rule.
 
+- A block at run time that the blocklist table has no room for leaves nothing
+  behind. Policies written before the table was full kept the entry, and nothing
+  lifted it.
+
 ## [0.6.0] — 2026-12-17
 
 ### Fixed

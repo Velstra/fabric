@@ -3066,9 +3066,30 @@ impl Firewall {
     /// Accepts a bare address as well as a CIDR — a detector reports the host it
     /// saw, not a prefix — and picks the v4 or v6 trie from what parses.
     fn write_block(&mut self, cidr: &str, insert: bool) -> Result<()> {
-        self.write_block_entries(cidr, insert)?;
-        // The other blocks still count when this one goes.
-        let blocks = insert || !self.runtime_blocks.is_empty();
+        if !insert {
+            self.write_block_entries(cidr, false)?;
+            return self.program_block_flag(!self.runtime_blocks.is_empty());
+        }
+        // The flag first: an entry is never there without it.
+        self.program_block_flag(true)?;
+        let Err(error) = self.write_block_entries(cidr, true) else {
+            return Ok(());
+        };
+        // Nothing would lift what a failed block left behind. One that is in
+        // force already, and was only to be renewed, keeps its entries.
+        if !same_block_in_force(self.runtime_blocks.keys(), cidr)
+            && let Err(undo) = self.write_block_entries(cidr, false)
+        {
+            warn!("undoing the failed block on {cidr}: {undo:#}");
+        }
+        if let Err(undo) = self.program_block_flag(!self.runtime_blocks.is_empty()) {
+            warn!("undoing the failed block on {cidr}: {undo:#}");
+        }
+        Err(error)
+    }
+
+    /// Tell every policy whether sources are blocked at run time.
+    fn program_block_flag(&mut self, blocks: bool) -> Result<()> {
         let policies = crate::local_destination::concrete(&self.applied, &self.applied_host.local);
         program_globals(&mut self.ebpf, &policies.policies, blocks)
     }
@@ -4384,6 +4405,21 @@ fn program_rate_limits(ebpf: &mut Ebpf, plan: &RateLimitPlan) -> Result<()> {
             .with_context(|| format!("inserting rate limit slot {slot}"))?;
     }
     Ok(())
+}
+
+/// Whether one of the blocks in force has the map entries of `cidr`, however
+/// either is spelled: `192.0.2.1` and `192.0.2.1/32` are one entry.
+fn same_block_in_force<'a>(in_force: impl Iterator<Item = &'a String>, cidr: &str) -> bool {
+    let entry = |cidr: &str| {
+        let v4 = parse_cidr_v4(cidr).ok().map(|c| c.lpm_key());
+        let v6 = parse_cidr_v6(cidr).ok().map(|c| c.lpm_key());
+        (v4, v6)
+    };
+    let wanted = entry(cidr);
+    wanted != (None, None)
+        && in_force
+            .map(|cidr| entry(cidr))
+            .any(|other| other == wanted)
 }
 
 /// `policy`'s `CONFIG` entry. `blocks`: sources are blocked at run time.
@@ -7204,6 +7240,18 @@ fn is_drop_counter(counter: Counter) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_in_force_is_found_by_its_entry_not_its_spelling() {
+        let blocks = ["192.0.2.1".to_string(), "2001:db8::/32".to_string()];
+        let found = |cidr| same_block_in_force(blocks.iter(), cidr);
+        assert!(found("192.0.2.1"));
+        assert!(found("192.0.2.1/32"));
+        assert!(found("2001:db8:0::/32"));
+        assert!(!found("192.0.2.0/24"));
+        assert!(!found("2001:db8::1"));
+        assert!(!found("not an address"));
+    }
 
     #[test]
     fn a_policy_entry_says_whether_it_or_a_run_time_block_can_refuse() {
