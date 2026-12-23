@@ -10,7 +10,8 @@ node_keeper() {
   ip netns exec node sh -c 'mount -t bpf bpf /sys/fs/bpf && exec sleep infinity' &
   KEEPER=$!
   _AGENTS+=("$KEEPER")
-  wait_for 5 on_node mountpoint -q /sys/fs/bpf
+  # Only then is it in its own namespace, and the mount done.
+  wait_for 5 grep -qx sleep "/proc/$KEEPER/comm" || bad "no bpffs for the node"
 }
 on_node() { nsenter -t "$KEEPER" -m -n "$@"; }
 

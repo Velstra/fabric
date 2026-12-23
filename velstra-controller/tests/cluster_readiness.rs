@@ -6,12 +6,16 @@
 mod support;
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
-use tonic::{Code, Status, transport::Channel};
+use tonic::{
+    Code, Status,
+    transport::{Certificate, Channel, ClientTlsConfig, Identity},
+};
 use velstra_proto::{
     AdoptRestoredStateRequest, FabricMark, HostSpec, NodeConfig, NodeRequest, SetConfigRequest,
     velstra_admin_client::VelstraAdminClient, velstra_control_client::VelstraControlClient,
@@ -25,16 +29,25 @@ struct Cluster {
     ports: [u16; 9],
     dir: PathBuf,
     members: [Option<Child>; 3],
+    tls: bool,
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 impl Cluster {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("velstra-readiness-{}", std::process::id()));
+    fn new(tls: bool) -> Self {
+        let name = format!("velstra-readiness-{tls}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&dir);
         Self {
             ports: support::free_ports(),
             dir,
             members: [None, None, None],
+            tls,
         }
     }
 
@@ -58,6 +71,17 @@ impl Cluster {
                 command.args(["--peer", &format!("{}=127.0.0.1:{port}", n + 1)]);
             }
         }
+        if self.tls {
+            for (option, file) in [
+                ("--tls-cert", "server.pem"),
+                ("--tls-key", "server.key"),
+                ("--client-ca", "ca.pem"),
+            ] {
+                command.arg(option).arg(fixture(file));
+            }
+            // The name in the certificate that all members and this test use.
+            command.args(["--admin-cn", "localhost", "--raft-peer-cn", "localhost"]);
+        }
         command.stdout(Stdio::null()).stderr(Stdio::null());
         self.members[member] = Some(command.spawn().expect("spawn controller"));
     }
@@ -71,9 +95,16 @@ impl Cluster {
 
     fn channel(&self, role: usize, member: usize) -> Channel {
         let port = self.ports[role + member];
-        Channel::from_shared(format!("http://127.0.0.1:{port}"))
-            .unwrap()
-            .connect_lazy()
+        if !self.tls {
+            let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"));
+            return endpoint.unwrap().connect_lazy();
+        }
+        let read = |name| std::fs::read(fixture(name)).unwrap();
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(read("ca.pem")))
+            .identity(Identity::from_pem(read("server.pem"), read("server.key")));
+        let endpoint = Channel::from_shared(format!("https://127.0.0.1:{port}"));
+        endpoint.unwrap().tls_config(tls).unwrap().connect_lazy()
     }
 
     fn control(&self, member: usize) -> VelstraControlClient<Channel> {
@@ -140,13 +171,46 @@ impl Drop for Cluster {
     }
 }
 
+async fn add_host(channel: Channel) -> Result<(), Status> {
+    let host = HostSpec {
+        id: "h1".into(),
+        vtep: "10.0.0.1".into(),
+        underlay_iface: "eth0".into(),
+        underlay_mac: "02:00:00:00:00:01".into(),
+        ..Default::default()
+    };
+    let mut client = VelstraOrchestratorClient::new(channel);
+    client.add_host(host).await.map(drop)
+}
+
+/// Set an override on the node `h1`, or delete it.
+async fn set_override(channel: Channel, config: Option<NodeConfig>) -> Result<(), Status> {
+    let (node_id, mut client) = ("h1".to_string(), VelstraAdminClient::new(channel));
+    match config {
+        Some(_) => {
+            client
+                .set_config(SetConfigRequest { node_id, config })
+                .await
+        }
+        None => client.delete_config(NodeRequest { node_id }).await,
+    }
+    .map(drop)
+}
+
+fn an_override() -> Option<NodeConfig> {
+    Some(NodeConfig {
+        drop_icmp: true,
+        ..Default::default()
+    })
+}
+
 fn unavailable(answer: Result<NodeConfig, Status>) -> bool {
     answer.is_err_and(|status| status.code() == Code::Unavailable)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_answers_only_while_a_majority_confirms_its_state() {
-    let mut cluster = Cluster::new();
+    let mut cluster = Cluster::new(false);
     // Alone and without a leader: it knows nothing, and says so.
     cluster.start(1);
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -154,19 +218,7 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
 
     cluster.start(2);
     cluster.start(0);
-    cluster
-        .write(|channel| async move {
-            let mut client = VelstraOrchestratorClient::new(channel);
-            let host = HostSpec {
-                id: "h1".into(),
-                vtep: "10.0.0.1".into(),
-                underlay_iface: "eth0".into(),
-                underlay_mac: "02:00:00:00:00:01".into(),
-                ..Default::default()
-            };
-            client.add_host(host).await.map(drop)
-        })
-        .await;
+    cluster.write(add_host).await;
     let mut before = FabricMark::default();
     for member in 0..3 {
         let (config, mark) = cluster.served(member).await;
@@ -183,32 +235,16 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     }
 
     // An override reaches every member, and stays when its member is lost.
-    let set = |drop_icmp: bool| {
-        move |channel| async move {
-            let config = drop_icmp.then(|| NodeConfig {
-                drop_icmp: true,
-                ..Default::default()
-            });
-            let (node_id, mut client) = ("h1".to_string(), VelstraAdminClient::new(channel));
-            match config {
-                Some(_) => {
-                    client
-                        .set_config(SetConfigRequest { node_id, config })
-                        .await
-                }
-                None => client.delete_config(NodeRequest { node_id }).await,
-            }
-            .map(drop)
-        }
-    };
-    cluster.write(set(true)).await;
+    cluster
+        .write(|channel| set_override(channel, an_override()))
+        .await;
     for member in 0..3 {
         cluster.serves(member, |config| config.drop_icmp).await;
     }
     cluster.kill(0);
     cluster.start(0);
     cluster.serves(0, |config| config.drop_icmp).await;
-    cluster.write(set(false)).await;
+    cluster.write(|channel| set_override(channel, None)).await;
     for member in 0..3 {
         cluster
             .serves(member, |config| config.overlay.is_some())
@@ -291,4 +327,21 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
         assert!(asked.elapsed() < Duration::from_secs(5), "still running");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The members ask each other over the same authenticated channel as Raft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_with_mutual_tls_confirms_its_state_too() {
+    let mut cluster = Cluster::new(true);
+    (0..3).for_each(|member| cluster.start(member));
+    cluster.write(add_host).await;
+    cluster
+        .write(|channel| set_override(channel, an_override()))
+        .await;
+    let mut ids = BTreeSet::new();
+    for member in 0..3 {
+        cluster.serves(member, |config| config.drop_icmp).await;
+        ids.insert(cluster.served(member).await.1.cluster);
+    }
+    assert!(ids.len() == 1 && !ids.contains(&0), "{ids:?}");
 }

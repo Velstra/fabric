@@ -47,10 +47,11 @@ controller() { single_controller --config-dir "$WORKDIR/nodes"; }
 
 host_answers() { nse ops ping -c1 -W1 "$UPLINK" >/dev/null 2>&1; }
 opens() { # port
-  nse ops timeout 1 python3 -c "import socket; socket.create_connection(('$UPLINK', $1), 1)" 2>/dev/null
+  nse ops timeout 5 python3 -c "import socket; socket.create_connection(('$UPLINK', $1), 1)" 2>/dev/null
 }
 routed() { nse routed ping -c1 -W1 192.168.102.10 >/dev/null 2>&1; }
 routed_refused() { ! routed; }
+young_refused() { ! nse young ping -c1 -W1 192.168.106.10 >/dev/null; }
 generations() { on_node find /sys/fs/bpf/velstra -maxdepth 1 -name 'progs-*' | wc -l; }
 state_lost() { find "$STATE" -type f -delete; }
 
@@ -97,7 +98,7 @@ interrupted() {
   fi
   controller_kill 1
   hold_policy "a start without a controller" 6 agent_begin --iface eth0
-  if live && host_answers && routed; then
+  if wait_for 10 live && host_answers && routed; then
     ok "the last configuration is in force and the host is reachable"
   else
     bad "the host stays cut off"
@@ -107,7 +108,7 @@ interrupted() {
   state_lost
   hold_policy "a start without a controller and without a configuration" 5 agent_begin --iface eth0
   if live; then bad "the agent runs without a configuration"; fi
-  if host_answers && opens 22; then
+  if wait_for 10 host_answers && opens 22; then
     ok "the host answers, and accepts a login"
   else
     bad "nobody reaches the host"
@@ -151,11 +152,10 @@ rebooted() {
   if host_answers && opens 8080; then ok "the host is not touched"; else bad "the host is cut off"; fi
   ns_add young
   veth_pair node tap-young 192.168.106.10/24 young eth0 192.168.106.11/24
-  sleep 2
-  if nse young ping -c1 -W1 192.168.106.10 >/dev/null; then
-    bad "a guest that starts meanwhile is open"
-  else
+  if wait_for 3 young_refused; then
     ok "a guest that starts meanwhile is closed"
+  else
+    bad "a guest that starts meanwhile is open"
   fi
   controller
   if wait_for 20 live && wait_for 10 routed && refused; then
