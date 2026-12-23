@@ -10,6 +10,7 @@
 #
 #   sudo ./tests/e2e/port-state.sh
 #   sudo OLD_BIN=/path/to/an/older/velstra ./tests/e2e/port-state.sh
+#   sudo ./tests/e2e/upgrade-from.sh v0.6.0    # builds that agent first
 #
 # With OLD_BIN it also replaces that agent with this one while a guest has TCP
 # connections open to a service on the same host. State written before ports had
@@ -217,7 +218,8 @@ restart() {
   local velstra=$BIN
   section "the agent is replaced"
   mkdir -p "$WORKDIR/bpf"
-  mount -t bpf bpf "$WORKDIR/bpf" || { skip "no bpffs to pin state in"; return; }
+  mount -t bpf bpf "$WORKDIR/bpf" ||
+    { bad "a bpffs to pin state in: nothing about a restart was checked"; return; }
   pinning_agent "$velstra"
   start bound 'persist = true' || return
   arrives psa psb "the guest gets what it asked for" sends

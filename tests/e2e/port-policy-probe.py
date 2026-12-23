@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Packets and listener for port-policy.sh. Standard library only.
 
-    port-policy-probe.py listen DEV SECONDS
+    port-policy-probe.py listen DEV STOPFILE
         print the name of every probe that reaches DEV, one per line
     port-policy-probe.py send DEV --smac M --dmac M --src4 A --dst4 A \
         --src6 A --dst6 A [--only NAME,NAME] [--encap KIND ...]
         send one frame per probe, optionally inside an overlay header
+
+`NAME@FORM` sends a probe in another form: `v0` in VLAN 0, `tags` behind three
+tags, `snap` behind an LLC/SNAP header, `ext` with more extension headers in
+front than anybody follows.
 
 The frames are built here instead of by the sender's own IP stack. A probe then
 needs neither ARP nor ND, and a refused packet cannot be confused with an
@@ -32,6 +36,12 @@ PROBES = {
     "udp6-53": (6, "udp", 40053, 53, 0),
     "tcp6-80": (6, "tcp", 40080, 80, SYN),
     "tcp6-22": (6, "tcp", 40022, 22, SYN),
+}
+# One packet every policy lets in. It shows that the path is alive where all
+# others are refused.
+LIVE = {
+    "live4": (4, "udp", 40777, 7777, 0),
+    "live6": (6, "udp", 40777, 7777, 0),
 }
 # Frames a port must not receive whatever they look like: IP behind one or two
 # VLAN tags, a chain of extension headers too long to follow, and a first
@@ -71,8 +81,14 @@ BACK = {
 CLAIMS = {
     "arp-own": (4, "arp", 0, 0, 0),
     "arp-other": (4, "arp", 0, 0, 1),
+    "arp-mac": (4, "arp", 0, 0, 2),
     "na-own": (6, "na", 0, 0, 0),
     "na-other": (6, "na", 0, 0, 1),
+}
+# What only a router says to its neighbours: "send through me", "send there".
+ROUTER = {
+    "ra6": (6, "router", 134, 0, 0),
+    "redirect6": (6, "router", 137, 0, 0),
 }
 # A connection the protected guest opens, and the answer to it. `peer` is UDP
 # between two equal ports, where either side may send first.
@@ -93,6 +109,10 @@ FLOWS = {
 
 def addresses(args, name, family):
     """Source and destination of one probe, as text."""
+    if name in LIVE:
+        source = args.live4 if family == 4 else args.live6
+        ours, theirs = (args.src4, args.dst4) if family == 4 else (args.src6, args.dst6)
+        return source or ours, theirs
     if name == "asks4":
         return "0.0.0.0", "255.255.255.255"
     if name == "asks6":
@@ -159,12 +179,26 @@ def neighbour(name, src, dst):
     return struct.pack("!IHBB16s16s", 6 << 28, len(body), 58, 255, src, dst) + body
 
 
+def router(name, kind, src, dst):
+    """A router advertisement, or a redirect of dst to src, hop limit 255."""
+    if kind == 134:
+        body = struct.pack("!BBHBBHII", kind, 0, 0, 64, 0, 1800, 0, 0)
+    else:
+        body = struct.pack("!BBHI", kind, 0, 0, 0) + src + dst
+    body += b"\xfd\x05" + (MARK + name.encode() + b"\n").ljust(38, b"\0")
+    value = csum(src + dst + struct.pack("!II", len(body), 58) + body)
+    body = body[:2] + struct.pack("!H", value) + body[4:]
+    return struct.pack("!IHBB16s16s", 6 << 28, len(body), 58, 255, src, dst) + body
+
+
 def claim(args, name, spec):
     """An ARP reply or a neighbour advertisement for one IPv4 or IPv6 address."""
     mark = MARK + name.encode() + b"\n"
     if spec[1] == "arp":
-        address = socket.inet_aton(args.claim4 if spec[4] else args.src4)
-        head = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + mac(args.smac) + address
+        address = socket.inet_aton(args.claim4 if spec[4] == 1 else args.src4)
+        # `arp-mac` says that its own address is at the receiver's MAC.
+        sender = mac(args.dmac if spec[4] == 2 else args.smac)
+        head = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + sender + address
         return b"\x08\x06" + head + mac(args.dmac) + socket.inet_aton(args.dst4) + mark
     src, dst, target = (
         socket.inet_pton(socket.AF_INET6, text)
@@ -185,6 +219,8 @@ def packet(name, spec, src, dst):
         return error(family, name, src, dst, sport, dport)
     if kind == "nd":
         return neighbour(name, src, dst)
+    if kind == "router":
+        return router(name, sport, src, dst)
     data = MARK + name.encode() + b"\n"
     if kind == "icmp":
         number = 1 if family == 4 else 58
@@ -242,13 +278,38 @@ def ether_frame(args, name, spec):
     return mac(args.dmac) + mac(args.smac) + tags.get(name[:4], b"") + ethertype + body
 
 
+def reshape(frame, name, form):
+    """The same frame in another form, marked `name@form`."""
+    if not form:
+        return frame
+    # The mark grows by what padding there is, or by a few bytes at the end.
+    old, new = MARK + name.encode() + b"\n", MARK + f"{name}@{form}".encode() + b"\n"
+    grown = len(new) - len(old)
+    if frame.endswith(old):
+        frame = frame.replace(old, new[: len(old) - 1] + new[len(old) - 1 :])
+    else:
+        frame = frame.replace(old + bytes(grown), new)
+    head, kind, body = frame[:12], frame[12:14], frame[14:]
+    if form == "v0":
+        return head + b"\x81\x00\x00\x00" + kind + body
+    if form == "tags":
+        return head + b"\x88\xa8\x00\x07" + b"\x81\x00\x00\x08" * 2 + kind + body
+    if form == "snap":
+        inner = b"\xaa\xaa\x03\x00\x00\x00" + kind + body
+        return head + struct.pack("!H", len(inner)) + inner
+    # `ext`: the receiver finds the message, whoever stops looking does not.
+    rest = options(9, body[6]) + body[40:]
+    return head + kind + body[:4] + struct.pack("!HB", len(rest), 60) + body[7:40] + rest
+
+
 def send(args):
-    known = {**PROBES, **SHAPES, **ERRORS, **CRAFTED, **BACK, **CLAIMS, **FLOWS}
-    names = args.only.split(",") if args.only else [*PROBES, *SHAPES]
+    known = {**PROBES, **LIVE, **SHAPES, **ERRORS, **CRAFTED, **BACK, **CLAIMS, **ROUTER, **FLOWS}
+    names = args.only.split(",") if args.only else [*PROBES, *LIVE, *SHAPES]
     sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
     sock.bind((args.dev, 0))
     for name in names:
-        frame = ether_frame(args, name, known[name])
+        plain, _, form = name.partition("@")
+        frame = reshape(ether_frame(args, plain, known[plain]), plain, form)
         sock.send(wrap(args, frame) if args.encap else frame)
         time.sleep(0.01)
 
@@ -286,6 +347,8 @@ def main():
     two.add_argument("--only")
     two.add_argument("--claim4")
     two.add_argument("--claim6")
+    two.add_argument("--live4")
+    two.add_argument("--live6")
     two.add_argument("--encap", choices=("vxlan", "geneve", "srv6"))
     two.add_argument("--vni", type=int)
     for name in ("outer-smac", "outer-dmac", "outer-src", "outer-dst"):
