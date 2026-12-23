@@ -12,6 +12,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,7 +26,7 @@ use aya::{
     },
 };
 use log::{error, info, warn};
-use velstra_common::PolicyId;
+use velstra_common::{CLOSED_PROGRAM, PolicyId};
 use velstra_config::RuntimeConfig;
 
 use super::{
@@ -37,9 +38,11 @@ use crate::{
     recovery::{self, Allowed},
 };
 
-pub(super) const XDP_PROGRAM: &str = "velstra_closed";
 pub(super) const TC_PROGRAM: &str = "velstra_closed_tc";
 pub(super) const RECOVERY_PROGRAM: &str = "velstra_recovery";
+const RECOVERY_SOURCES: &str = "RECOVERY_SOURCES";
+/// All maps of the recovery filter.
+const RECOVERY_MAPS: [&str; 2] = [RECOVERY_SOURCES, "IFACE_L3"];
 
 /// Ahead of the filters others may have added, on kernels without TCX.
 const NETLINK_PRIORITY: u16 = 1;
@@ -170,11 +173,11 @@ fn close(
     persist: Option<&Persist>,
     hooks: &mut Hooks,
 ) -> Result<()> {
-    load(ebpf, &[XDP_PROGRAM, TC_PROGRAM])?;
+    load(ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
     if_nametoindex(iface)?;
     let program: &mut Xdp = ebpf
-        .program_mut(XDP_PROGRAM)
-        .ok_or_else(|| anyhow!("missing {XDP_PROGRAM}"))?
+        .program_mut(CLOSED_PROGRAM)
+        .ok_or_else(|| anyhow!("missing {CLOSED_PROGRAM}"))?
         .try_into()?;
     let ingress = attach_with_fallback(program, iface, mode, persist, hooks.ingress.take())?;
     hooks.ingress = Some(ingress);
@@ -224,6 +227,46 @@ fn load(ebpf: &mut Ebpf, names: &[&'static str]) -> Result<()> {
 }
 
 impl Firewall {
+    /// Change hooks. Meanwhile the guard does not, and the ports that it has
+    /// closed are this firewall's to open.
+    pub(super) fn with_hooks<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let shared = self.guard.clone();
+        let mut guard = lock(&shared);
+        let (ingress, egress) = guard.take_closed();
+        self.closed_ingress.extend(ingress);
+        self.closed_egress.extend(egress);
+        let result = change(self);
+        self.tell(&mut guard);
+        result
+    }
+
+    /// Tell `guard` which ports are guests' and which it has to leave alone.
+    pub(super) fn tell(&self, guard: &mut Guard) {
+        guard.hooked = (self.xdp_links.values())
+            .chain(self.closed_ingress.values().map(|(_, link)| link))
+            .map(|link| link.ifindex)
+            .collect();
+        guard.guests.clone_from(&self.guests);
+        guard.primary = (host_interfaces(&self.applied, &self.primary).into_iter())
+            .map(String::from)
+            .collect();
+        guard.persist.clone_from(&self.persist);
+    }
+
+    /// Close the ports that `cfg` names and that nothing filters yet, until their
+    /// rules are in force.
+    pub(super) fn close_new_guests(&mut self, cfg: &RuntimeConfig) {
+        if !self.guests.close {
+            return;
+        }
+        let guests = self.guests_of(cfg);
+        self.guests.remember(guests);
+        self.with_hooks(|_| ());
+        if let Err(error) = lock(&self.guard).close_guests() {
+            warn!("{error:#}");
+        }
+    }
+
     /// Close every guest's port that `cfg` gives no policy. Fails if one that a
     /// hook filters stays open; one without a hook is tried again later.
     pub(super) fn close_ports_without_policy(&mut self, cfg: &RuntimeConfig) -> Result<()> {
@@ -384,13 +427,17 @@ impl Firewall {
         if !self.guests.close {
             return;
         }
-        let of_the_host = host_interfaces(&self.applied, &self.primary);
-        let guests: Vec<String> = (self.applied.interfaces.iter())
+        let guests = self.guests_of(&self.applied);
+        self.guests.remember(guests);
+    }
+
+    fn guests_of(&self, cfg: &RuntimeConfig) -> Vec<String> {
+        let of_the_host = host_interfaces(cfg, &self.primary);
+        (cfg.interfaces.iter())
             .filter(|i| !of_the_host.contains(i.name.as_str()))
             .filter(|i| i.vni != 0 || connects_a_guest(&i.name))
             .map(|i| i.name.clone())
-            .collect();
-        self.guests.remember(guests);
+            .collect()
     }
 
     /// Every port that was a guest's, for the next agent on this host.
@@ -418,7 +465,15 @@ fn rename<T>(
     }
 }
 
-/// What protects the host before there is a configuration.
+/// A guard that the agent and [`crate::link_watch`] share.
+pub type SharedGuard = Arc<Mutex<Guard>>;
+
+pub fn lock(guard: &SharedGuard) -> MutexGuard<'_, Guard> {
+    guard.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What protects the host before there is a configuration, and later the ports
+/// of new guests until the firewall knows them.
 ///
 /// Hooks of the agent before stay as they are, with two exceptions. If it was
 /// interrupted during an update, its programs refuse everything, and an uplink
@@ -432,6 +487,8 @@ pub struct Guard {
     primary: Vec<String>,
     ingress: BTreeMap<String, Ingress>,
     egress: BTreeMap<String, Egress>,
+    /// The devices (by index) that the firewall has a hook on.
+    hooked: HashSet<u32>,
     /// Whether an uplink runs the recovery filter.
     is_recovering: bool,
 }
@@ -451,6 +508,7 @@ impl Guard {
             primary: primary.to_vec(),
             ingress: BTreeMap::new(),
             egress: BTreeMap::new(),
+            hooked: HashSet::new(),
             is_recovering: false,
         }
     }
@@ -491,8 +549,8 @@ impl Guard {
     pub fn admit(&mut self, allowed: &Allowed) -> Result<()> {
         let mut table: LpmTrie<_, [u8; 20], u32> = LpmTrie::try_from(
             self.ebpf()?
-                .map_mut("RECOVERY_SOURCES")
-                .ok_or_else(|| anyhow!("RECOVERY_SOURCES map missing"))?,
+                .map_mut(RECOVERY_SOURCES)
+                .ok_or_else(|| anyhow!("{RECOVERY_SOURCES} map missing"))?,
         )?;
         for (bits, key) in allowed.entries() {
             table
@@ -532,34 +590,60 @@ impl Guard {
         Ok(())
     }
 
-    /// Close the guests' ports that no hook filters. Call it again while waiting
-    /// for a configuration, because guests come and go.
+    /// Load what closes a port, so that it takes no time later.
+    pub fn prepare(&mut self) -> Result<()> {
+        load(self.ebpf()?, &[CLOSED_PROGRAM, TC_PROGRAM])
+    }
+
+    /// Free the maps of this guard. What closes a port uses none, and a start that
+    /// fails needs only those of the recovery filter.
+    pub(super) fn release_maps(&mut self) {
+        let Some(ebpf) = &mut self.ebpf else {
+            return;
+        };
+        let unused: Vec<String> = (ebpf.maps())
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| !RECOVERY_MAPS.contains(&name.as_str()))
+            .collect();
+        for name in unused {
+            ebpf.take_map(&name);
+        }
+    }
+
+    /// The device with this index is gone. Another one may get it.
+    pub fn forget_device(&mut self, ifindex: u32) {
+        self.hooked.remove(&ifindex);
+    }
+
+    /// Close the guests' ports that no hook filters. Call it again when there may
+    /// be new ones.
     pub fn close_guests(&mut self) -> Result<()> {
         if !self.guests.close {
             return Ok(());
         }
         self.ingress.retain(|name, (_, link)| link.is_current(name));
         self.egress.retain(|name, link| link.is_current(name));
-        let mut hooked: HashSet<String> = (self.ingress.keys())
-            .filter(|name| self.egress.contains_key(*name))
-            .cloned()
+        let is_closed =
+            |name: &String| self.ingress.contains_key(name) && self.egress.contains_key(name);
+        let mut open: Vec<String> = (kernel_interfaces()?.into_iter())
+            .filter(|name| self.guests.contains(name) && !self.primary.contains(name))
+            .filter(|name| !is_closed(name))
+            .filter(|name| if_nametoindex(name).is_ok_and(|index| !self.hooked.contains(&index)))
             .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
         if let Some(persist) = &self.persist {
             persist.follow_devices()?;
-            hooked.extend(
-                (persist.hooks()?.into_iter())
-                    .filter(|hook| matches!(hook.role, LinkRole::Xdp(_)))
-                    .map(|hook| hook.iface),
-            );
+            let pinned: HashSet<String> = (persist.hooks()?.into_iter())
+                .filter(|hook| matches!(hook.role, LinkRole::Xdp(_)))
+                .map(|hook| hook.iface)
+                .filter(|name| !self.ingress.contains_key(name))
+                .collect();
+            open.retain(|name| !pinned.contains(name));
         }
         let mut failed = Vec::new();
-        for name in kernel_interfaces()? {
-            if !self.guests.contains(&name)
-                || self.primary.contains(&name)
-                || hooked.contains(&name)
-            {
-                continue;
-            }
+        for name in open {
             let (mode, persist) = (self.mode, self.persist.clone());
             let mut hooks = Hooks {
                 ingress: self.ingress.remove(&name),

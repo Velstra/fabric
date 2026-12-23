@@ -75,6 +75,12 @@ An interface counts as a guest's port if one of these is true:
 
 The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an overlay, or an interface that it was never asked to filter. A guest's port that no configuration has named yet is such an interface, so set `--guest-prefix` if all guests' ports share one. Without it the agent warns at its start. A network card, bond, bridge or VLAN that a configuration no longer names loses its filter, as before. A veth is not one of these: if the host is managed through a veth that a configuration named, make it an `--iface` before you take it out of the configuration, or it is closed. With a local `--config` nothing is closed: the file is the operator's own.
 
+### The port of a new guest
+
+With a controller, the agent closes a guest's port as soon as the kernel reports its device, also while it starts or applies an update. The port opens once its policy, its addresses and both hooks are in place, within about 2 seconds if the configuration names it already. This needs a name that the agent knows as a guest's, see above. Any other port is closed when a configuration names it, and opens with its rules.
+
+Between the creation of the device and the hook a few milliseconds pass, and if no agent runs, more. So create the device first, and start the guest when `ip -details link show dev <port>` names an XDP program other than `velstra_closed`. The agent puts that one on last, so both directions are filtered then. The CNI plugin waits for it. If your `ip` prints only the number of the program, `bpftool prog show id <number>` has the name.
+
 ### While no agent runs
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.
@@ -87,7 +93,7 @@ To take the filters away for good, stop the agent and run `velstra release-datap
 
 Not covered:
 
-- A guest interface created while no agent runs has no filter until the agent is back.
+- A guest interface created while no agent runs has no filter until the agent is back. See [The port of a new guest](#the-port-of-a-new-guest).
 - The first start after an agent that kept nothing, for example one of an earlier version, finds nothing to take over. See [Upgrade from 0.6](#upgrade-from-06).
 - SPB ports (`[spb]`) are not kept.
 

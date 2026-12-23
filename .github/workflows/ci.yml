@@ -360,6 +360,8 @@ jobs:
         run: sudo -E ./tests/e2e/agent-restart.sh
       - name: Run the agent start suite
         run: sudo -E ./tests/e2e/agent-start.sh
+      - name: Run the new port suite
+        run: sudo -E ./tests/e2e/new-port.sh
 
   # Keep GitHub release creation in the same dependency graph as container
   # publication. A separate tag workflow could publish before verification.

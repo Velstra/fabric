@@ -26,6 +26,7 @@ mod flowspec;
 mod ha;
 mod host_inventory;
 mod ipfix;
+mod link_watch;
 mod local_destination;
 mod logwriter;
 mod mapping;
@@ -60,7 +61,7 @@ use crate::{
     applied::Store,
     controller_client::Reporter,
     controller_watch::{Backoff, ConfigFeed},
-    firewall::{AttachMode, Firewall, Guard, GuestPorts, Unfiltered},
+    firewall::{AttachMode, Firewall, Guard, GuestPorts, SharedGuard, Unfiltered},
     persist::Persist,
 };
 
@@ -489,10 +490,15 @@ async fn run(args: RunArgs) -> Result<()> {
     if let Err(error) = guard.close_guests() {
         error!("guests are not filtered yet: {error:#}");
     }
+    let guard = SharedGuard::new(guard.into());
+    // Without a controller the operator says which interfaces are filtered.
+    if with_controller {
+        link_watch::start(guard.clone())?;
+    }
 
     let mut feed = None;
     let (initial, firewall, ha_state) = if let Some(initial) = local {
-        let (firewall, ha_state) = start(&args, &initial, &mut guard)?;
+        let (firewall, ha_state) = start(&args, &initial, &guard)?;
         (initial, firewall, ha_state)
     } else {
         info!(
@@ -503,10 +509,10 @@ async fn run(args: RunArgs) -> Result<()> {
         let resumed = match &applied.config {
             Some(config) => {
                 from.resume(config);
-                let resumed = resume(&args, config, persist, &mut guard);
+                let resumed = resume(&args, config, persist, &guard);
                 // It may have taken the uplink over and not opened its gate.
                 if resumed.is_none()
-                    && let Err(error) = guard.take_stock(&recovery)
+                    && let Err(error) = firewall::lock(&guard).take_stock(&recovery)
                 {
                     error!("taking stock after the failed start: {error:#}");
                 }
@@ -518,12 +524,12 @@ async fn run(args: RunArgs) -> Result<()> {
             Some(started) => started,
             None => {
                 let Some((received, config)) =
-                    wait_for_config(&mut from, &mut guard, &recovery, &mut stop).await
+                    wait_for_config(&mut from, &guard, &recovery, &mut stop).await
                 else {
                     return Ok(());
                 };
                 let initial = on_this_host(config, persist);
-                let (firewall, ha_state) = start(&args, &initial, &mut guard)?;
+                let (firewall, ha_state) = start(&args, &initial, &guard)?;
                 keep_applied(&mut store, &received, firewall.known_guests());
                 (initial, firewall, ha_state)
             }
@@ -564,7 +570,7 @@ async fn first_config(feed: &mut ConfigFeed) -> (NodeConfig, RuntimeConfig) {
 fn start(
     args: &RunArgs,
     initial: &RuntimeConfig,
-    guard: &mut Guard,
+    guard: &SharedGuard,
 ) -> Result<(Firewall, ha::Shared)> {
     if args.iface.is_empty()
         && args.auto_attach.is_none()
@@ -602,7 +608,7 @@ fn resume(
     args: &RunArgs,
     last: &NodeConfig,
     persist: bool,
-    guard: &mut Guard,
+    guard: &SharedGuard,
 ) -> Option<(RuntimeConfig, Firewall, ha::Shared)> {
     let started = velstra_config::runtime_from_proto(last).and_then(|config| {
         let initial = on_this_host(config, persist);
@@ -622,32 +628,23 @@ fn resume(
 }
 
 /// The first usable configuration, or nothing if the agent is told to stop.
-/// Guests that start meanwhile are closed.
 async fn wait_for_config(
     feed: &mut ConfigFeed,
-    guard: &mut Guard,
+    guard: &SharedGuard,
     recovery: &recovery::Plan,
     stop: &mut Shutdown,
 ) -> Option<(NodeConfig, RuntimeConfig)> {
     notify::status("Waiting for a configuration from a controller");
     let first = first_config(feed);
     tokio::pin!(first);
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    let mut problem = String::new();
-    let mut controllers = guard.is_recovering().then(|| recovery.look_up());
+    let is_recovering = firewall::lock(guard).is_recovering();
+    let mut controllers = is_recovering.then(|| recovery.look_up());
     loop {
         tokio::select! {
             Some(answers) = next_of(&mut controllers) => {
-                if let Err(error) = guard.admit(&answers) {
+                if let Err(error) = firewall::lock(guard).admit(&answers) {
                     error!("{error:#}");
                 }
-            }
-            _ = ticker.tick() => {
-                let now = guard.close_guests().err().map_or(String::new(), |e| format!("{e:#}"));
-                if now != problem && !now.is_empty() {
-                    error!("guests are not filtered yet: {now}");
-                }
-                problem = now;
             }
             config = &mut first => return Some(config),
             () = stop.requested() => return None,
@@ -1004,9 +1001,10 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
     let mut before = None;
     loop {
         let (unfiltered, closed) = {
-            let firewall = firewall.lock().await;
+            let mut firewall = firewall.lock().await;
+            let unfiltered = firewall.unfiltered_interfaces();
             let closed = firewall.closed_ports().cloned().collect::<BTreeSet<_>>();
-            (firewall.unfiltered_interfaces(), closed)
+            (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
         let mut is_unsaved = false;

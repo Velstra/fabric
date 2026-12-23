@@ -51,6 +51,7 @@ Other integration fixtures target different layers:
 - [Agent restart](https://github.com/Velstra/fabric/blob/main/tests/e2e/agent-restart.sh) kills, stops and restarts the agent, also during updates and when it cannot start, and checks that refused packets stay refused and running guests lose nothing.
 - [Upgrade](https://github.com/Velstra/fabric/blob/main/tests/e2e/upgrade.sh) follows the steps of [Upgrade from 0.6](agent.md#upgrade-from-06), and prints how long a guest that keeps running is open. It needs the binaries of that version and does not run in CI.
 - [Agent start](https://github.com/Velstra/fabric/blob/main/tests/e2e/agent-start.sh) starts the agent after a kill during an update, a reboot, renamed devices and failed starts, and checks that the host stays reachable and no guest is without a filter.
+- [New ports](https://github.com/Velstra/fabric/blob/main/tests/e2e/new-port.sh) creates guests that send all the time while the agent is idle, busy or starting, and measures how long they get anything through before their rules are in force.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.

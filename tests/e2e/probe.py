@@ -6,6 +6,10 @@
                                     then print "<proto> <address> <answers>"
   probe.py window PORT ADDRESS      send UDP every 5 ms until SIGTERM, then print the
                                     ms between the first and the last one answered
+  probe.py flood PORT ADDRESS       send UDP every 2 ms, whatever becomes of it
+  probe.py heard PORT               until SIGTERM, then print for every sender when the
+                                    first and the last packet that arrived was sent
+  probe.py now                      the time as `heard` prints it
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
@@ -114,6 +118,34 @@ def window(port, address):
     print(round((max(answered) - min(answered)) * 1000) if answered else 0)
 
 
+def flood(port, address):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    while True:
+        try:
+            udp.sendto(struct.pack("d", time.monotonic()), (address, port))
+        except OSError:
+            pass  # its interface is not there yet
+        time.sleep(0.002)
+
+
+def heard(port):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("0.0.0.0", port))
+    udp.settimeout(0.1)
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    senders = {}
+    while running:
+        try:
+            data, (sender, _) = udp.recvfrom(64)
+        except TimeoutError:
+            continue
+        sent = struct.unpack("d", data)[0]
+        senders.setdefault(sender, [sent, sent])[1] = sent
+    for sender, (first, last) in senders.items():
+        print(sender, first, last)
+
+
 def names(address):
     """Be a name server that knows one address for every name."""
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -211,6 +243,12 @@ match sys.argv[1:]:
         ask(int(port), addresses)
     case ["window", port, address]:
         window(int(port), address)
+    case ["flood", port, address]:
+        flood(int(port), address)
+    case ["heard", port]:
+        heard(int(port))
+    case ["now"]:
+        print(time.monotonic())
     case ["names", address]:
         names(address)
     case ["tick", port]:

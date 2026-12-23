@@ -49,6 +49,8 @@
   a valid `--auto-policy` closes ports the configuration does not name, and
   `--guest-prefix` closes ports from the agent's start on. See [Ports without a
   policy](docs/agent.md#ports-without-a-policy).
+- **The CNI plugin waits until the rules of a pod are in force**, not only for a
+  program on its interface. Update it together with the agent.
 - **`admin set` and `admin delete` go to the leader of a cluster**, which keeps the
   configuration on every member. It used to live in the memory of one
   controller, and was gone when that one stopped. A controller without a cluster
@@ -72,6 +74,13 @@
   controller or needs a routing protocol to reach one names more in
   `--recovery-allow`, see [An agent that was killed during an
   update](docs/agent.md#an-agent-that-was-killed-during-an-update).
+- **The port of a new guest is closed until its rules are in force.** The agent
+  looked for new ports every 2 seconds, and put the hooks of the two directions
+  on at different times. Now it reacts when the device appears, and a port opens
+  with all its rules at once. A new port closes the packet gate once instead of
+  twice. See [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
+- **`--auto-policy` applies to a port again after a configuration stops naming
+  it.** The port was left with policy 0.
 - **Hooks follow their devices.** A port that was created again or renamed while
   no agent ran could count as filtered without a filter.
 - **A restart no longer opens interfaces or ends connections.** An agent with
