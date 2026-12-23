@@ -3,11 +3,12 @@
 #
 # Validates the whole control path on a single host, in one throwaway netns:
 #   CNI ADD -> controller.CreatePort -> Raft -> derived config pushed
-#           -> agent attaches the XDP firewall to the pod veth.
+#           -> agent attaches the XDP firewall to the pod veth
+#           -> TCP between two pods.
 #
 #   sudo ./tests/e2e/cni-controller.sh
 #
-# Needs root (loads eBPF), iproute2, and the release binaries:
+# Needs root (loads eBPF), iproute2, python3, and the release binaries:
 #   cargo build --release
 #
 # It reuses the output/assert/topology/cleanup helpers from lib.sh and adds the
@@ -66,6 +67,46 @@ wait_host_registered() { # log
     sleep 0.1
   done
   return 1
+}
+
+# A second pod on the node, with the interface exactly as the CNI leaves it. A
+# ping does not show a checksum nobody computed; a TCP transfer hangs or crawls.
+tcp_between_pods() { # conf
+  local address seconds
+  ns_add pod2
+  nse host env CNI_COMMAND=ADD CNI_CONTAINERID=pod2 CNI_NETNS=/var/run/netns/pod2 \
+    CNI_IFNAME=eth0 "$CNI" <<<"$1" >/dev/null 2>"$WORKDIR/cni-add2.err" \
+    || { bad "CNI ADD of a second pod"; sed 's/^/    /' "$WORKDIR/cni-add2.err" >&2; return; }
+  address=$(nse pod2 ip -4 -o addr show eth0 | awk '{ sub("/.*", "", $4); print $4 }')
+  ip netns exec pod2 python3 -c '
+import socket
+peer = socket.create_server(("", 7000)).accept()[0]
+size = 0
+while data := peer.recv(1 << 16):
+    size += len(data)
+peer.sendall(str(size).encode())
+' &
+  _AGENTS+=("$!")
+  sleep 1
+  seconds=$(nse pod timeout 5 python3 -c '
+import socket, sys, time
+start = time.monotonic()
+peer = socket.create_connection((sys.argv[1], 7000), 5)
+peer.settimeout(5)
+size = 50_000_000
+peer.sendall(bytes(size))
+peer.shutdown(socket.SHUT_WR)
+assert int(peer.recv(64)) == size
+print(round(time.monotonic() - start, 1))
+' "$address" 2>"$WORKDIR/tcp.err")
+  if [ -n "$seconds" ]; then
+    ok "50 MB over TCP from pod to pod in $seconds s"
+  else
+    bad "50 MB over TCP from pod to pod do not arrive within 5 s"
+    tail -1 "$WORKDIR/tcp.err" | sed 's/^/    /' >&2
+  fi
+  nse host env CNI_COMMAND=DEL CNI_CONTAINERID=pod2 CNI_NETNS=/var/run/netns/pod2 \
+    CNI_IFNAME=eth0 "$CNI" <<<"$1" >/dev/null 2>&1
 }
 
 scenario_cni_controller() {
@@ -163,6 +204,8 @@ scenario_cni_controller() {
     bad "XDP never attached to $veth"
     nse host ip link show "$veth" 2>&1 | sed 's/^/    /' >&2
   fi
+
+  tcp_between_pods "$conf"
 
   # DEL tears the port down and calls RemovePort.
   nse host env CNI_COMMAND=DEL CNI_CONTAINERID=pod1 \
