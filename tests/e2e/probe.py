@@ -4,6 +4,8 @@
   probe.py serve PORT               answer TCP and UDP on PORT
   probe.py ask PORT ADDRESS...      try both on every address until SIGTERM,
                                     then print "<proto> <address> <answers>"
+  probe.py window PORT ADDRESS      send UDP every 5 ms until SIGTERM, then print the
+                                    ms between the first and the last one answered
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
   probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
@@ -89,6 +91,27 @@ def ask(port, addresses):
             del connecting[tcp]
     for (proto, address), count in answers.items():
         print(proto, address, count)
+
+
+def window(port, address):
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.connect((address, port))
+    udp.setblocking(False)
+    answered = []
+    while running:
+        try:
+            udp.send(struct.pack("d", time.monotonic()))
+        except OSError:
+            pass
+        time.sleep(0.005)
+        try:
+            while data := udp.recv(64):
+                answered.append(struct.unpack("d", data)[0])
+        except OSError:
+            pass
+    print(round((max(answered) - min(answered)) * 1000) if answered else 0)
 
 
 def names(address):
@@ -186,6 +209,8 @@ match sys.argv[1:]:
         serve(int(port))
     case ["ask", port, *addresses]:
         ask(int(port), addresses)
+    case ["window", port, address]:
+        window(int(port), address)
     case ["names", address]:
         names(address)
     case ["tick", port]:

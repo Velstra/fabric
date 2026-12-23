@@ -49,7 +49,7 @@ Other integration fixtures target different layers:
 - [Controller failover](https://github.com/Velstra/fabric/blob/main/tests/e2e/controller-failover.sh) takes the network from the leading controller, freezes others, and checks that a new guest still gets its network and running guests keep theirs.
 - [Controller state](https://github.com/Velstra/fabric/blob/main/tests/e2e/controller-state.sh) restarts controllers without their state, with an old one, all at once and with unreadable files, and checks that nodes keep enforcing what they had.
 - [Agent restart](https://github.com/Velstra/fabric/blob/main/tests/e2e/agent-restart.sh) kills, stops and restarts the agent, also during updates and when it cannot start, and checks that refused packets stay refused and running guests lose nothing.
-- [Upgrade](https://github.com/Velstra/fabric/blob/main/tests/e2e/upgrade.sh) replaces the controllers and the agent of an earlier version one by one. It needs the binaries of that version and does not run in CI.
+- [Upgrade](https://github.com/Velstra/fabric/blob/main/tests/e2e/upgrade.sh) follows the steps of [Upgrade from 0.6](agent.md#upgrade-from-06), and prints how long a guest that keeps running is open. It needs the binaries of that version and does not run in CI.
 - [Agent start](https://github.com/Velstra/fabric/blob/main/tests/e2e/agent-start.sh) starts the agent after a kill during an update, a reboot, renamed devices and failed starts, and checks that the host stays reachable and no guest is without a filter.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 

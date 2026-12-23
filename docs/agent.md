@@ -201,14 +201,33 @@ An agent that has received such a configuration refuses one without this informa
 
 ### Upgrade from 0.6
 
-Upgrade the controllers first, one after the other, then the agents one node at a time. Add nodes only with the new agent.
+1. Replace the controllers one after the other, first those that do not lead. After each one, wait until its `admin list` shows the nodes and a leader.
+2. When all of them are replaced, check that `admin list` shows an ID for the cluster.
+3. Then replace the agents, one node at a time:
+   1. Move the guests of the node away, or stop them.
+   2. Stop the old agent.
+   3. Install the new one, add `--guest-prefix` to its unit if all guests' ports share a prefix, and start it.
+   4. Once it is ready, bring the guests back.
+4. Add new nodes only with the new agent.
 
-- Wait after each controller until its `admin list` shows the nodes and a leader. Upgrade a member that does not lead first.
+Step 3 needs an empty node because an agent of 0.6 takes its filters with it when it stops. Until the new one has its own, a guest that keeps running can send and receive everything. In our tests, with the new agent started right after the old one ended, that took
+
+| | Open for |
+| --- | --- |
+| the new agent with `--guest-prefix` | 0.2 to 0.6 seconds |
+| the new agent without it | 2 to 3.5 seconds |
+| back to the agent of 0.6 | 1.5 to 3.5 seconds |
+
+A slower or busier machine takes longer, and so does installing the new agent between the two. This happens once: later agents take the filters over.
+
+While controllers of both versions run:
+
+- A new controller answers agents only once the leader is new as well. Running agents keep their configuration meanwhile. An agent of 0.6 that starts needs a controller that answers, so name all of them in its `--controller` options, and do not restart it without need: its guests are open until it is back.
 - The cluster has no ID until every controller was upgraded, so `admin list` says `without an ID`. Until then an agent compares only the length of the history, and could follow a cluster that was built anew. A controller that waits for the ID answers agents 10 seconds after its start. The warning `the cluster has no ID` names the controllers it waits for. If one of them is not coming back, for example controller 3, run `velstra-controller orch --endpoint <leader admin URL> new-cluster-id --without 3`. It gets the ID as well if it does return.
 - A configuration set with `admin set` reaches only the upgraded controllers at first, and the others once they are upgraded.
-- A running agent of 0.6 keeps its configuration while the controllers are replaced.
-- An agent of 0.6 that is not registered yet cannot start against a new controller. It asks for its configuration before it registers its host, and the new controller has none for it. The new agent registers first.
-- An agent of 0.6 takes its hooks with it when it stops, and with them the filters of its guests. Move the guests away or stop them before you replace the agent on a node.
-- Set `--guest-prefix` in the new agent's unit before its first start. It then closes these ports before it asks a controller, so guests that did keep running are cut off for a moment instead of open. Between the end of the old agent and the start of the new one they are open even so.
+
+An agent of 0.6 that is not registered yet cannot start against a new controller. It asks for its configuration before it registers its host, and the new controller has none for it. The new agent registers first.
+
+To go back to the agent of 0.6, empty the node, stop the new agent, and remove the options that 0.6 does not know from its unit: `--guest-prefix`, `--state-dir`, `--recovery-allow` and `--persist`. With one of them the old agent does not start, and the filters of the new one stay. Set `Type=` back to `exec` as well: 0.6 does not tell systemd that it is ready, and with `Type=notify` everything ordered after it would wait for ever. Without these options it removes the filters at its start, before it has its own. `--state-dir` may stay on disk. The new agent uses it again after the next upgrade.
 
 [Controller setup](quickstart.md) · [Mutual TLS in Kubernetes](kubernetes.md#mtls)

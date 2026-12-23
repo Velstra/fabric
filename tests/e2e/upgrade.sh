@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Velstra upgrade: replace the controllers of a cluster by this version one by
-# one, then the agent, while a guest must stay closed.
+# Velstra upgrade: the steps of docs/agent.md, "Upgrade from 0.6", in their order.
+# The controllers of a cluster are replaced one by one, then the agent, while a
+# guest must stay closed. The guest keeps running through the replacement of the
+# agent, which the steps advise against, to measure how long it is open.
 #
 #   sudo VELSTRA_OLD_BIN=... VELSTRA_OLD_CTL=... ./tests/e2e/upgrade.sh
 #
@@ -15,6 +17,8 @@ source ./lib.sh
 source ./controllers.sh
 # shellcheck source=enforcement.sh
 source ./enforcement.sh
+# shellcheck source=agents.sh
+source ./agents.sh
 
 RAFT_DIRS="$WORKDIR/raft"
 NEW_CTL=$CTL
@@ -42,40 +46,68 @@ overridden() { # ids...
   local id
   for id in "$@"; do list "$id" | grep -q '^n1 .* admin ' || return 1; done
 }
-controllers() { for id in 1 2 3; do echo --controller "$(control "$id")"; done; }
-old_agent_start() {
-  LAST_LOG="$WORKDIR/old-agent.log"
-  # shellcheck disable=SC2046
-  ip netns exec node "$VELSTRA_OLD_BIN" run --xdp-mode skb --iface eth0 --node-id n1 \
-    $(controllers) >"$LAST_LOG" 2>&1 &
+
+# The first controller is the one that is replaced first.
+OTHERS=(--controller "$(control 2)" --controller "$(control 3)")
+old_agent_begin() {
+  LAST_LOG="$WORKDIR/old-agent-$RANDOM.log"
+  nsenter -t "$KEEPER" -m -n "$VELSTRA_OLD_BIN" run --xdp-mode skb --iface eth0 --node-id n1 \
+    --controller "$(control 1)" "${OTHERS[@]}" >"$LAST_LOG" 2>&1 &
   LAST_PID=$!
   _AGENTS+=("$LAST_PID")
 }
+new_agent_begin() { agent_begin --iface eth0 "${OTHERS[@]}" "$@"; }
+agent_log() { grep -a '^\[\|^Error' "$LAST_LOG" | tail -4 | sed 's/^/       /'; }
 
-main() {
-  require_root
-  require_bin
-  local file
-  for file in "$CTL" "${VELSTRA_OLD_BIN:-}" "${VELSTRA_OLD_CTL:-}"; do
-    [ -x "$file" ] || { echo "error: missing ${file:-VELSTRA_OLD_BIN or VELSTRA_OLD_CTL}" >&2; exit 1; }
-  done
-  ns_add sw
-  nse sw ip link add br0 type bridge
-  nse sw ip link set br0 up
-  machine node 10
-  machine ops 20
-  guests
-  mkdir -p "$RAFT_DIRS"/{1,2,3}
+old_agent_restarts() { # when
+  agent_end KILL
+  old_agent_begin
+  if wait_for 30 connected && wait_for 5 refused; then
+    ok "an earlier agent that restarts $1 gets its configuration"
+  else
+    bad "an earlier agent that restarts $1 stays without a configuration"
+    agent_log
+  fi
+}
 
-  section "upgrade — the controllers, one by one"
+# How long the refused guest gets through while one agent follows the other.
+replaced() { # what command...
+  local what=$1 probe
+  shift
+  wait_for 10 refused || bad "the guest is open before"
+  ip netns exec refused python3 ./probe.py window 7000 192.168.100.1 >"$WORKDIR/window.txt" &
+  probe=$!
+  sleep 0.5
+  agent_end TERM
+  "$@"
+  if ! wait_for 30 live || ! wait_for 20 connected; then
+    bad "$what: the agent does not follow the cluster"
+    agent_log
+  fi
+  sleep 1
+  kill -TERM "$probe"
+  wait "$probe"
+  if refused; then
+    ok "$what: a guest that kept running was open for $(cat "$WORKDIR/window.txt") ms"
+  else
+    bad "$what: the guest stays open"
+  fi
+}
+
+controllers_one_by_one() {
+  section "upgrade — 1. the controllers, one by one"
   local id
   for id in 1 2 3; do machine "c$id" "$id"; done
   start_as "$VELSTRA_OLD_CTL" 2 3 1
   build_fabric
   closed_network true
-  old_agent_start
-  wait_for 30 connected && wait_for 10 refused || { bad "the earlier version does not work"; return; }
+  old_agent_begin
+  if ! wait_for 30 connected || ! wait_for 10 refused; then
+    bad "the earlier version does not work"
+    return 1
+  fi
   hold_policy "the first controller" 20 upgrade 1
+  old_agent_restarts "while one controller is replaced"
   hold_policy "the second controller" 20 upgrade 2
   if all_have_one_id; then bad "the cluster has an ID that one member cannot know"; fi
   # Whoever leads now may be the old one.
@@ -97,20 +129,47 @@ main() {
     bad "the controllers do not agree on the override"
   fi
   on_leader admin "1 2 3" delete --node n1 >/dev/null
+}
 
-  section "upgrade — the agent"
-  kill -TERM "$LAST_PID"
-  wait "$LAST_PID" 2>/dev/null
-  # shellcheck disable=SC2046
-  agent_start node --iface eth0 --node-id n1 --guest-prefix tap- $(controllers)
-  if wait_for 20 connected && refused; then
-    ok "the new agent enforces the same policy"
-  else
-    bad "the new agent does not follow the cluster"
-    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
-  fi
+main() {
+  require_root
+  require_bin
+  local file
+  for file in "$CTL" "${VELSTRA_OLD_BIN:-}" "${VELSTRA_OLD_CTL:-}"; do
+    [ -x "$file" ] || { echo "error: missing ${file:-VELSTRA_OLD_BIN or VELSTRA_OLD_CTL}" >&2; exit 1; }
+  done
+  ns_add sw
+  nse sw ip link add br0 type bridge
+  nse sw ip link set br0 up
+  machine node 10
+  machine ops 20
+  guests
+  node_keeper
+  mkdir -p "$RAFT_DIRS"/{1,2,3}
+  controllers_one_by_one || return
+
+  section "upgrade — 2. the agent"
+  old_agent_restarts "between the controllers and its own replacement"
+  replaced "the new agent with --guest-prefix" new_agent_begin --guest-prefix tap-
   hold "each controller restarts once more" 5 eval 'upgrade 1; sleep 3; upgrade 2; sleep 3; upgrade 3'
-  agent_stop
+  hold "the new agent restarts" 4 agent_again TERM 1 --iface eth0 --guest-prefix tap- "${OTHERS[@]}"
+
+  section "upgrade — back to the earlier agent"
+  agent_end TERM
+  if on_node "$VELSTRA_OLD_BIN" run --guest-prefix tap- --iface eth0 >/dev/null 2>&1; then
+    bad "it knows the new options"
+  elif refused; then
+    ok "it does not start with the new options, and the filters stay"
+  else
+    bad "the filters are gone although no agent started"
+  fi
+  new_agent_begin --guest-prefix tap-
+  wait_for 30 live || bad "the new agent does not start again"
+  replaced "the earlier agent" old_agent_begin
+  # As at the first start of this version: it knows no guests yet.
+  find "$STATE" -type f -delete
+  replaced "the new agent without --guest-prefix" new_agent_begin
+  agent_end TERM
 }
 
 main "$@"
