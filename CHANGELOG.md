@@ -94,7 +94,9 @@
   traffic, those with `drop_icmp` to ICMP, members of such a group on one host
   need a rule to reach each other, and a guest that is a router or DHCP server
   has to be marked. A transfer on which a guest only receives while its agent is
-  replaced can stall. Controllers and agents both need the upgrade.
+  replaced can stall. A VLAN trunk or QinQ carried over the overlay loses its IP
+  frames at a port that can refuse something. Controllers and agents both need
+  the upgrade.
 
 - ICMP errors about a guest's own packets, and answers to its DHCP requests,
   pass an inbound default drop, so path MTU discovery and address renewal work
