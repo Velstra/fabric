@@ -118,8 +118,10 @@ scenario_reconcile() {
 
   # The tenant NIC. A tap rather than a veth: it is what a VM gets, and the
   # agent attaches its firewall to whatever the config names.
-  nse host ip tuntap add dev "$TAP" mode tap
-  nse host ip link set "$TAP" up
+  if ! nse host ip tuntap add dev "$TAP" mode tap || ! nse host ip link set "$TAP" up; then
+    bad "cannot create a tap (is there a /dev/net/tun?)"
+    return
+  fi
 
   controller_start host || { bad "controller start"; return; }
   ok "controller up"

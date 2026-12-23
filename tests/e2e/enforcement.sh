@@ -76,24 +76,21 @@ build_networks() {
 }
 
 # Close the guest on the node, whatever the fabric says.
+# It replaces all the node has, so it names the network of the others as well.
 quarantine() { # "controllers that may lead"
-  cat >"$WORKDIR/quarantine.toml" <<TOML
-[[policy]]
-id = 7
-default_action = "drop"
-drop_icmp = true
-[[policy]]
-id = 8
-[[interface]]
-name = "tap-refused"
-policy = 7
-[[interface]]
-name = "tap-allowed"
-policy = 8
-[[interface]]
-name = "tap-base"
-policy = 8
-TOML
+  local name octet
+  {
+    printf '[[policy]]\nid = 7\ndefault_action = "drop"\ndrop_icmp = true\n[[policy]]\nid = 8\n'
+    printf '[[interface]]\nname = "tap-refused"\npolicy = 7\nvni = %s\n' "$CLOSED"
+    printf '[overlay]\nlocal_vtep = "10.99.0.10"\nunderlay_iface = "eth0"\n'
+    for name in base:10 allowed:11; do
+      octet=${name#*:} name=${name%:*}
+      printf '[[interface]]\nname = "tap-%s"\npolicy = 8\nvni = %s\nbind_mac = "%s"\n' \
+        "$name" "$OPEN" "$(mac_of "$name")"
+      printf '[[neighbor]]\nvni = %s\nip = "192.168.101.%s"\nmac = "%s"\n' \
+        "$OPEN" "$octet" "$(mac_of "$name")"
+    done
+  } >"$WORKDIR/quarantine.toml"
   on_leader admin "$1" set --node n1 --file "$WORKDIR/quarantine.toml" >/dev/null
 }
 
@@ -121,7 +118,7 @@ wait_for() { # seconds command...
 # Both kinds of packets, 100 a second, while something happens.
 FROM=allowed TO=192.168.101.10 # the allowed ones
 hold() { # what seconds command...
-  local what=$1 seconds=$2 refused_pid probe_pid allowed_pid passed lost
+  local what=$1 seconds=$2 refused_pid probe_pid allowed_pid passed lost sent last after
   shift 2
   ip netns exec refused ping -i 0.01 192.168.100.1 >"$WORKDIR/refused.txt" 2>&1 &
   refused_pid=$!
@@ -132,13 +129,21 @@ hold() { # what seconds command...
   sleep 0.5
   "$@"
   sleep "$seconds"
-  kill -TERM "$refused_pid" "$probe_pid" "$allowed_pid" 2>/dev/null
+  kill -TERM "$refused_pid" "$probe_pid" 2>/dev/null
+  kill -INT "$allowed_pid" 2>/dev/null # it says how many it has sent
   wait "$refused_pid" "$probe_pid" "$allowed_pid" 2>/dev/null
   passed=$(grep -c 'icmp_seq=.*time=' "$WORKDIR/refused.txt")
   lost=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*/\1/p' "$WORKDIR/allowed.txt" \
     | awk 'NR == 1 { first = $1 } { last = $1 } END { print NR ? last - first + 1 - NR : 999999 }')
+  # Those after the last answer. A few are still on their way.
+  sent=$(sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' "$WORKDIR/allowed.txt")
+  last=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*time=.*/\1/p' "$WORKDIR/allowed.txt" | tail -1)
+  after=$((${sent:-999999} - ${last:-0}))
+  [ "$after" -le 20 ] || lost=$((lost + after))
   passed=$((passed + $(awk '{ n += $3 } END { print NR == 4 ? n : 999999 }' "$WORKDIR/probe.txt")))
-  if [ "$passed" = 0 ] && [ -n "${MAY_LOSE:-}" ]; then
+  if [ "$passed" = 0 ] && [ "${MAY_LOSE:-}" = all ]; then
+    ok "$what: the policy held (guests may lose their network here)"
+  elif [ "$passed" = 0 ] && [ -n "${MAY_LOSE:-}" ] && [ "$after" -le 20 ]; then
     ok "$what: the policy held ($lost allowed packets were lost)"
   elif [ "$passed" = 0 ] && [ "$lost" = 0 ]; then
     ok "$what: the policy held and running guests lost nothing"
@@ -147,5 +152,8 @@ hold() { # what seconds command...
     grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
   fi
 }
-# The same when packets may be lost: an update closes the node for a moment.
-hold_policy() { MAY_LOSE=1 hold "$@"; }
+# The same when packets may be lost: an update closes the node for a moment. At
+# the end the allowed ones have to arrive again.
+hold_policy() { MAY_LOSE=some hold "$@"; }
+# The same when all guests are closed, or some end up so.
+hold_closed() { MAY_LOSE=all hold "$@"; }
