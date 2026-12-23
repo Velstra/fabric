@@ -1161,6 +1161,13 @@ fn port_number(ifindex: u32) -> u32 {
     unsafe { PORT_NUMBERS.get(&ifindex) }.map_or(0, |port| port.number)
 }
 
+/// Whether these port flags hold a guest to the addresses it was given, in
+/// either family. What cannot be read for an address then does not pass.
+#[inline(always)]
+fn guest_bound(flags: u8) -> bool {
+    flags & PORT_GUEST != 0 && flags & (PORT_ENFORCE_V4 | PORT_ENFORCE_V6) != 0
+}
+
 /// Whether these port flags hold a guest to the IPv6 addresses it was given.
 #[inline(always)]
 fn guest_bound_v6(flags: u8) -> bool {
@@ -1201,27 +1208,42 @@ fn guest_lists_source_v6(ifindex: u32, policy_id: PolicyId, hdr: &[u8; 40]) -> b
 
 /// Whether a frame that is not IP by its type field may pass a guest port whose
 /// policy can refuse something: link control, looked for behind up to two VLAN
-/// tags. IP behind a tag is not: the rules were not asked about it, and the
+/// tags. IP and ARP behind a tag are not: nothing was asked about them, and the
 /// guest can take the tag off. Used in both directions and on every path.
 #[inline(never)]
 fn guest_frame_passes(data: usize, end: usize, type_or_len: u16) -> bool {
-    let mut kind = type_or_len;
+    let kind = behind_tags(data, end, type_or_len);
+    if kind == type_or_len && kind <= velstra_common::IEEE_8023_MAX_LENGTH {
+        return unparsed_frame_passes(data, end, kind);
+    }
+    // ARP is link control only where its claim can be checked: a host takes a
+    // frame in VLAN 0 as an untagged one.
+    ethertype_is_link_control(kind) && (kind == type_or_len || kind != ETHERTYPE_ARP)
+}
+
+/// The type of a frame behind up to two VLAN tags; a tag's own type if there
+/// are more, or if the frame ends first.
+#[inline(always)]
+fn behind_tags(data: usize, end: usize, ether_type: u16) -> u16 {
+    let mut kind = ether_type;
     let mut at = EthHdr::LEN;
     for _ in 0..2 {
-        if !matches!(kind, 0x8100 | 0x88a8 | 0x9100) {
+        if !is_vlan_tag(kind) {
             break;
         }
         let head = conntrack::read_head4(data, end, at);
         if head == u64::MAX {
-            return false;
+            break;
         }
         kind = ((head >> 16) as u16).swap_bytes();
         at += 4;
     }
-    if at == EthHdr::LEN && kind <= velstra_common::IEEE_8023_MAX_LENGTH {
-        return unparsed_frame_passes(data, end, kind);
-    }
-    ethertype_is_link_control(kind)
+    kind
+}
+
+#[inline(always)]
+fn is_vlan_tag(ether_type: u16) -> bool {
+    matches!(ether_type, 0x8100 | 0x88a8 | 0x9100)
 }
 
 /// XDP devmap delivery does not traverse the destination tap's TC egress
@@ -3747,6 +3769,32 @@ fn port_identity_ok(ctx: &XdpContext) -> bool {
         return false;
     }
     let ether_type = u16::from_be(unsafe { (*eth).ether_type });
+    // Neither a tag nor an LLC header may hide an address from the checks below.
+    // The receiver can take them off, and for VLAN 0 it always does.
+    if flags & PORT_GUEST != 0
+        && (is_vlan_tag(ether_type) || ether_type <= velstra_common::IEEE_8023_MAX_LENGTH)
+    {
+        if !guest_bound(flags) {
+            return true;
+        }
+        let (data, end) = (ctx.data(), ctx.data_end());
+        let kind = behind_tags(data, end, ether_type);
+        if kind <= velstra_common::IEEE_8023_MAX_LENGTH {
+            return kind == ether_type && unparsed_frame_passes(data, end, kind);
+        }
+        return !is_vlan_tag(kind)
+            && !matches!(kind, ETHERTYPE_IPV4 | ETHERTYPE_IPV6 | ETHERTYPE_ARP);
+    }
+    // What an ARP message says about its sender's hardware address counts, not
+    // the frame's source.
+    if ether_type == ETHERTYPE_ARP
+        && flags & PORT_GUEST != 0
+        && flags & PORT_ENFORCE_MAC != 0
+        && !unsafe { ptr_at::<[u8; 6]>(ctx, EthHdr::LEN + 8) }
+            .is_ok_and(|sender| unsafe { *sender } == bound.mac)
+    {
+        return false;
+    }
 
     // IPv6, and it was not enforced at all until now. `PORT_ENFORCE_V6` was
     // computed by the control plane, written into the binding, imported here —
@@ -5172,7 +5220,8 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     let meta = PacketMeta::new([0; 4], [0; 4], proto, src_port, dst_port, payload_len);
 
     let ifindex = ctx.ingress_ifindex() as u32;
-    if !judged && port_flags(ifindex) & PORT_POLICED != 0 {
+    let port = port_flags(ifindex);
+    if !judged && (port & PORT_POLICED != 0 || guest_bound(port)) {
         bump(Counter::DroppedDefault);
         return Ok(xdp_action::XDP_DROP);
     }
