@@ -106,6 +106,15 @@
   behind. Policies written before the table was full kept the entry, and nothing
   lifted it.
 
+- A stateful zone that tracks a connection because it left through one of the
+  zone's interfaces admits its answers only. Packets of the side that opened it
+  are judged by the rules when they come in through an interface of the zone.
+- All ingress hooks are attached before the first egress hook, at the agent's
+  start and when interfaces are reconciled.
+- An interface that a configuration adds has its hooks when the configuration
+  comes into force, not only at the next look at the host's interfaces, up to
+  two seconds later.
+
 ## [0.6.0] — 2026-12-17
 
 ### Fixed

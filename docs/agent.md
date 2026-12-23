@@ -35,6 +35,12 @@ stateDiagram-v2
   Restoring --> HeldClosed: restore failed
 ```
 
+### What a tracked connection admits
+
+A stateful zone tracks a connection when a packet of it comes in and the rules admit it, or when one leaves through an interface of the zone. In the first case both directions pass from then on. In the second case only the answers do: a packet of the side that opened the connection, coming in through an interface of the zone, is judged by the rules like a new one. If they admit it, both directions pass.
+
+Tracked connections that a high-availability peer sent, or that an older agent left behind, admit both directions.
+
 ### Connections a narrower policy refuses
 
 A stateful zone admits a connection by its rules once, on the opening packet, and every later packet by the tracked connection. After a replacement is published, by a `reload` on the query socket, a controller update or a FlowSpec change, the agent re-judges each tracked IPv4 connection against the old and the new rules. It ends a connection whose opening packet the old policy admitted and the new one refuses, provided the route back to its initiator leaves through an interface of the zone that tracks it. Every other connection keeps running. `reload-reset` still ends all of them.
