@@ -63,14 +63,22 @@ _no_offload() {
   have ethtool && nse "$ns" ethtool -K "$dev" tx off rx off >/dev/null 2>&1 || true
 }
 
-# Create a veth pair with one end in each of two namespaces and assign IPv4s.
+# An IPv6 address without `nodad` cannot send for its first seconds.
+add_address() { # ns dev cidr
+  case "$3" in
+    *:*) add6 "$@" ;;
+    *) nse "$1" ip addr add "$3" dev "$2" ;;
+  esac
+}
+
+# Create a veth pair with one end in each of two namespaces and assign addresses.
 # Pass "-" as a cidr to leave that end address-less (e.g. a bridge-side tap).
 #   veth_pair ns1 dev1 cidr1  ns2 dev2 cidr2
 veth_pair() {
   local ns1=$1 dev1=$2 ip1=$3 ns2=$4 dev2=$5 ip2=$6
   ip link add "$dev1" netns "$ns1" type veth peer name "$dev2" netns "$ns2"
-  [ "$ip1" != "-" ] && nse "$ns1" ip addr add "$ip1" dev "$dev1"
-  [ "$ip2" != "-" ] && nse "$ns2" ip addr add "$ip2" dev "$dev2"
+  [ "$ip1" != "-" ] && add_address "$ns1" "$dev1" "$ip1"
+  [ "$ip2" != "-" ] && add_address "$ns2" "$dev2" "$ip2"
   nse "$ns1" ip link set "$dev1" up
   nse "$ns2" ip link set "$dev2" up
   _no_offload "$ns1" "$dev1"
