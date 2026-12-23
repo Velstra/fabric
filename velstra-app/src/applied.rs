@@ -50,11 +50,25 @@ struct Header {
 pub struct Store {
     dir: PathBuf,
     node: String,
-    written_guests: Option<BTreeSet<String>>,
-    written: Vec<u8>,
-    /// What should be there instead of `written`.
-    unwritten: Option<Vec<u8>>,
+    guests: Content<BTreeSet<String>>,
+    config: Content<Vec<u8>>,
     problem: Option<String>,
+}
+
+/// The content of a file: what this process has written, and what should be there
+/// instead.
+struct Content<T> {
+    written: Option<T>,
+    unwritten: Option<T>,
+}
+
+impl<T> Default for Content<T> {
+    fn default() -> Self {
+        Self {
+            written: None,
+            unwritten: None,
+        }
+    }
 }
 
 impl Store {
@@ -62,9 +76,8 @@ impl Store {
         Self {
             dir: dir.to_owned(),
             node: node.to_owned(),
-            written_guests: None,
-            written: Vec::new(),
-            unwritten: None,
+            guests: Content::default(),
+            config: Content::default(),
             problem: None,
         }
     }
@@ -107,39 +120,58 @@ impl Store {
     /// a reboot it might open what the present one closes. [`Self::retry`] tries
     /// again.
     pub fn save(&mut self, config: &NodeConfig, guests: &BTreeSet<String>) -> Result<()> {
-        if self.written_guests.as_ref() != Some(guests) {
-            self.replace(GUESTS, &serde_json::to_vec(guests)?)?;
-            self.written_guests = Some(guests.clone());
+        if self.guests.written.as_ref() != Some(guests) {
+            self.guests.unwritten = Some(guests.clone());
         }
         let bytes = encode(&self.node, config)?;
-        if bytes == self.written {
-            self.unwritten = None;
-            return Ok(());
-        }
-        self.unwritten = Some(bytes);
+        self.config.unwritten = (self.config.written.as_ref() != Some(&bytes)).then_some(bytes);
         self.retry()
     }
 
     /// Write what could not be written, if there is anything.
     pub fn retry(&mut self) -> Result<()> {
-        let Some(bytes) = self.unwritten.take() else {
+        let guests = self.save_guests();
+        let config = self.save_config();
+        let problems = [&config, &guests].map(|saved| saved.as_ref().err());
+        let problems = problems.into_iter().flatten().map(|(problem, _)| problem);
+        let problems = problems.cloned().collect::<Vec<_>>().join(". ");
+        self.problem = Some(problems).filter(|problems| !problems.is_empty());
+        config.and(guests).map_err(|(_, error)| error)
+    }
+
+    fn save_guests(&mut self) -> Result<(), (String, anyhow::Error)> {
+        let Some(guests) = &self.guests.unwritten else {
             return Ok(());
         };
-        let Err(error) = self.replace(CONFIG, &bytes) else {
-            (self.written, self.problem) = (bytes, None);
+        let written = serde_json::to_vec(guests)
+            .map_err(Into::into)
+            .and_then(|bytes| self.replace(GUESTS, &bytes));
+        if let Err(error) = written {
+            let problem = "The names of new guests' ports are not on disk";
+            return Err((problem.into(), error));
+        }
+        self.guests.written = self.guests.unwritten.take();
+        Ok(())
+    }
+
+    fn save_config(&mut self) -> Result<(), (String, anyhow::Error)> {
+        let Some(bytes) = &self.config.unwritten else {
             return Ok(());
         };
-        self.unwritten = Some(bytes);
-        self.written.clear();
-        self.problem = Some(match self.remove() {
+        let Err(error) = self.replace(CONFIG, bytes) else {
+            self.config.written = self.config.unwritten.take();
+            return Ok(());
+        };
+        self.config.written = None;
+        let problem = match self.remove() {
             Ok(_) => "The configuration is not on disk: after a reboot this node waits for a \
                       controller"
                 .into(),
             Err(error) => {
                 format!("An older configuration would be applied after a reboot: {error:#}")
             }
-        });
-        Err(error)
+        };
+        Err((problem, error))
     }
 
     /// What an operator should know, if anything.
@@ -361,18 +393,25 @@ mod tests {
         // Not even root can create a file of that name now.
         let blocker = dir.0.join(format!("{CONFIG}.new"));
         std::fs::create_dir(&blocker).unwrap();
-        store.save(&config(5), &guests()).unwrap_err();
+        let other_blocker = dir.0.join(format!("{GUESTS}.new"));
+        std::fs::create_dir(&other_blocker).unwrap();
+        let more = BTreeSet::from(["tap-a".to_string(), "tap-b".to_string()]);
+        store.save(&config(5), &more).unwrap_err();
         assert!(store.problem().unwrap().contains("not on disk"));
         let applied = dir.load();
         assert_eq!((applied.config, applied.guests), (None, guests()));
         store.retry().unwrap_err();
         std::fs::remove_dir(&blocker).unwrap();
+        store.retry().unwrap_err();
+        assert_eq!(dir.load().config, Some(config(5)));
+        assert!(store.problem().unwrap().contains("guests"));
+        std::fs::remove_dir(&other_blocker).unwrap();
         store.retry().unwrap();
         assert_eq!(store.problem(), None);
-        assert_eq!(dir.load().config, Some(config(5)));
+        assert_eq!(dir.load().guests, more);
         // One that is on disk again needs no file.
         std::fs::create_dir(&blocker).unwrap();
-        store.save(&config(5), &guests()).unwrap();
+        store.save(&config(5), &more).unwrap();
     }
 
     #[test]
