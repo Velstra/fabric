@@ -487,16 +487,38 @@ pub(super) fn ct_dhcp_answer(key: &FirewallKey, port: u32) -> bool {
         (*scratch).key = *key;
         &mut (*scratch).key
     };
+    let [a, b, c, d] = super::port_number(port).to_ne_bytes();
     if v6 {
-        asked.src = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
+        asked.src = [0xff, 2, 0, 0, a, b, c, d, 0, 0, 0, 0, 0, 1, 0, 2];
         return ct_wanted(asked, port);
     }
-    asked.src = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    asked.src = [255, 255, 255, 255, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0];
     if ct_wanted(asked, port) {
         return true;
     }
     asked.dst = [0; 16];
     ct_wanted(asked, port)
+}
+
+/// Give a guest's DHCP request an entry of its own. Every guest without an
+/// address sends the same one, `0.0.0.0` to `255.255.255.255`, so in a shared
+/// entry the guest that asked last would take the answers from all others of its
+/// policy. The port's number goes where both destination addresses are zero;
+/// [`ct_dhcp_answer`] looks there.
+#[inline(never)]
+fn own_dhcp_request(key: &mut FirewallKey, port: u32) {
+    if key.proto != ip_proto::UDP
+        || !matches!((key.src_port, key.dst_port), (68, 67) | (546, 547))
+        || !matches!(key.dst[0], 255)
+        || !super::guest_port(port)
+    {
+        return;
+    }
+    let [a, b, c, d] = super::port_number(port).to_ne_bytes();
+    key.dst[4] = a;
+    key.dst[5] = b;
+    key.dst[6] = c;
+    key.dst[7] = d;
 }
 
 /// Preserve an admitted WAN-initiated connection's routed response. This reads
@@ -564,6 +586,9 @@ pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8, port: u32) -> StatePu
 #[inline(always)]
 unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> StatePublication {
     // The callers own this CPU's scratch slot and initialize its key first.
+    if port != 0 {
+        own_dhcp_request(unsafe { &mut (*scratch).key }, port);
+    }
     let now = unsafe { bpf_ktime_get_ns() };
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
