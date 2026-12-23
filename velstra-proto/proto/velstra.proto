@@ -27,7 +27,7 @@ service VelstraControl {
 service VelstraAdmin {
   // Set (or replace) a node's config. Takes precedence over its file until
   // deleted.
-  rpc SetConfig(SetConfigRequest) returns (Ack);
+  rpc SetConfig(SetConfigRequest) returns (SetConfigResponse);
 
   // Drop a runtime override, reverting the node to its file (or the default).
   rpc DeleteConfig(NodeRequest) returns (Ack);
@@ -499,6 +499,13 @@ message SetConfigRequest {
   NodeConfig config = 2;
 }
 
+message SetConfigResponse {
+  bool ok = 1;
+  // What the node loses by it, because the config replaces all it had. Empty if
+  // nothing.
+  string warning = 2;
+}
+
 message ListNodesRequest {}
 
 message ListNodesResponse {
@@ -511,7 +518,8 @@ message NodeSummary {
   uint64 version = 2;
   bool from_admin = 3;  // true if a runtime override is active for this node
   string source = 4;    // which layer it came from: admin / derived / file / default
-  string problem = 5;   // why the node's file is not in force; empty if it is
+  string problem = 5;   // why the node's file is not in force, or what the override
+                        // leaves out; empty if nothing is wrong
 }
 
 // Identifies the calling node.

@@ -76,24 +76,21 @@ build_networks() {
 }
 
 # Close the guest on the node, whatever the fabric says.
+# It replaces all the node has, so it names the network of the others as well.
 quarantine() { # "controllers that may lead"
-  cat >"$WORKDIR/quarantine.toml" <<TOML
-[[policy]]
-id = 7
-default_action = "drop"
-drop_icmp = true
-[[policy]]
-id = 8
-[[interface]]
-name = "tap-refused"
-policy = 7
-[[interface]]
-name = "tap-allowed"
-policy = 8
-[[interface]]
-name = "tap-base"
-policy = 8
-TOML
+  local name octet
+  {
+    printf '[[policy]]\nid = 7\ndefault_action = "drop"\ndrop_icmp = true\n[[policy]]\nid = 8\n'
+    printf '[[interface]]\nname = "tap-refused"\npolicy = 7\nvni = %s\n' "$CLOSED"
+    printf '[overlay]\nlocal_vtep = "10.99.0.10"\nunderlay_iface = "eth0"\n'
+    for name in base:10 allowed:11; do
+      octet=${name#*:} name=${name%:*}
+      printf '[[interface]]\nname = "tap-%s"\npolicy = 8\nvni = %s\nbind_mac = "%s"\n' \
+        "$name" "$OPEN" "$(mac_of "$name")"
+      printf '[[neighbor]]\nvni = %s\nip = "192.168.101.%s"\nmac = "%s"\n' \
+        "$OPEN" "$octet" "$(mac_of "$name")"
+    done
+  } >"$WORKDIR/quarantine.toml"
   on_leader admin "$1" set --node n1 --file "$WORKDIR/quarantine.toml" >/dev/null
 }
 

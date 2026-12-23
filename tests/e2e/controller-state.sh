@@ -139,10 +139,11 @@ cluster() {
   after=$(last_entry 1)
   [ "$after" -gt "$before" ] || bad "it has not: $after entries after $before"
   hold_policy "an operator makes agents accept it before it is complete" 8 adopt
-  if connected; then
-    bad "a guest's port is open although the fabric does not know it"
-  else
+  # An agent without a controller asks again only every few seconds.
+  if wait_for 10 disconnected; then
     ok "ports that the fabric does not know yet are closed"
+  else
+    bad "a guest's port is open although the fabric does not know it"
   fi
   build_networks
   if wait_for 20 answered && wait_for 10 connected; then
@@ -172,17 +173,25 @@ last_entry() {
 
 # An operator closes a guest on one node, whatever the fabric says.
 overrides() {
-  local id leader=""
+  local id leader="" warning
   closed_network false
   wait_for 20 answered || { bad "the group stays closed"; return; }
+  printf '[[interface]]\nname = "tap-refused"\npolicy = 0\n' >"$WORKDIR/short.toml"
+  warning=$(on_leader admin "1 2 3" set --node n1 --file "$WORKDIR/short.toml" 2>&1)
+  if [[ $warning == *tap-allowed*tap-base*tap-refused* ]]; then
+    ok "an override that cuts guests off says so"
+  else
+    bad "an override cuts guests off without a word: $warning"
+  fi
   quarantine "1 2 3"
   wait_for 10 refused || { bad "the override is not in force"; return; }
   for id in 1 2 3; do
     nse ops "$CTL" admin --endpoint "$(admin "$id")" list | grep -q "leader $id," && leader=$id
   done
-  hold_policy "the controller that took an override dies" 15 controller_kill "$leader"
+  wait_for 10 connected || bad "an override with the networks cuts a guest off"
+  hold "the controller that took an override dies" 15 controller_kill "$leader"
   controller_start "$leader"
-  hold_policy "all three restart with an override" 12 restart_all
+  hold "all three restart with an override" 12 restart_all
   on_leader admin "1 2 3" delete --node n1 >/dev/null
   if wait_for 20 answered; then
     ok "without the override the fabric's policy is back"
@@ -192,6 +201,7 @@ overrides() {
   closed_network true
   wait_for 20 refused || bad "the network was not tightened again"
 }
+disconnected() { ! connected; }
 adopt() { write_on "1 2 3" adopt-restored-state >/dev/null; }
 controllers_answer() { nse ops "$CTL" orch --endpoint "$(admin 1)" list-ports >/dev/null 2>&1; }
 
@@ -219,6 +229,7 @@ name = "tap-routed"
 policy = 8
 TOML
 }
+unnamed_is_closed() { ! nse routed ping -c1 -W1 192.168.102.10 >/dev/null; }
 without_interfaces() { echo 'log = true' >"$WORKDIR/nodes/n1.toml"; }
 cut_off() { truncate -s 60 "$WORKDIR/nodes/n1.toml"; }
 typo() { echo 'default_action = oops' >"$WORKDIR/nodes/n1.toml"; }
@@ -240,7 +251,12 @@ files() {
   valid_file
   files_controller
   agent_waiting_start --controller http://10.99.0.4:50051
-  wait_for 20 live || { bad "agent start"; return; }
+  if ! wait_for 20 live; then
+    bad "agent start"
+    grep '^\[\|^Error' "$LAST_LOG" | tail -6 | sed 's/^/       /'
+    tail -6 "$WORKDIR/files.log" | sed 's/^/       /'
+    return
+  fi
   wait_for 10 refused || { bad "the file's policy is not in force"; return; }
   hold "an error in the node's file" 5 typo
   valid_file
@@ -251,10 +267,10 @@ files() {
   hold "the controller restarts before its directory is there" 8 restart_without_directory
   mv "$WORKDIR/unmounted" "$WORKDIR/nodes"
   hold_policy "the file names no interface" 8 without_interfaces
-  if nse routed ping -c1 -W1 192.168.102.10 >/dev/null; then
-    bad "a port that the file no longer names is open"
-  else
+  if wait_for 10 unnamed_is_closed; then
     ok "a port that the file no longer names is closed"
+  else
+    bad "a port that the file no longer names is open"
   fi
   valid_file pass
   if wait_for 25 answered; then

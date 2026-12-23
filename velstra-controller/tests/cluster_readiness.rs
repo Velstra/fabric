@@ -205,21 +205,18 @@ async fn add_host(channel: Channel) -> Result<(), Status> {
 async fn set_override(channel: Channel, config: Option<NodeConfig>) -> Result<(), Status> {
     let (node_id, mut client) = ("h1".to_string(), VelstraAdminClient::new(channel));
     match config {
-        Some(_) => {
-            client
-                .set_config(SetConfigRequest { node_id, config })
-                .await
-        }
-        None => {
-            client
-                .delete_config(NodeRequest {
-                    node_id,
-                    ..Default::default()
-                })
-                .await
-        }
+        Some(_) => client
+            .set_config(SetConfigRequest { node_id, config })
+            .await
+            .map(drop),
+        None => client
+            .delete_config(NodeRequest {
+                node_id,
+                ..Default::default()
+            })
+            .await
+            .map(drop),
     }
-    .map(drop)
 }
 
 fn an_override() -> Option<NodeConfig> {

@@ -116,6 +116,7 @@ controllers_one_by_one() {
   else
     bad "no override while one controller is of the earlier version"
   fi
+  wait_for 10 connected || bad "the override cuts a guest off"
   hold_policy "the last controller" 20 upgrade 3
   if wait_for 20 all_have_one_id; then
     ok "the cluster got one ID once all controllers were replaced"

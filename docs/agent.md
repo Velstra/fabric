@@ -171,7 +171,16 @@ Its agent then gets an empty configuration. Once `admin list` shows a new versio
 
 A controller that has just started cannot know which files were there before. If an agent asks for a node that nothing names, the controller warns, and `admin list` shows the node.
 
-Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A configuration set with `admin set`, for example to close a guest at once, needs no copy. The cluster keeps it on every member until `admin delete`. Send both commands to the leader.
+Node files belong to one controller. In a cluster, copy them to every member: the leader compares them, and if the file of a node differs somewhere for more than 30 seconds, it warns and shows that in its `admin list`. A configuration set with `admin set` needs no copy. The cluster keeps it on every member until `admin delete`. Send both commands to the leader.
+
+`admin set` replaces everything the node has, and until `admin delete` no change of the fabric reaches the node. A file that names only the guest to be closed therefore cuts off all others: their ports close, or lose their network. `admin set` prints a warning with the ports concerned, and `admin list` shows it. To stop a single guest from sending, bind its port to a security group that drops by default. This replaces the group the port had, changes nothing for the others, and still holds after the guest has moved:
+
+```sh
+velstra-controller orch add-security-group --name quarantine --default-action drop --drop-icmp true
+velstra-controller orch bind-port --port <port> --group quarantine
+```
+
+The group's `egress_default_drop` also refuses what others send to the guest. It can be set only through the API.
 
 A controller without a cluster keeps these configurations in `overrides.toml` in its `--state-dir`, `/var/lib/velstra-controller` by default. It refuses `admin set` if it cannot write there, and does not start if it cannot use the file, because agents would then get the configuration that was replaced. That is so if the file is damaged, if a later version wrote it with settings this one does not know, or if everyone can write it. In a container, put the directory on a volume. A cluster does not read this file, so set the configurations again if you turn a single controller into one.
 

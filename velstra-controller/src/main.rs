@@ -69,8 +69,8 @@ use velstra_proto::{
     NodeSummary, PortAddrInfo, PortInfo, PortRule, Proto, ReleaseAddressRequest,
     ReleaseFloatingIpRequest, RemoveHostRequest, RemoveIpVrfRequest, RemoveLoadBalancerRequest,
     RemoveNetworkRequest, RemovePortRequest, RemoveSecurityGroupRequest, RemoveSubnetRequest,
-    SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, StatsReport, SubnetInfo, SubnetSpec,
-    UnbindPortAddressRequest,
+    SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, SetConfigResponse, StatsReport,
+    SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
     velstra_admin_client::VelstraAdminClient,
     velstra_admin_server::{VelstraAdmin, VelstraAdminServer},
     velstra_control_server::{VelstraControl, VelstraControlServer},
@@ -629,8 +629,17 @@ impl State {
                 "its file is not the same on controller {members:?}"
             ));
         }
+        if let Some(set) = self.overrides.get(node) {
+            return self.left_out(node, set);
+        }
         (self.unknown.contains(node) && !self.served.contains_key(node))
             .then(|| UNKNOWN_NODE.to_string())
+    }
+
+    /// What `node` would have without an override, and does not have with `set`.
+    fn left_out(&self, node: &str, set: &NodeConfig) -> Option<String> {
+        let beneath = (self.derived.get(node)).or_else(|| self.files.configs.get(node))?;
+        overrides::left_out(beneath, set)
     }
 
     fn summary(&self, node_id: &str) -> NodeSummary {
@@ -1251,7 +1260,7 @@ impl VelstraAdmin for AdminSvc {
     async fn set_config(
         &self,
         request: Request<SetConfigRequest>,
-    ) -> Result<Response<Ack>, Status> {
+    ) -> Result<Response<SetConfigResponse>, Status> {
         let caller = caller_of(&request);
         let req = request.into_inner();
         // A per-node config override is a write scoped to that node.
@@ -1272,8 +1281,15 @@ impl VelstraAdmin for AdminSvc {
             intentionally_empty: false,
             ..config
         };
+        let warning = {
+            let state = self.shared.state.read().await;
+            state.left_out(&req.node_id, &config).unwrap_or_default()
+        };
+        if !warning.is_empty() {
+            warn!("node {:?}: {warning}", req.node_id);
+        }
         self.shared.set_override(req.node_id, Some(config)).await?;
-        Ok(Response::new(Ack { ok: true }))
+        Ok(Response::new(SetConfigResponse { ok: true, warning }))
     }
 
     async fn delete_config(&self, request: Request<NodeRequest>) -> Result<Response<Ack>, Status> {
@@ -3091,6 +3107,9 @@ async fn admin(args: AdminArgs) -> Result<()> {
                 bail!("controller rejected the config");
             }
             println!("set config for node {node:?}");
+            if !ack.warning.is_empty() {
+                println!("warning: {}", ack.warning);
+            }
         }
         AdminAction::Delete { node } => {
             let ack = client
