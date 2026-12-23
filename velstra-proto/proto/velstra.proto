@@ -220,6 +220,10 @@ message CreatePortRequest {
   // Refused together with a different `policy`, and for an existing port that is
   // in another group. A controller up to 0.6.0 ignores this field.
   optional string security_group = 7;
+  // The guest routes or hands out addresses for its network: it may send router
+  // advertisements, redirects and DHCP answers. Sent for an existing port it
+  // marks that one; false leaves the port as it is.
+  bool router = 8;
 }
 
 message PortInfo {
@@ -233,6 +237,7 @@ message PortInfo {
   // ceiling that cannot be read back is a ceiling nobody can check is on — and
   // it was set through an RPC that did not exist until it was needed here.
   optional uint32 rate_limit_mbit = 7;
+  bool router = 8;
 }
 
 message RemovePortRequest {
@@ -873,8 +878,10 @@ message InterfaceAssignment {
   // `NodeConfig.ethernet_segments`). Absent = single-homed.
   optional string esi = 13;
   // A guest is behind this interface. An agent up to 0.6.0 ignores it, and the
-  // one below.
+  // two below.
   bool guest = 14;
+  // The guest may send router advertisements, redirects and DHCP answers.
+  bool router = 15;
   // The guest may use no IPv6 link-local address but the one its MAC gives.
   bool strict_link_local = 16;
 }

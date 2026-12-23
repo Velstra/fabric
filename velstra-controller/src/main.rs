@@ -329,6 +329,10 @@ enum OrchAction {
         /// which is right unless something above has already chosen one.
         #[arg(long)]
         mac: Option<String>,
+        /// The guest routes or hands out addresses for the network: let its
+        /// router advertisements, redirects and DHCP answers through.
+        #[arg(long)]
+        router: bool,
     },
     /// Remove a port by id.
     RemovePort {
@@ -1401,6 +1405,7 @@ fn port_record_to_info(p: velstra_raft::PortRecord) -> PortInfo {
         mac: p.mac,
         tap: p.tap,
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -1550,6 +1555,7 @@ fn port_to_info(p: &velstra_orchestrator::Port) -> PortInfo {
         mac: fmt_mac(p.mac),
         tap: p.tap.clone(),
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -1640,6 +1646,7 @@ impl VelstraOrchestrator for OrchestratorSvc {
                 ip: (!req.ip.is_empty()).then_some(req.ip),
                 policy,
                 mac: req.mac,
+                router: req.router,
             },
         )
         .await?;
@@ -2966,6 +2973,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
             policy,
             group,
             mac,
+            router,
         } => {
             let port = client
                 .create_port(CreatePortRequest {
@@ -2976,6 +2984,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     policy,
                     mac,
                     security_group: group,
+                    router,
                 })
                 .await?
                 .into_inner();
@@ -3495,6 +3504,7 @@ mod port_group_tests {
         let port = propose(
             &shared,
             TopoRequest::CreatePort {
+                router: false,
                 vni: 7,
                 host: "h1".into(),
                 tap: "tap0".into(),

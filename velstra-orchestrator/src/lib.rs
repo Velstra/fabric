@@ -369,6 +369,9 @@ pub struct Port {
     /// §8): a host or appliance bonded to several fabric hosts, each of which
     /// carries one port with the same ESI. `None` for a single-homed port.
     pub esi: Option<[u8; 10]>,
+    /// The guest routes or hands out addresses for its network, so its router
+    /// advertisements, redirects and DHCP answers reach its neighbours.
+    pub router: bool,
 }
 
 impl Port {
@@ -1214,6 +1217,8 @@ impl Topology {
             rate_limit_mbit: None,
             // Set afterwards by `attach_port_to_segment`, for the same reason.
             esi: None,
+            // Set afterwards by `mark_router`.
+            router: false,
         };
         self.ports.push(port.clone());
         Ok(port)
@@ -1238,6 +1243,18 @@ impl Topology {
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
         port.rate_limit_mbit = mbit.filter(|m| *m > 0);
+        Ok(port.clone())
+    }
+
+    /// Let the guest of a port act as its network's router or DHCP server.
+    /// Returns the port as it now stands.
+    pub fn mark_router(&mut self, id: &str) -> Result<Port> {
+        let port = self
+            .ports
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
+        port.router = true;
         Ok(port.clone())
     }
 
@@ -2021,6 +2038,7 @@ impl Topology {
                     // is added by whoever knows the EVPN state (the controller).
                     esi: port.esi.map(|e| velstra_config::fmt_esi(&e)),
                     guest: true,
+                    router: port.router,
                     strict_link_local: self
                         .networks
                         .get(&port.vni)
@@ -2460,6 +2478,8 @@ pub struct PortRec {
     /// restores every port single-homed, which is what it was.
     #[serde(default)]
     pub esi: Option<[u8; 10]>,
+    #[serde(default)]
+    pub router: bool,
 }
 
 impl Topology {
@@ -2507,6 +2527,7 @@ impl Topology {
                     tap: p.tap.clone(),
                     rate_limit_mbit: p.rate_limit_mbit,
                     esi: p.esi,
+                    router: p.router,
                 })
                 .collect(),
             security_groups: self
@@ -2671,6 +2692,7 @@ impl Topology {
                 tap: p.tap.clone(),
                 rate_limit_mbit: p.rate_limit_mbit,
                 esi: p.esi,
+                router: p.router,
             });
         }
         for g in &snap.security_groups {
@@ -2890,7 +2912,7 @@ mod tests {
     /// What only an operator can know about a guest reaches the interface and
     /// survives a snapshot.
     #[test]
-    fn strict_link_local_addresses_are_derived_and_survive_a_snapshot() {
+    fn a_router_and_strict_link_local_addresses_are_derived_and_survive_a_snapshot() {
         let mut t = Topology::new();
         t.add_host(host("h1", "10.0.0.1", 1)).unwrap();
         t.add_network(network(100, "blue", "192.168.50.0/24"))
@@ -2900,17 +2922,19 @@ mod tests {
             ..network(200, "red", "192.168.60.0/24")
         })
         .unwrap();
-        t.create_port(100, "h1", "tap0", None, None, None).unwrap();
+        let gateway = t.create_port(100, "h1", "tap0", None, None, None).unwrap();
         t.create_port(200, "h1", "tap1", None, None, None).unwrap();
+        assert!(t.mark_router(&gateway.id).unwrap().router);
+        assert!(t.mark_router("port-nope").is_err());
 
         for t in [Topology::from_snapshot(&t.to_snapshot()), t] {
             let derived: Vec<_> = t.derive("h1").unwrap().interfaces;
             let of = |name: &str| {
                 let i = derived.iter().find(|i| i.name == name).unwrap();
-                i.strict_link_local
+                (i.router, i.strict_link_local)
             };
-            assert_eq!(of("tap0"), false);
-            assert_eq!(of("tap1"), true);
+            assert_eq!(of("tap0"), (true, false));
+            assert_eq!(of("tap1"), (false, true));
         }
     }
 
@@ -4987,6 +5011,7 @@ mod tests {
         let mut snap = t.to_snapshot();
         // A remote port on a host that is no longer in the fabric.
         snap.ports.push(PortRec {
+            router: false,
             id: "port-100-192.168.50.99".to_string(),
             vni: 100,
             policy: None,

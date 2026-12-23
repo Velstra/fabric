@@ -546,6 +546,7 @@ struct PortJson {
     ip: String,
     mac: String,
     tap: String,
+    router: bool,
 }
 
 impl From<&Port> for PortJson {
@@ -558,6 +559,7 @@ impl From<&Port> for PortJson {
             ip: info.ip,
             mac: info.mac,
             tap: info.tap,
+            router: info.router,
         }
     }
 }
@@ -571,6 +573,7 @@ impl From<velstra_raft::PortRecord> for PortJson {
             ip: p.ip,
             mac: p.mac,
             tap: p.tap,
+            router: p.router,
         }
     }
 }
@@ -592,6 +595,9 @@ struct CreatePortReq {
     /// Absent derives it from the address.
     #[serde(default)]
     mac: Option<String>,
+    /// The guest may act as the network's router or DHCP server.
+    #[serde(default)]
+    router: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1413,6 +1419,7 @@ async fn create_port(
             ip: body.ip.filter(|s| !s.is_empty()),
             policy,
             mac: body.mac.filter(|s| !s.is_empty()),
+            router: body.router,
         },
         StatusCode::BAD_REQUEST,
     )

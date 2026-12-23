@@ -193,6 +193,9 @@ pub enum TopoRequest {
         /// that cannot restart.
         #[serde(default)]
         mac: Option<String>,
+        /// Mark the port as its network's router; `false` states nothing.
+        #[serde(default)]
+        router: bool,
     },
     RemovePort {
         id: String,
@@ -307,6 +310,8 @@ pub struct PortRecord {
     /// as it was before the decision it just made.
     #[serde(default)]
     pub rate_limit_mbit: Option<u32>,
+    #[serde(default)]
+    pub router: bool,
 }
 
 /// The result of applying a [`TopoRequest`].
@@ -516,6 +521,7 @@ fn port_record(p: &velstra_orchestrator::Port) -> PortRecord {
         mac: fmt_mac(p.mac),
         tap: p.tap.clone(),
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -550,6 +556,7 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
             ip,
             policy,
             mac,
+            router,
         } => {
             let ip = match ip {
                 Some(s) => Some(s.parse().map_err(|_| anyhow!("invalid ip {s:?}"))?),
@@ -559,7 +566,10 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
                 Some(s) => Some(parse_mac(s)?),
                 None => None,
             };
-            let p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            let mut p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            if *router {
+                p = topo.mark_router(&p.id)?;
+            }
             Ok(TopoResponse::ok_port(port_record(&p)))
         }
         TopoRequest::RemovePort { id } => {
@@ -1172,6 +1182,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1305,6 +1316,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1315,6 +1327,23 @@ mod tests {
         )
         .port
         .expect("create returns a port");
+        // Asked again with the mark, the same port is a router; asked again
+        // without it, it stays one.
+        for (mark, router) in [(false, false), (true, true), (false, true)] {
+            let again = apply(
+                &mut t,
+                &TopoRequest::CreatePort {
+                    router: mark,
+                    vni: 5000,
+                    host: "h1".into(),
+                    tap: "tapA".into(),
+                    ip: None,
+                    policy: None,
+                    mac: None,
+                },
+            );
+            assert_eq!(again.port.expect("the port").router, router);
+        }
         // A port is created without one: creating and deciding what it may send
         // are two decisions, and a create that carried both would make the
         // second unaskable on its own.
@@ -1416,6 +1445,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1634,6 +1664,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1734,6 +1765,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),

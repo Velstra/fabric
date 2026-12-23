@@ -301,6 +301,7 @@ mod tests {
         );
         let port = leader
             .propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -413,6 +414,7 @@ mod tests {
             .await
             .unwrap();
             node.propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),

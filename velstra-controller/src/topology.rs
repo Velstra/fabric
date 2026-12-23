@@ -256,6 +256,9 @@ struct PortFile {
     /// ESI on ports of several hosts makes them one multihomed attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     esi: Option<String>,
+    /// The guest routes or hands out addresses for its network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    router: bool,
 }
 
 /// Resolve a `[[load_balancer]]` block against the ports already built.
@@ -409,6 +412,9 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
         let created = topo.create_port(p.network, &p.host, &p.tap, ip, policy, mac)?;
         if let Some(group) = &p.security_group {
             topo.set_port_security_group(&created.id, Some(group))?;
+        }
+        if p.router {
+            topo.mark_router(&created.id)?;
         }
         if let Some(esi) = &p.esi {
             let esi = velstra_config::parse_esi(esi)
@@ -1281,6 +1287,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
                 },
                 security_group,
                 esi: p.esi.map(|e| velstra_config::fmt_esi(&e)),
+                router: p.router,
             }
         })
         .collect();
@@ -1503,7 +1510,7 @@ mod tests {
     "#;
 
     #[test]
-    fn a_strict_network_round_trips_through_the_file() {
+    fn a_router_port_and_a_strict_network_round_trip_through_the_file() {
         let text = r#"
             [[host]]
             id = "h1"
@@ -1519,13 +1526,14 @@ mod tests {
             network = 5000
             host = "h1"
             tap = "tap0"
+            router = true
         "#;
         let topo = build(&toml::from_str(text).unwrap()).unwrap();
         let saved = toml::to_string(&to_file(&topo)).unwrap();
         for topo in [&topo, &build(&toml::from_str(&saved).unwrap()).unwrap()] {
             let cfg = derive_configs(topo, None).unwrap();
             let port = &cfg["h1"].interfaces[0];
-            assert!(port.strict_link_local, "{saved}");
+            assert!(port.router && port.strict_link_local, "{saved}");
         }
     }
 

@@ -95,29 +95,30 @@ use velstra_common::{
     ARP_REPLY, ARP_REQUEST, Action, AliasSet, ArpEntry, ArpKey, Backend, CgnatLayout, ConfigFlags,
     Counter, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, FirewallKey, FirewallState, FloodSet,
     FlowKey, FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_PREPEND,
-    ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE, ICMPV6_NEIGHBOR_SOLICIT, IrbEndpoint, IrbRewrite,
-    LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS,
-    MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST,
-    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED,
-    PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY,
-    PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
-    PortNumber, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry,
-    SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac,
-    ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation,
-    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts,
-    SynFlow, SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS,
-    Verdict, admit_egress_icmp_error, admit_established_egress_reply, alias_flow, alias_index,
-    blocklist_refuses_egress, blocklist_refuses_ingress, build_encap, build_srv6_encap,
-    check_cookie, csum_replace_u32, decide, decide_egress, decode_vni, epoch_of,
-    ethertype_is_link_control, ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp,
-    icmp_checksum, icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused,
-    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, legacy_napt_seed, lpm_key_addr,
-    make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches, napt_claim,
-    napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
-    plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply, plan_nat, plan_server_ack,
-    plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst, select_backend, session_hash,
-    stateful_verdict, tcp_flags, translate_to_client, translate_to_server,
-    unaddressed_uplink_drops, v6_source_is_v4_mapped, write_encap, write_srv6_encap,
+    ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT,
+    ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite, LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES,
+    MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS, MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66,
+    OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST, PORT_ENFORCE_MAC, PORT_ENFORCE_V4,
+    PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER, PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY,
+    PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4,
+    PortAddr6, PortBinding, PortFwd, PortNumber, PortalClientKey, PortalGate, PortalSeenKey,
+    RateBucket, Rewrite, RouteEntry, SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey,
+    ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey,
+    ServiceValue, SourceValidation, Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint,
+    Srv6LocalSid, Srv6SidKey, StateFacts, SynFlow, SynProxyCfg, SynProxyKey, TcpSynth,
+    TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict, admit_egress_icmp_error,
+    admit_established_egress_reply, alias_flow, alias_index, blocklist_refuses_egress,
+    blocklist_refuses_ingress, build_encap, build_srv6_encap, check_cookie, csum_replace_u32,
+    decide, decide_egress, decode_vni, epoch_of, ethertype_is_link_control,
+    ethertype_passes_unfiltered, gate_admits_unauthenticated, icmp, icmp_checksum, icmp_type_probe,
+    icmpv6_link_control, ip_proto, ipv4_options_refused, ipv6_ext_len, ipv6_mss_ceiling,
+    is_ipv6_ext, is_overlay_dport, legacy_napt_seed, lpm_key_addr, make_cookie, masquerade_commit,
+    mss_clamp_csum_operands, napt_binding_matches, napt_claim, napt_find_existing, napt_port,
+    napt_seed, napt_slot, nat_lifetime, plan_arp_reply, plan_forward, plan_icmp_unreachable,
+    plan_irb, plan_na_reply, plan_nat, plan_server_ack, plan_server_syn, plan_srv6_irb,
+    plan_syn_ack, plan_tcp_rst, select_backend, session_hash, stateful_verdict, tcp_flags,
+    translate_to_client, translate_to_server, unaddressed_uplink_drops, v6_source_is_v4_mapped,
+    write_encap, write_srv6_encap,
 };
 
 /// Absolute CLOCK_BOOTTIME deadline, shared with the persistent TC guard. Zero
@@ -3938,6 +3939,13 @@ fn address_may_be_used(ingress_if: u32) -> bool {
 #[inline(never)]
 fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool {
     let flags = port_flags(ingress_if);
+    // Who routes for the network is the operator's decision, not a guest's.
+    if flags & (PORT_GUEST | PORT_ROUTER) == PORT_GUEST
+        && (probe == icmp_type_probe(ICMPV6_ROUTER_ADVERT)
+            || probe == icmp_type_probe(ICMPV6_REDIRECT))
+    {
+        return false;
+    }
     if !guest_bound_v6(flags) {
         return true;
     }
@@ -3968,6 +3976,14 @@ fn nd_claim_ok(ctx: &XdpContext, ingress_if: u32, off: usize, probe: u8) -> bool
         }
     }
     address_may_be_used(ingress_if)
+}
+
+/// Whether this is a DHCP server's answer from a guest that is not marked as a
+/// router: a guest must not hand out addresses to its neighbours.
+#[inline(never)]
+fn guest_serves_dhcp(ingress_if: u32, src_port: u16, dst_port: u16) -> bool {
+    matches!((src_port, dst_port), (67, 68) | (547, 546))
+        && port_flags(ingress_if) & (PORT_GUEST | PORT_ROUTER) == PORT_GUEST
 }
 
 /// Whether the gate lets a frame that is neither IP nor ARP go on: always,
@@ -4197,6 +4213,11 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
     let cfg = unsafe { CONFIG.get(&policy_id) }
         .copied()
         .unwrap_or(GlobalConfig::DEFAULT);
+
+    if proto == ip_proto::UDP && guest_serves_dhcp(ifindex, src_port, dst_port) {
+        bump(Counter::DroppedNotYours);
+        return Ok(xdp_action::XDP_DROP);
+    }
 
     // --- Source validation (uRPF, RFC 3704) ---------------------------------
     // Runs ahead of every other verdict: a packet whose source cannot be the
@@ -5257,6 +5278,10 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     let port = port_flags(ifindex);
     if !judged && (port & PORT_POLICED != 0 || guest_bound(port)) {
         bump(Counter::DroppedDefault);
+        return Ok(xdp_action::XDP_DROP);
+    }
+    if proto == ip_proto::UDP && guest_serves_dhcp(ifindex, src_port, dst_port) {
+        bump(Counter::DroppedNotYours);
         return Ok(xdp_action::XDP_DROP);
     }
     // --- Per-policy firewall lookups (same policy space as IPv4) -------------

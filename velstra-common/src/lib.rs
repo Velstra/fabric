@@ -111,20 +111,21 @@ pub use mss::{ipv6_mss_ceiling, mss_clamp_csum_operands};
 pub use npt::{Npt66, npt66_rewrite, oc_add};
 pub use overlay::{
     ARP_REPLY, ARP_REQUEST, ArpEntry, ArpKey, ArpReply, ETHERTYPE_ARP, Encap, FloodSet,
-    GENEVE_PORT, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, IrbEndpoint, IrbRewrite,
-    LocalMac, LocalMacKey, MAX_FLOOD_VTEPS, MacFdbKey, ND_NA_MSG_LEN, NaReply, NdKey,
-    OVERLAY_OUTER_LEN, OverlayConfig, TunnelEndpoint, TunnelKey, VXLAN_PORT, build_encap,
-    decode_vni, encap_kind, icmpv6_checksum, is_overlay_dport, overlay_src_port, plan_arp_reply,
-    plan_irb, plan_na_reply, write_encap,
+    GENEVE_PORT, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT,
+    ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite, LocalMac, LocalMacKey, MAX_FLOOD_VTEPS,
+    MacFdbKey, ND_NA_MSG_LEN, NaReply, NdKey, OVERLAY_OUTER_LEN, OverlayConfig, TunnelEndpoint,
+    TunnelKey, VXLAN_PORT, build_encap, decode_vni, encap_kind, icmpv6_checksum, is_overlay_dport,
+    overlay_src_port, plan_arp_reply, plan_irb, plan_na_reply, write_encap,
 };
 pub use packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_ENFORCE_MAC,
-    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_STRICT_LINK_LOCAL, PacketMeta,
-    PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey, PortNumber, RawFraming, ScopedAddr,
-    ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey,
-    ScopedSrcPortKey6, ethertype_is_link_control, ethertype_passes_unfiltered, icmp_reply_probe,
-    icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
-    llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
+    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER,
+    PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey,
+    PortNumber, RawFraming, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6,
+    ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_is_link_control,
+    ethertype_passes_unfiltered, icmp_reply_probe, icmp_type_key, icmp_type_probe, ip_proto,
+    ipv4_options_refused, ipv6_ext_len, is_ipv6_ext, llc_passes_unfiltered, lpm_key_addr,
+    raw_ip_framing,
 };
 pub use parse::{ParseResult, parse_frame};
 pub use pmtu::{

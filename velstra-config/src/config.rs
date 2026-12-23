@@ -863,6 +863,11 @@ pub struct InterfaceFile {
     /// address in ARP and neighbour discovery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest: bool,
+    /// The guest routes or hands out addresses for its network. Without this a
+    /// guest's router advertisements, redirects and DHCP answers are dropped:
+    /// its neighbours would believe them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router: bool,
     /// Hold a guest with [`Self::bind_mac`] to the IPv6 link-local address that
     /// MAC gives. Without this it may use any that is not known to be somebody
     /// else's, because many systems choose one at random.
@@ -5086,6 +5091,9 @@ fn guest_flags(iface: &InterfaceFile, policy: &PolicyConfig, overlay: bool) -> u
     if !policy.blocklist.is_empty() || !policy.blocklist6.is_empty() {
         flags |= velstra_common::PORT_BLOCKLIST;
     }
+    if iface.router {
+        flags |= velstra_common::PORT_ROUTER;
+    }
     if iface.strict_link_local {
         flags |= velstra_common::PORT_STRICT_LINK_LOCAL;
     }
@@ -5224,7 +5232,9 @@ mod port_binding_tests {
     /// about their policy. A router's zone is not one, whatever its policy says.
     #[test]
     fn a_guests_port_is_declared_or_closed_on_a_segment() {
-        use velstra_common::{PORT_BLOCKLIST, PORT_GUEST, PORT_POLICED, PORT_STRICT_LINK_LOCAL};
+        use velstra_common::{
+            PORT_BLOCKLIST, PORT_GUEST, PORT_POLICED, PORT_ROUTER, PORT_STRICT_LINK_LOCAL,
+        };
         let flags = |overlay: &str, policy: &str, port: &str| {
             toml::from_str::<FileConfig>(&format!(
                 "{overlay}\n[[policy]]\nid = 5\n{policy}\n[[interface]]\nname = \"t\"\npolicy = 5\n{port}"
@@ -5259,10 +5269,14 @@ mod port_binding_tests {
         );
         assert_eq!(flags("", "", guest), PORT_GUEST);
         assert_eq!(
+            flags("", "", "guest = true\nrouter = true"),
+            PORT_GUEST | PORT_ROUTER
+        );
+        assert_eq!(
             flags("", "", "guest = true\nstrict_link_local = true"),
             PORT_GUEST | PORT_STRICT_LINK_LOCAL
         );
-        assert_eq!(flags("", "", "strict_link_local = true"), 0);
+        assert_eq!(flags("", "", "router = true\nstrict_link_local = true"), 0);
         assert_eq!(
             flags("", "drop_icmp = true", guest),
             PORT_GUEST | PORT_POLICED

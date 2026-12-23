@@ -274,6 +274,7 @@ fn create_port_within(
 ) -> Result<AllocatedPort, RpcFailure> {
     block_on(on_first_leader(endpoints, tls, limits, |mut client| {
         let req = CreatePortRequest {
+            router: false,
             network: vni,
             host: host.to_string(),
             tap: tap.to_string(),
