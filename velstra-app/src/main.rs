@@ -319,8 +319,11 @@ impl EncapArg {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long the end waits for what cannot be interrupted, such as the lookup of a
+/// name while no name server answers.
+const END_AT_THE_LATEST: Duration = Duration::from_millis(500);
+
+fn main() -> Result<()> {
     // `RUST_LOG=info` (or finer) controls verbosity; default to `info`. Records
     // go through a bounded, lossy queue: a journal that stops reading must not
     // stall the agent (see `logwriter`).
@@ -330,7 +333,13 @@ async fn main() -> Result<()> {
         .init();
     let _flush_logs = logwriter::FlushOnExit(vec![outputs.log.clone(), outputs.stats.clone()]);
 
-    let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(execute(Cli::parse()));
+    runtime.shutdown_timeout(END_AT_THE_LATEST);
+    ended
+}
+
+async fn execute(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Validate(args) => validate(args),
         Command::HaGuard(args) => ha::prepare_guard(&velstra_config::load_file(&args.config)?),

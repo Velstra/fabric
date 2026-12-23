@@ -468,6 +468,22 @@ failed() {
   if on_node test -e /sys/fs/bpf/velstra; then bad "its pins are left"; else ok "it removes the pins"; fi
   agent_end TERM
   if wait_for 5 answered; then ok "and its hooks go with it"; else bad "hooks are left"; fi
+
+  state_lost
+  echo "nameserver 10.99.0.99" >"$WORKDIR/resolv.conf"
+  CONTROLLER=http://nobody.test:50051
+  agent_begin --iface eth0
+  CONTROLLER=
+  sleep 3
+  local before_ms=${EPOCHREALTIME/[.,]/}
+  agent_end TERM
+  local took=$(((${EPOCHREALTIME/[.,]/} - before_ms) / 1000))
+  if [ "$took" -lt 2000 ]; then
+    ok "an agent that waits for a name server stops when it is told to"
+  else
+    bad "it takes $took ms to stop"
+  fi
+  echo "nameserver 10.99.0.30" >"$WORKDIR/resolv.conf"
 }
 
 main() {
