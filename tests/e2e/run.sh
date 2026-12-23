@@ -522,6 +522,15 @@ tcp_answered() { # ns host port
   [ $? -ne 124 ]
 }
 
+# Whether a host answers a ping within ten attempts.
+ping_answered() { # ns host
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    nse "$1" ping -c1 -W1 "$2" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
 # A frame that arrives in a tunnel is redirected into the tenant port, past the
 # port's TC egress hook. The rules for what leaves through the port have to hold
 # all the same, over IPv6 as over IPv4. The kernel's own VXLAN device is the far
@@ -590,7 +599,9 @@ scenario_overlay_port_rules() {
     agent_start orh -- --iface tap0 --iface uplink0 --config "$WORKDIR/rules.toml" \
       || { bad "agent start"; return; }
     # The host learns which port the tenant's MAC is behind from what it sends.
-    nse orc ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+    # Until then nothing arrives, and "refused" below would mean nothing.
+    assert_cmd "$scope: the tenant's MAC is learnt" -- \
+      ping_answered orc 192.168.100.2
     for addr in 192.168.100.1 fd00:100::1; do
       if [ "$scope" = none ]; then
         assert_cmd "no rule: tcp/22 to $addr arrives" -- tcp_answered oru "$addr" 22
