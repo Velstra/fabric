@@ -71,25 +71,20 @@ controller_start() { # ns
   return 1
 }
 
-# How many entries a map holds right now.
-#
-# `bpftool map dump` prints one JSON array; an absent map is 0 rather than an
-# error, which would otherwise read as "empty" and pass this test for the wrong
-# reason — so the caller checks for a non-zero count first.
+# How many entries a map of the agent under test holds right now. Prints nothing
+# if the agent has no such map, so that neither "empty" nor "at least one" can
+# pass for the wrong reason.
 map_entries() { # name
-  bpftool -j map dump name "$1" 2>/dev/null | python3 -c \
-    'import json,sys
-try:
-    print(len(json.load(sys.stdin)))
-except Exception:
-    print(0)'
+  local id
+  id=$(agent_map "$1") || return
+  bpftool -j map dump id "$id" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'
 }
 
 # Wait until a map reaches at least `n` entries, or give up.
 wait_map_at_least() { # name n
   local i
   for i in $(seq 1 60); do
-    [ "$(map_entries "$1")" -ge "$2" ] && return 0
+    [ "$(map_entries "$1")" -ge "$2" ] 2>/dev/null && return 0
     sleep 0.2
   done
   return 1
@@ -98,7 +93,7 @@ wait_map_at_least() { # name n
 wait_map_empty() { # name
   local i
   for i in $(seq 1 60); do
-    [ "$(map_entries "$1")" -eq 0 ] && return 0
+    [ "$(map_entries "$1")" -eq 0 ] 2>/dev/null && return 0
     sleep 0.2
   done
   return 1
