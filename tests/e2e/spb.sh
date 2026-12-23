@@ -143,8 +143,11 @@ fields() { # pcap filter fields...
   # Ethernet too, which would add its MACs to eth.*. (After an 802.1ad tag
   # Wireshark dissects the I-TAG inside ieee8021ad: filter on
   # ieee8021ah.isid, never on the bare protocol name.)
-  tshark -n -r "$pcap" -Y "$filter" -T fields -E separator=, -E occurrence=f "${args[@]}" 2>/dev/null \
-    | sort -u
+  # Through a pipe: some systems let tshark read only files in certain places.
+  # shellcheck disable=SC2002
+  cat "$pcap" | tshark -n -r - -Y "$filter" -T fields -E separator=, -E occurrence=f "${args[@]}" \
+    2>"$WORKDIR/tshark.txt" | sort -u
+  grep '^tshark: ' "$WORKDIR/tshark.txt" >&2
 }
 
 section "SPB — topology"
