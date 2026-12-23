@@ -82,6 +82,9 @@
   - The blocklist is asked about the source inside a VXLAN, Geneve or SRv6
     tunnel as well, when the data plane delivers the frame to a port itself.
     Under `blocklist_ingress_only` a listed source may still answer.
+  - IP behind a VLAN tag that arrived in a tunnel is refused by every port whose
+    policy, blocklist or run-time blocks can refuse something, not only by
+    guests' ports, and counted as `egress_tagged_dropped`.
 
   Affected: 0.5.0 and 0.6.0. **Before upgrading, read
   [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:

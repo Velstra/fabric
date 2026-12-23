@@ -467,11 +467,15 @@ pub enum Counter {
     /// toward the PE its flow hashed to in the MAC's alias set, rather than
     /// toward the advertising PE alone. A subset of [`Counter::OverlayEncap`].
     OverlayAliased = 59,
+    /// IP behind a VLAN tag that arrived in a tunnel was refused: the port it
+    /// was for has a policy that can refuse something, and the rules and the
+    /// blocklist cannot be asked about it. Reason subset of EgressDropped.
+    EgressTaggedDropped = 60,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 60;
+    pub const COUNT: u32 = 61;
 
     /// The array index of this counter.
     #[inline]
@@ -537,6 +541,7 @@ impl Counter {
             57 => Counter::EsSplitHorizon,
             58 => Counter::EsBumDelivered,
             59 => Counter::OverlayAliased,
+            60 => Counter::EgressTaggedDropped,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -613,6 +618,7 @@ impl Counter {
             Counter::EsSplitHorizon => "es_split_horizon",
             Counter::EsBumDelivered => "es_bum_delivered",
             Counter::OverlayAliased => "overlay_aliased",
+            Counter::EgressTaggedDropped => "egress_tagged_dropped",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1456,7 +1462,8 @@ mod tests {
         assert_eq!(Counter::EsBumDelivered.index(), 58);
         assert_eq!(Counter::OverlayAliased.index(), 59);
         assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
-        assert_eq!(Counter::COUNT, 60);
+        assert_eq!(Counter::EgressTaggedDropped.index(), 60);
+        assert_eq!(Counter::COUNT, 61);
     }
 
     #[test]

@@ -138,6 +138,20 @@ pub const fn ethertype_is_link_control(ethertype: u16) -> bool {
     matches!(ethertype, 0x0806 | 0x88cc | 0x888e | 0x8809)
 }
 
+/// Whether this (host-order) EtherType is a VLAN tag.
+#[inline(always)]
+pub const fn is_vlan_tag(ethertype: u16) -> bool {
+    matches!(ethertype, 0x8100 | 0x88a8 | 0x9100)
+}
+
+/// Whether a frame may carry IP where the classifier does not look for it:
+/// behind VLAN tags. `outer` is its EtherType, `inner` the one behind as many
+/// tags as the caller took off. A tag that is still there may hide anything.
+#[inline(always)]
+pub const fn hides_ip(outer: u16, inner: u16) -> bool {
+    is_vlan_tag(outer) && (is_vlan_tag(inner) || matches!(inner, ETHERTYPE_IPV4 | ETHERTYPE_IPV6))
+}
+
 /// The largest value of the Ethernet type/length field that is a **length**
 /// (IEEE 802.3 §3.2.6): a frame whose field is at most this carries an 802.2
 /// LLC header after it instead of an EtherType payload.
@@ -1176,6 +1190,26 @@ mod tests {
 
     /// The DP-36 case: a bare IPv4 packet from 8.0.64.0/12 whose destination's
     /// first two octets equal `len - 14` read as a framed one before.
+    #[test]
+    fn ip_behind_vlan_tags_is_hidden_and_nothing_else_is() {
+        for tag in [0x8100, 0x88a8, 0x9100] {
+            assert!(super::hides_ip(tag, super::ETHERTYPE_IPV4));
+            assert!(super::hides_ip(tag, super::ETHERTYPE_IPV6));
+            assert!(
+                super::hides_ip(tag, 0x8100),
+                "more tags than were taken off"
+            );
+            assert!(!super::hides_ip(tag, 0x0806), "ARP");
+            assert!(!super::hides_ip(tag, 0x88cc), "LLDP");
+        }
+        // Without a tag the classifier sees the packet itself.
+        assert!(!super::hides_ip(
+            super::ETHERTYPE_IPV4,
+            super::ETHERTYPE_IPV4
+        ));
+        assert!(!super::hides_ip(0x0806, 0x0806));
+    }
+
     #[test]
     fn a_bare_packet_shaped_like_a_framed_one_is_still_bare() {
         let len = 1500usize;
