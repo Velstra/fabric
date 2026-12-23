@@ -3476,6 +3476,22 @@ impl fmt::Display for RuntimeConfig {
 mod tests {
     /// The configured virtual addresses (VRRP/HA VIPs) resolve to a set; an
     /// older configuration without the key resolves to none.
+    /// Whoever copies it is about to replace the whole configuration of a node.
+    #[test]
+    fn the_example_in_the_agent_guide_is_complete() {
+        let guide = include_str!("../../docs/agent.md");
+        let (_, example) = guide.split_once("# node1.toml\n").unwrap();
+        let (example, _) = example.split_once("```").unwrap();
+        let config = toml::from_str::<super::FileConfig>(example)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(config.overlay.is_some());
+        assert_eq!(config.interfaces.len(), 2);
+        assert!(config.interfaces.iter().all(|i| i.vni == 5000));
+        assert_eq!((config.neighbors.len(), config.tunnels.len()), (2, 1));
+    }
+
     #[test]
     fn virtual_addresses_are_optional_and_must_be_unicast() {
         let resolve = |text: &str| toml::from_str::<super::FileConfig>(text).unwrap().resolve();
