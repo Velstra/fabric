@@ -89,6 +89,8 @@ In a node's own `[[policy]]`, `default_action` covers only what an interface rec
 
 #### Before upgrading from 0.5.0 or 0.6.0
 
+**Guests that are a router or DHCP server for their network stop serving it unless their ports are marked.** Set `router = true` on those ports once the controller is upgraded, and before the agents are.
+
 Those versions let unmatched traffic into guests of a group or network whose `default_action` is `drop`, unless `egress_default_drop` was set. The upgrade closes them. List them on the running controller, with its REST listener enabled and the credentials it asks for:
 
 ```sh
@@ -109,7 +111,6 @@ Check these as well:
   curl -fsS http://127.0.0.1:9500/v1/networks | jq -r '.[] | select(.drop_icmp) | .name'
   ```
 
-- Guests that are a router or DHCP server for their network: mark their ports with `router` once the controller is upgraded, and before the agents are.
 - Guests that send tagged frames. IP and ARP behind a tag no longer leave a port.
 
 Upgrade all controllers of a cluster before you set `inbound_default`, `strict_link_local` or `router`, because an older one drops the setting, and then the agents. In between:
