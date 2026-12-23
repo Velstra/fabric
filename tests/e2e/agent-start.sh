@@ -382,6 +382,11 @@ colocated() {
 # all places are taken, and a foreign filter has the priority of the fallback.
 crowded() {
   section "agent start — a port that cannot be closed"
+  local ordinary
+  hold_policy "an update that closes one port" 5 without_refused
+  ordinary=$lost
+  node_file
+  wait_for 10 grep -q 'applied controller update v3' "$LAST_LOG" || bad "the port stays closed"
   nse node tc qdisc add dev tap-refused clsact 2>/dev/null
   nse node tc filter add dev tap-refused egress prio 1 protocol ip matchall action pass \
     || { bad "cannot take the fallback"; return; }
@@ -396,18 +401,21 @@ crowded() {
     bad "it keeps the whole node from its configuration"
   elif nse node ip -br link show tap-refused | grep -q 'UP'; then
     bad "it is up"
+  elif [ "$lost" -gt $((ordinary + 10)) ]; then
+    bad "the other guest lost $lost packets, and $ordinary if closing works"
   else
     ok "it is down, and the rest of the configuration is in force"
   fi
+  hold "the agent keeps trying to close it" 6 true
   kill "$crowd"
   nse node tc filter del dev tap-refused egress prio 1
-  if wait_for 15 grep -q 'tap-refused is closed' "$LAST_LOG" && refused; then
+  if wait_for 15 grep -q 'tap-refused is filtered and up again' "$LAST_LOG" && refused; then
     ok "it is closed once there is a place"
   else
     bad "nobody tries again"
   fi
   node_file
-  wait_for 10 grep -q 'attached config interface tap-refused' "$LAST_LOG" || bad "it stays closed"
+  wait_for 10 grep -q 'applied controller update v5' "$LAST_LOG" || bad "it stays closed"
   nse node ip -br link show tap-refused | grep -q 'UP' || bad "it stays down"
 }
 without_refused() {

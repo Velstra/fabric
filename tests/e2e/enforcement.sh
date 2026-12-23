@@ -118,7 +118,7 @@ wait_for() { # seconds command...
 # Both kinds of packets, 100 a second, while something happens.
 FROM=allowed TO=192.168.101.10 # the allowed ones
 hold() { # what seconds command...
-  local what=$1 seconds=$2 refused_pid probe_pid allowed_pid passed lost sent last after
+  local what=$1 seconds=$2 refused_pid probe_pid allowed_pid passed sent got last after
   shift 2
   ip netns exec refused ping -i 0.01 192.168.100.1 >"$WORKDIR/refused.txt" 2>&1 &
   refused_pid=$!
@@ -133,13 +133,13 @@ hold() { # what seconds command...
   kill -INT "$allowed_pid" 2>/dev/null # it says how many it has sent
   wait "$refused_pid" "$probe_pid" "$allowed_pid" 2>/dev/null
   passed=$(grep -c 'icmp_seq=.*time=' "$WORKDIR/refused.txt")
-  lost=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*/\1/p' "$WORKDIR/allowed.txt" \
-    | awk 'NR == 1 { first = $1 } { last = $1 } END { print NR ? last - first + 1 - NR : 999999 }')
-  # Those after the last answer. A few are still on their way.
+  # From the first packet to the last one. Only that may still be on its way.
   sent=$(sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' "$WORKDIR/allowed.txt")
-  last=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*time=.*/\1/p' "$WORKDIR/allowed.txt" | tail -1)
+  got=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*time=.*/\1/p' "$WORKDIR/allowed.txt" | sort -nu | wc -l)
+  last=$(sed -n 's/.*icmp_seq=\([0-9]*\) .*time=.*/\1/p' "$WORKDIR/allowed.txt" | sort -n | tail -1)
   after=$((${sent:-999999} - ${last:-0}))
-  [ "$after" -le 20 ] || lost=$((lost + after))
+  lost=$((${sent:-999999} - got))
+  [ "$after" != 1 ] || lost=$((lost - 1))
   passed=$((passed + $(awk '{ n += $3 } END { print NR == 4 ? n : 999999 }' "$WORKDIR/probe.txt")))
   if [ "$passed" = 0 ] && [ "${MAY_LOSE:-}" = all ]; then
     ok "$what: the policy held (guests may lose their network here)"
