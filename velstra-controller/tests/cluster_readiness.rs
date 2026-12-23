@@ -17,8 +17,9 @@ use tonic::{
     transport::{Certificate, Channel, ClientTlsConfig, Identity},
 };
 use velstra_proto::{
-    AdoptRestoredStateRequest, FabricMark, HostSpec, NodeConfig, NodeRequest, SetConfigRequest,
-    velstra_admin_client::VelstraAdminClient, velstra_control_client::VelstraControlClient,
+    AdoptRestoredStateRequest, FabricMark, HostSpec, NewClusterIdRequest, NodeConfig, NodeRequest,
+    SetConfigRequest, velstra_admin_client::VelstraAdminClient,
+    velstra_control_client::VelstraControlClient,
     velstra_orchestrator_client::VelstraOrchestratorClient,
 };
 
@@ -39,8 +40,8 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 impl Cluster {
-    fn new(tls: bool) -> Self {
-        let name = format!("velstra-readiness-{tls}-{}", std::process::id());
+    fn new(name: &str, tls: bool) -> Self {
+        let name = format!("velstra-readiness-{name}-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&dir);
         Self {
@@ -134,6 +135,22 @@ impl Cluster {
         }
     }
 
+    /// Wait until `members` have the same ID, and not `old`, and return it.
+    async fn one_id(&self, members: &[usize], old: u64) -> u64 {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let mut ids = BTreeSet::new();
+            for member in members {
+                ids.insert(self.served(*member).await.1.cluster);
+            }
+            if ids.len() == 1 && !ids.contains(&old) && !ids.contains(&0) {
+                return ids.pop_first().unwrap();
+            }
+            assert!(Instant::now() < end, "{ids:?} after {old}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Ask until the config is as `expected`.
     async fn serves(&self, member: usize, expected: impl Fn(&NodeConfig) -> bool) {
         let end = Instant::now() + PATIENCE;
@@ -210,7 +227,7 @@ fn unavailable(answer: Result<NodeConfig, Status>) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_answers_only_while_a_majority_confirms_its_state() {
-    let mut cluster = Cluster::new(false);
+    let mut cluster = Cluster::new("majority", false);
     // Alone and without a leader: it knows nothing, and says so.
     cluster.start(1);
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -329,10 +346,47 @@ async fn a_member_answers_only_while_a_majority_confirms_its_state() {
     }
 }
 
+async fn new_id(channel: Channel, without: Vec<u64>) -> Result<(), Status> {
+    let mut client = VelstraOrchestratorClient::new(channel);
+    let request = NewClusterIdRequest { without };
+    client.new_cluster_id(request).await.map(drop)
+}
+
+/// One controller never comes. The others go on without it once an operator
+/// says so, and a restored cluster gets another ID than the one it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_can_give_the_cluster_an_id() {
+    let mut cluster = Cluster::new("id", false);
+    cluster.start(0);
+    cluster.start(1);
+    cluster.write(add_host).await;
+    // They answer without an ID after a while, and have reported by then.
+    for member in 0..2 {
+        assert_eq!(cluster.served(member).await.1.cluster, 0);
+    }
+    for without in [vec![], vec![2], vec![2, 3]] {
+        for member in 0..2 {
+            let answer = new_id(cluster.channel(6, member), without.clone()).await;
+            assert!(answer.is_err(), "without {without:?}");
+        }
+    }
+    cluster.write(|channel| new_id(channel, vec![3])).await;
+    let first = cluster.one_id(&[0, 1], 0).await;
+    for member in 0..2 {
+        let answer = new_id(cluster.channel(6, member), vec![3]).await;
+        assert!(answer.is_err(), "it has an ID");
+    }
+
+    cluster.start(2);
+    assert_eq!(cluster.one_id(&[0, 1, 2], 0).await, first);
+    cluster.write(|channel| new_id(channel, vec![])).await;
+    cluster.one_id(&[0, 1, 2], first).await;
+}
+
 /// The members ask each other over the same authenticated channel as Raft.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cluster_with_mutual_tls_confirms_its_state_too() {
-    let mut cluster = Cluster::new(true);
+    let mut cluster = Cluster::new("tls", true);
     (0..3).for_each(|member| cluster.start(member));
     cluster.write(add_host).await;
     cluster

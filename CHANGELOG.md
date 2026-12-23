@@ -99,7 +99,9 @@
 - **An agent never goes back to an older configuration.** Configurations from a
   cluster carry its ID and their place in its history. After a cluster was
   restored from a backup or built anew, `velstra-controller orch adopt-restored-state` makes
-  agents accept its state. See [the agent
+  agents accept its state. `new-cluster-id` keeps agents from following a
+  restored cluster before that, and gives a cluster its ID if one of its
+  controllers is not coming back. See [the agent
   guide](docs/agent.md#after-restoring-a-cluster).
 - **An agent waits at its start until a controller has a configuration for its
   node** instead of exiting, and registers its host (`--orchestrator`) before

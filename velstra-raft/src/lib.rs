@@ -305,8 +305,7 @@ impl RaftNode {
         let (settings, applied) = self.sm.settings().await;
         let reports = self.member.reports.recent();
         let missing = self.members_without_report(&reports);
-        // The keys of a `RandomState` come from the operating system.
-        let id = RandomState::new().hash_one(self.id).max(1);
+        let id = self.random_id();
         let complete = missing.is_empty();
         if let Some(best) = restatement(&settings, applied, &reports, complete, id) {
             self.propose(ClusterRequest::Restate(best).into()).await?;
@@ -316,6 +315,32 @@ impl RaftNode {
         } else {
             Vec::new()
         })
+    }
+
+    fn random_id(&self) -> u64 {
+        // The keys of a `RandomState` come from the operating system.
+        RandomState::new().hash_one(self.id).max(1)
+    }
+
+    /// As the leader, give the cluster a new random ID, so that agents of the
+    /// cluster it was copied from do not take it for that one. If it has none
+    /// yet, `without` names the members that are not coming back, or that will
+    /// get the ID once they run this version.
+    pub async fn set_new_id(&self, without: &[NodeId]) -> Result<TopoResponse> {
+        let (settings, _) = self.sm.settings().await;
+        let missing = self.members_without_report(&self.member.reports.recent());
+        match settings.cluster {
+            0 if missing != without => bail!(
+                "the cluster has no ID yet, and gets one by itself once every controller has \
+                 reported. Controller {missing:?} has not; to go on without, name exactly these"
+            ),
+            0 => {}
+            _ if !without.is_empty() => bail!("the cluster has an ID already"),
+            _ => {}
+        }
+        let id = self.random_id();
+        self.change_settings(|after| ClusterRequest::SetId { id, after })
+            .await
     }
 
     fn members_without_report(&self, reports: &[Report]) -> Vec<NodeId> {

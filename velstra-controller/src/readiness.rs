@@ -124,7 +124,8 @@ pub async fn follow_cluster(shared: Arc<Shared>, raft: Arc<RaftNode>) {
                 warn!(
                     "the cluster has no ID: controller {missing:?} is down or runs an earlier \
                      version. Until then agents do not notice if this cluster is replaced by \
-                     another one"
+                     another one. If one is not coming back, run `velstra-controller orch \
+                     new-cluster-id --without ...`"
                 );
             }
             Ok(_) => {}

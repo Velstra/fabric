@@ -65,11 +65,12 @@ use velstra_proto::{
     ListIpVrfsResponse, ListLoadBalancersRequest, ListLoadBalancersResponse, ListNodesRequest,
     ListNodesResponse, ListPortsRequest, ListPortsResponse, ListSecurityGroupsRequest,
     ListSecurityGroupsResponse, ListSubnetsRequest, ListSubnetsResponse, LoadBalancerSpec,
-    MigratePortRequest, NetworkSpec, NodeConfig, NodeRequest, NodeStats, NodeSummary, PortAddrInfo,
-    PortInfo, PortRule, Proto, ReleaseAddressRequest, ReleaseFloatingIpRequest, RemoveHostRequest,
-    RemoveIpVrfRequest, RemoveLoadBalancerRequest, RemoveNetworkRequest, RemovePortRequest,
-    RemoveSecurityGroupRequest, RemoveSubnetRequest, SecurityGroupInfo, SecurityGroupSpec,
-    SetConfigRequest, StatsReport, SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
+    MigratePortRequest, NetworkSpec, NewClusterIdRequest, NodeConfig, NodeRequest, NodeStats,
+    NodeSummary, PortAddrInfo, PortInfo, PortRule, Proto, ReleaseAddressRequest,
+    ReleaseFloatingIpRequest, RemoveHostRequest, RemoveIpVrfRequest, RemoveLoadBalancerRequest,
+    RemoveNetworkRequest, RemovePortRequest, RemoveSecurityGroupRequest, RemoveSubnetRequest,
+    SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, StatsReport, SubnetInfo, SubnetSpec,
+    UnbindPortAddressRequest,
     velstra_admin_client::VelstraAdminClient,
     velstra_admin_server::{VelstraAdmin, VelstraAdminServer},
     velstra_control_server::{VelstraControl, VelstraControlServer},
@@ -298,6 +299,15 @@ enum OrchAction {
     /// backup or building it anew, when its state is complete again. Until then
     /// agents keep their configuration.
     AdoptRestoredState,
+    /// Give the cluster a new random ID. Run it on the leader as the first thing
+    /// after restoring a cluster from a backup: agents that follow the cluster of
+    /// the backup then ignore this one until `adopt-restored-state`.
+    NewClusterId {
+        /// For a cluster that waits for its first ID: go on without these
+        /// controllers, for example `--without 3`. Name all that are missing.
+        #[arg(long, value_delimiter = ',')]
+        without: Vec<u64>,
+    },
     /// Register a host (VTEP).
     AddHost(AddHostArgs),
     /// Define a network (tenant).
@@ -1883,6 +1893,25 @@ impl VelstraOrchestrator for OrchestratorSvc {
         Ok(Response::new(Ack { ok: true }))
     }
 
+    async fn new_cluster_id(
+        &self,
+        request: Request<NewClusterIdRequest>,
+    ) -> Result<Response<Ack>, Status> {
+        if !self.authz.allow_admin(&caller_of(&request)) {
+            return Err(deny("give the cluster a new ID (admin only)"));
+        }
+        let Some(raft) = &self.shared.raft else {
+            return Err(Status::failed_precondition("only a cluster has an ID"));
+        };
+        must_lead(raft)?;
+        let mut without = request.into_inner().without;
+        without.sort_unstable();
+        without.dedup();
+        accepted(raft.set_new_id(&without).await)?;
+        warn!("NewClusterId: the cluster has a new ID, given without controller {without:?}");
+        Ok(Response::new(Ack { ok: true }))
+    }
+
     async fn remove_host(
         &self,
         request: Request<RemoveHostRequest>,
@@ -3178,6 +3207,21 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 "Agents now accept this cluster's state, also where it is older than what they \
                  have. Guests' ports that it does not name are closed. Until now agents ignored \
                  it wherever it was older."
+            );
+        }
+        OrchAction::NewClusterId { without } => {
+            let is_first = !without.is_empty();
+            client
+                .new_cluster_id(NewClusterIdRequest { without })
+                .await?;
+            println!(
+                "The cluster has a new ID.{}",
+                if is_first {
+                    ""
+                } else {
+                    " Agents that followed the old one ignore this cluster now. When its \
+                     fabric is complete, run `adopt-restored-state`."
+                }
             );
         }
         OrchAction::ListPorts => {

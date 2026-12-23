@@ -95,6 +95,9 @@ service VelstraOrchestrator {
   // what agents have applied: for a cluster restored from a backup or built
   // anew. Agents otherwise keep what they have. Clusters only, on the leader.
   rpc AdoptRestoredState(AdoptRestoredStateRequest) returns (Ack);
+  // Give the cluster a new random ID. Agents that follow the old one ignore it
+  // until AdoptRestoredState. Clusters only, on the leader.
+  rpc NewClusterId(NewClusterIdRequest) returns (Ack);
   rpc RemoveHost(RemoveHostRequest) returns (Ack);
   // Decommission a network. Fails while any port is still on it.
   rpc RemoveNetwork(RemoveNetworkRequest) returns (Ack);
@@ -245,6 +248,12 @@ message LimitPortRequest {
 }
 
 message AdoptRestoredStateRequest {}
+
+message NewClusterIdRequest {
+  // For a cluster that has no ID yet: the controllers that have not reported,
+  // and that it shall not wait for. All of them have to be named.
+  repeated uint64 without = 1;
+}
 
 message RemoveHostRequest {
   string id = 1;

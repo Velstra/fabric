@@ -175,6 +175,8 @@ pub enum ClusterRequest {
     /// `epoch` is the wall clock in seconds: a restored state does not know
     /// which epoch was reached before, and time has passed since.
     AdoptRestoredState { epoch: u64, after: u64 },
+    /// Give the cluster this ID, also in place of the one it has.
+    SetId { id: u64, after: u64 },
     /// Set the config of a node, or let go of it with `None`.
     SetOverride {
         node: String,

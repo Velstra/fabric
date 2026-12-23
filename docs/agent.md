@@ -175,13 +175,23 @@ During an upgrade, a controller of this version answers agents once the leader r
 
 ### After restoring a cluster
 
-Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. It also refuses one from another cluster: a cluster gets a random ID when it is formed, or when the last of its members was upgraded. `admin list` shows the ID. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. When its fabric is complete, run this once against the leader:
+Every configuration from a cluster carries its place in the cluster's history, and an agent refuses one that is older than its own. It also refuses one from another cluster: a cluster gets a random ID when it is formed, or when the last of its members was upgraded. `admin list` shows the ID. A cluster restored from a backup, or built anew after its state was lost, is therefore ignored at first. To make agents follow it:
 
-```sh
-velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
-```
+1. Restored from a backup only: once the cluster has a leader, and before you change anything, give it a new ID:
 
-Do not leave this out for a cluster restored from a backup. It has the ID of the old one, and its history grows with every change, so an agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete.
+   ```sh
+   velstra-controller orch --endpoint <leader admin URL> new-cluster-id
+   ```
+
+   Otherwise it has the ID of the old one, and its history grows with every change. An agent would follow it as soon as it is longer than the old one, whether or not the fabric is complete.
+2. Bring the fabric up to date: hosts, networks, ports and security groups that were added or changed after the backup, and configurations set with `admin set`.
+3. Make the agents accept it:
+
+   ```sh
+   velstra-controller orch --endpoint <leader admin URL> adopt-restored-state
+   ```
+
+   Guests' ports that the fabric does not name are closed from then on.
 
 A controller of an earlier version forgets the ID and the configurations set with `admin set`. When it is upgraded again, the leader gives it both back, as long as one member still knows them.
 
@@ -194,7 +204,7 @@ An agent that has received such a configuration refuses one without this informa
 Upgrade the controllers first, one after the other, then the agents one node at a time. Add nodes only with the new agent.
 
 - Wait after each controller until its `admin list` shows the nodes and a leader. Upgrade a member that does not lead first.
-- The cluster has no ID until every controller was upgraded, so `admin list` says `without an ID`. Until then an agent compares only the length of the history, and could follow a cluster that was built anew. A controller that waits for the ID answers agents 10 seconds after its start. The warning `the cluster has no ID` names the controllers it waits for.
+- The cluster has no ID until every controller was upgraded, so `admin list` says `without an ID`. Until then an agent compares only the length of the history, and could follow a cluster that was built anew. A controller that waits for the ID answers agents 10 seconds after its start. The warning `the cluster has no ID` names the controllers it waits for. If one of them is not coming back, for example controller 3, run `velstra-controller orch --endpoint <leader admin URL> new-cluster-id --without 3`. It gets the ID as well if it does return.
 - A configuration set with `admin set` reaches only the upgraded controllers at first, and the others once they are upgraded.
 - A running agent of 0.6 keeps its configuration while the controllers are replaced.
 - An agent of 0.6 that is not registered yet cannot start against a new controller. It asks for its configuration before it registers its host, and the new controller has none for it. The new agent registers first.

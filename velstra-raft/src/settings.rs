@@ -24,7 +24,7 @@ const REPORT_VALIDITY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Random, given once and never changed; 0 until then. See
+    /// Random, and only changed by an operator; 0 until it is given. See
     /// [`Mark`](crate::Mark).
     #[serde(default)]
     pub cluster: u64,
@@ -52,6 +52,11 @@ impl Settings {
                 self.epoch = epoch.max(self.epoch.saturating_add(1));
                 self.changed = index;
             }
+            ClusterRequest::SetId { id, after } => {
+                self.expect(after)?;
+                self.cluster = id;
+                self.changed = index;
+            }
             ClusterRequest::SetOverride {
                 node,
                 config,
@@ -65,11 +70,13 @@ impl Settings {
                 self.changed = index;
             }
             ClusterRequest::Restate(settings) => {
+                let is_newer = settings.changed > self.changed;
+                // Newer settings may still come from a member without the ID.
                 let cluster = match self.cluster {
-                    0 => settings.cluster,
+                    known if known == 0 || (is_newer && settings.cluster != 0) => settings.cluster,
                     known => known,
                 };
-                if settings.changed > self.changed {
+                if is_newer {
                     *self = settings;
                 }
                 self.cluster = cluster;
@@ -255,6 +262,26 @@ mod tests {
         own.apply(set("n1", 0), 10).unwrap();
         own.apply(ClusterRequest::Restate(old), 11).unwrap();
         assert!(own.overrides.contains_key("n1"));
+    }
+
+    #[test]
+    fn a_new_id_replaces_the_old_one_everywhere() {
+        let old = Settings {
+            cluster: 7,
+            ..Settings::default()
+        };
+        let mut own = old.clone();
+        let request = |after| ClusterRequest::SetId { id: 8, after };
+        assert!(own.apply(request(3), 10).is_err());
+        own.apply(request(0), 10).unwrap();
+        assert_eq!((own.cluster, own.changed), (8, 10));
+        // One that missed it, and a statement from before.
+        let stated = restatement(&own, 11, &[report(&old, 11, false)], true, 9).unwrap();
+        let mut missed = old.clone();
+        missed.apply(ClusterRequest::Restate(stated), 12).unwrap();
+        assert_eq!(missed, own);
+        own.apply(ClusterRequest::Restate(old), 13).unwrap();
+        assert_eq!(own.cluster, 8);
     }
 
     #[test]
