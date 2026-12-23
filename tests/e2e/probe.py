@@ -6,18 +6,25 @@
                                     then print "<proto> <address> <answers>"
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
+  probe.py gate PATH VALUE          write entry 0 of the BPF array pinned at PATH
   probe.py notified PATH COMMAND... be the service manager at PATH: print its
                                     messages, after COMMAND when it is ready
 """
+import ctypes
+import platform
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
 
 INTERVAL = 0.02
 PATIENCE = 0.5
+SYS_BPF = {"x86_64": 321, "aarch64": 280}
+BPF_MAP_UPDATE_ELEM = 2
+BPF_OBJ_GET = 7
 
 
 def serve(port):
@@ -87,6 +94,26 @@ def follow(port, address):
         sys.stdout.buffer.flush()
 
 
+def gate(path, value):
+    """Leave the data plane as an agent does that dies during an update."""
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def bpf(command, attributes):
+        result = libc.syscall(SYS_BPF[platform.machine()], command, attributes, len(attributes))
+        if result < 0:
+            raise OSError(ctypes.get_errno(), f"bpf command {command}")
+        return result
+
+    def address(buffer):
+        return ctypes.cast(buffer, ctypes.c_void_p).value
+
+    name = ctypes.create_string_buffer(path.encode())
+    key, entry = ctypes.create_string_buffer(4), ctypes.create_string_buffer(4)
+    struct.pack_into("I", entry, 0, value)
+    fd = bpf(BPF_OBJ_GET, struct.pack("QII", address(name), 0, 0))
+    bpf(BPF_MAP_UPDATE_ELEM, struct.pack("IIQQQ", fd, 0, address(key), address(entry), 0))
+
+
 def notified(path, command):
     manager = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     manager.bind(path)
@@ -106,6 +133,8 @@ match sys.argv[1:]:
         tick(int(port))
     case ["follow", port, address]:
         follow(int(port), address)
+    case ["gate", path, value]:
+        gate(path, int(value))
     case ["notified", path, *command]:
         notified(path, command)
     case _:

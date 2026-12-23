@@ -54,6 +54,7 @@ mod pmtu;
 mod policy;
 mod portal;
 mod ratelimit;
+mod recovery;
 mod reject;
 mod segment;
 pub mod spb;
@@ -145,6 +146,9 @@ pub use portal::{
     PortalClientKey, PortalGate, PortalSeenKey, gate_admits_unauthenticated, v6_source_is_v4_mapped,
 };
 pub use ratelimit::RateBucket;
+pub use recovery::{
+    MAX_RECOVERY_TCP_PORTS, RECOVERY_TCP_PORTS, Recovery, Transport, recovery_verdict,
+};
 pub use reject::{
     ICMP_UNREACH_PREPEND, ICMP_UNREACH_TOTAL_LEN, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND,
     ICMPV6_UNREACH_QUOTE, IcmpUnreach, Icmpv6Unreach, TcpRst, icmp, icmp_checksum,

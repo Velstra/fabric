@@ -11,14 +11,23 @@ WRITERS="1 2 3" # the controllers that may lead
 # it. The kernel answers or routes whatever the data plane lets pass. The link
 # addresses of both ends are fixed, so that only the policy is under test.
 BEHIND=192.168.103.2
-guests() {
-  ns_add refused
-  veth_pair node tap-refused 192.168.100.1/24 refused eth0 192.168.100.12/24
+refused_link() { # [arguments of `ip link add`]
+  ip netns exec node ip link add tap-refused "$@" type veth peer name eth0 netns refused
+  nse node ip addr add 192.168.100.1/24 dev tap-refused
+  nse refused ip addr add 192.168.100.12/24 dev eth0
+  nse node ip link set tap-refused up
+  nse refused ip link set eth0 up
+  _no_offload node tap-refused
+  _no_offload refused eth0
   nse refused ip neigh replace 192.168.100.1 dev eth0 \
     lladdr "$(nse node cat /sys/class/net/tap-refused/address)"
   nse node ip neigh replace 192.168.100.12 dev tap-refused \
     lladdr "$(mac_of refused)"
   nse refused ip route add default via 192.168.100.1
+}
+guests() {
+  ns_add refused
+  refused_link
   ns_add behind
   veth_pair node to-behind 192.168.103.1/24 behind eth0 "$BEHIND/24"
   nse behind ip route add default via 192.168.103.1
@@ -49,8 +58,14 @@ port() { # vni name address
 }
 # The fabric as it was before the network was tightened.
 build_fabric() {
+  build_host
+  build_networks
+}
+build_host() {
   write_on "$WRITERS" add-host --id n1 --vtep 10.99.0.10 --iface eth0 \
     --mac "$(mac_of node)" >/dev/null
+}
+build_networks() {
   closed_network false
   write_on "$WRITERS" add-network --vni "$CLOSED" --name closed --subnet 192.168.100.0/24 >/dev/null
   write_on "$WRITERS" add-network --vni "$OPEN" --name open --subnet 192.168.101.0/24 >/dev/null

@@ -1,0 +1,680 @@
+//! Ports without a policy.
+//!
+//! A guest's port that no configuration names is closed, whatever the reason: a
+//! fabric that is only half rebuilt, a file that was lost, or a guest that was
+//! started before its port was created. Its hooks then run programs that drop
+//! everything and depend on no map (velstra-ebpf `closed`).
+//!
+//! What counts as a guest's port is decided here, because the opposite mistake
+//! cuts the host off: an uplink, and an interface that this agent was never asked
+//! to filter, are never closed.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::Path,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use aya::{
+    Ebpf,
+    maps::Array,
+    programs::{
+        LinkOrder, SchedClassifier, Xdp,
+        tc::{NlOptions, SchedClassifierLink, TcAttachOptions, TcAttachType},
+        xdp::{XdpLink, XdpMode},
+    },
+};
+use log::{error, info, warn};
+use velstra_common::{MAX_RECOVERY_TCP_PORTS, PolicyId};
+use velstra_config::RuntimeConfig;
+
+use super::{
+    AttachMode, Firewall, InterfaceLink, attach_tc, attach_with_fallback, if_nametoindex,
+    kernel_interfaces, load_programs, program_link_layer, swap_pinned,
+};
+use crate::persist::{LinkRole, Persist, PinnedHook};
+
+pub(super) const XDP_PROGRAM: &str = "velstra_closed";
+pub(super) const TC_PROGRAM: &str = "velstra_closed_tc";
+pub(super) const RECOVERY_PROGRAM: &str = "velstra_recovery";
+
+/// Ahead of the filters others may have added, on kernels without TCX.
+const NETLINK_PRIORITY: u16 = 1;
+
+/// Bounds the names kept of ports whose device is gone.
+const MAX_KNOWN: usize = 8192;
+
+/// Which interfaces are guests' ports, and what applies to one that the
+/// configuration does not name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestPorts {
+    /// Every interface whose name starts with this is one (`--auto-attach`).
+    pub prefix: Option<String>,
+    /// The policy of such an interface (`--auto-policy`).
+    pub policy: Option<PolicyId>,
+    /// Every interface whose name starts with this is one, and only the
+    /// configuration can give it a policy (`--guest-prefix`).
+    pub reserved: Option<String>,
+    /// Close a guest's port that has no policy. Without a controller the
+    /// configuration is the operator's own, and policy 0 applies.
+    pub close: bool,
+    /// Ports that were a guest's before, by name. A guest that starts again
+    /// creates its device again, so a name stays when the device goes.
+    pub known: BTreeSet<String>,
+}
+
+impl GuestPorts {
+    /// Whether `name` is attached without being in the configuration.
+    pub(super) fn attaches(&self, name: &str) -> bool {
+        has_prefix(name, &self.prefix)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.attaches(name) || has_prefix(name, &self.reserved) || self.known.contains(name)
+    }
+
+    /// The policy of a port that only [`Self::prefix`] names; `None` closes it.
+    pub(super) fn policy_of_unnamed(&self, cfg: &RuntimeConfig) -> Option<PolicyId> {
+        if self.close {
+            self.policy
+                .filter(|id| cfg.policies.iter().any(|policy| policy.id == *id))
+        } else {
+            Some(self.policy.unwrap_or(0))
+        }
+    }
+
+    /// The `present` interfaces that are guests' ports and have no policy in
+    /// `cfg`. `hooked` says which of them this agent or the one before filters.
+    fn without_policy(
+        &self,
+        cfg: &RuntimeConfig,
+        primary: &[String],
+        present: &[String],
+        hooked: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        if !self.close {
+            return Vec::new();
+        }
+        let of_the_host = host_interfaces(cfg, primary);
+        let attached_have_policy = self.policy_of_unnamed(cfg).is_some();
+        (present.iter())
+            .filter(|name| !of_the_host.contains(name.as_str()))
+            .filter(|name| !cfg.interfaces.iter().any(|i| i.name == **name))
+            .filter(|name| !(attached_have_policy && self.attaches(name)))
+            .filter(|name| self.contains(name) || (hooked(name) && connects_a_guest(name)))
+            .cloned()
+            .collect()
+    }
+
+    fn remember(&mut self, names: impl IntoIterator<Item = String>) {
+        self.known.extend(names);
+        if self.known.len() > MAX_KNOWN {
+            self.known.retain(|name| if_nametoindex(name).is_ok());
+        }
+    }
+}
+
+fn has_prefix(name: &str, prefix: &Option<String>) -> bool {
+    (prefix.as_deref()).is_some_and(|prefix| name.starts_with(prefix))
+}
+
+/// The interfaces the host itself needs.
+fn host_interfaces<'a>(cfg: &'a RuntimeConfig, primary: &'a [String]) -> HashSet<&'a str> {
+    let overlay = cfg.overlay.iter().map(|o| o.underlay_iface.as_str());
+    let srv6 = cfg.srv6.iter().map(|s| s.underlay_iface.as_str());
+    (primary.iter().map(String::as_str))
+        .chain(overlay)
+        .chain(srv6)
+        .chain(["lo"])
+        .collect()
+}
+
+/// Whether `name` is a tap or one end of a veth pair. A physical card, a bond, a
+/// bridge or a VLAN belongs to the host, even if it was filtered.
+fn connects_a_guest(name: &str) -> bool {
+    kind_connects_a_guest(&Path::new("/sys/class/net").join(name))
+}
+
+fn kind_connects_a_guest(device: &Path) -> bool {
+    if device.join("tun_flags").exists() {
+        return true;
+    }
+    let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
+    // A veth is the only device that points to another one and has no type.
+    let peer = read("iflink");
+    !peer.is_empty() && peer != read("ifindex") && !read("uevent").contains("DEVTYPE=")
+}
+
+type Ingress = (XdpMode, InterfaceLink<XdpLink>);
+type Egress = InterfaceLink<SchedClassifierLink>;
+
+/// Close `iface`. Hooks that are on it already are switched over, so nothing
+/// passes in between.
+fn close(
+    ebpf: &mut Ebpf,
+    iface: &str,
+    mode: AttachMode,
+    persist: Option<&Persist>,
+    ingress: Option<Ingress>,
+    egress: Option<Egress>,
+) -> Result<(Ingress, Egress)> {
+    load(ebpf, &[XDP_PROGRAM, TC_PROGRAM])?;
+    let program: &mut Xdp = ebpf
+        .program_mut(XDP_PROGRAM)
+        .ok_or_else(|| anyhow!("missing {XDP_PROGRAM}"))?
+        .try_into()?;
+    let ingress = attach_with_fallback(program, iface, mode, persist, ingress)?;
+    let program: &mut SchedClassifier = ebpf
+        .program_mut(TC_PROGRAM)
+        .ok_or_else(|| anyhow!("missing {TC_PROGRAM}"))?
+        .try_into()?;
+    let egress = attach_tc(
+        program,
+        iface,
+        LinkRole::Egress,
+        persist,
+        egress,
+        attach_first(iface),
+    )?;
+    Ok((ingress, egress))
+}
+
+/// Attach at egress ahead of every other program.
+fn attach_first(
+    iface: &str,
+) -> impl Fn(&mut SchedClassifier) -> Result<SchedClassifierLink> + use<'_> {
+    move |program| {
+        let first = TcAttachOptions::TcxOrder(LinkOrder::first());
+        let netlink = NlOptions {
+            priority: NETLINK_PRIORITY,
+            ..Default::default()
+        };
+        let id = program
+            .attach_with_options(iface, TcAttachType::Egress, first)
+            .or_else(|_| {
+                let options = TcAttachOptions::Netlink(netlink);
+                program.attach_with_options(iface, TcAttachType::Egress, options)
+            })
+            .with_context(|| format!("closing the egress of {iface}"))?;
+        program.take_link(id).context("owning the egress hook")
+    }
+}
+
+fn load(ebpf: &mut Ebpf, names: &[&'static str]) -> Result<()> {
+    for (name, result) in load_programs(ebpf, names, 1) {
+        result.with_context(|| format!("loading {name}"))?;
+    }
+    Ok(())
+}
+
+impl Firewall {
+    /// Close every guest's port that `cfg` gives no policy. Fails if one that a
+    /// hook filters stays open; one without a hook is tried again later.
+    pub(super) fn close_ports_without_policy(&mut self, cfg: &RuntimeConfig) -> Result<()> {
+        if !self.guests.close {
+            return Ok(());
+        }
+        let mut failed = Vec::new();
+        for name in self.ports_to_close(cfg, &kernel_interfaces()?) {
+            let filtered = self.xdp_links.contains_key(&name);
+            let mode = (self.attached.iter())
+                .find(|(attached, _)| *attached == name)
+                .map_or(XdpMode::Skb, |(_, mode)| *mode);
+            let ingress = (self.xdp_links.remove(&name).map(|link| (mode, link)))
+                .or_else(|| self.closed_ingress.remove(&name));
+            let egress =
+                (self.egress_attached.remove(&name)).or_else(|| self.closed_egress.remove(&name));
+            self.forget_attachment(&name);
+            let persist = self.persist.as_ref();
+            let mode = self.attach_mode;
+            match close(&mut self.ebpf, &name, mode, persist, ingress, egress) {
+                Ok((ingress, egress)) => {
+                    warn!("{name} is closed: the configuration does not name this port");
+                    self.closed_ingress.insert(name.clone(), ingress);
+                    self.closed_egress.insert(name.clone(), egress);
+                    self.guests.remember([name]);
+                }
+                Err(_) if if_nametoindex(&name).is_err() => {}
+                Err(error) if filtered => failed.push(format!("{name}: {error:#}")),
+                Err(error) => error!("{name} is open, closing it failed: {error:#}"),
+            }
+        }
+        if !failed.is_empty() {
+            bail!("could not close {}", failed.join("; "));
+        }
+        Ok(())
+    }
+
+    /// The `present` ports without a policy that are not closed yet.
+    pub(super) fn ports_to_close(&self, cfg: &RuntimeConfig, present: &[String]) -> Vec<String> {
+        // Until the start is over, hooks of the previous agent count as well.
+        let pinned: HashSet<String> = (self.persist.iter())
+            .filter(|persist| !persist.is_settled())
+            .filter_map(|persist| persist.link_pins().ok())
+            .flatten()
+            .filter(|(role, ..)| matches!(role, LinkRole::Xdp(_)))
+            .map(|(_, name, _)| name)
+            .collect();
+        let hooked = |name: &str| self.xdp_links.contains_key(name) || pinned.contains(name);
+        let mut ports = self
+            .guests
+            .without_policy(cfg, &self.primary, present, hooked);
+        ports.retain(|name| {
+            !(self.closed_ingress.contains_key(name) && self.closed_egress.contains_key(name))
+        });
+        ports
+    }
+
+    fn forget_attachment(&mut self, name: &str) {
+        self.attached.retain(|(attached, _)| attached != name);
+        self.config_attached.remove(name);
+        self.auto_attached.remove(name);
+        self.bum_attached.remove(name);
+    }
+
+    /// A hook follows its device to another name, and everything kept by name
+    /// goes with it.
+    pub(super) fn follow_renamed_devices(&mut self) {
+        let names: HashMap<String, String> = (self.xdp_links.iter())
+            .chain((self.closed_ingress.iter()).map(|(name, (_, link))| (name, link)))
+            .filter_map(|(name, link)| Some((name.clone(), link.new_name(name)?)))
+            .chain(
+                (self.egress_attached.iter())
+                    .chain(&self.closed_egress)
+                    .chain(&self.bum_attached)
+                    .filter_map(|(name, link)| Some((name.clone(), link.new_name(name)?))),
+            )
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        if let Some(persist) = &self.persist
+            && let Err(error) = persist.follow_devices()
+        {
+            warn!("{error:#}");
+            return;
+        }
+        for (before, now) in &names {
+            info!("{before} is now called {now}; its hooks go with it");
+        }
+        rename(&mut self.xdp_links, &names, InterfaceLink::follow);
+        rename(&mut self.closed_ingress, &names, |(_, link), name| {
+            link.follow(name)
+        });
+        for links in [
+            &mut self.egress_attached,
+            &mut self.closed_egress,
+            &mut self.bum_attached,
+        ] {
+            rename(links, &names, InterfaceLink::follow);
+        }
+        rename(&mut self.config_attached, &names, |_, _| {});
+        for (name, _) in &mut self.attached {
+            if let Some(now) = names.get(name) {
+                name.clone_from(now);
+            }
+        }
+        self.auto_attached = (self.auto_attached.drain())
+            .map(|name| names.get(&name).cloned().unwrap_or(name))
+            .collect();
+        // An interface of the host that nobody asked to filter under this name.
+        for name in names.values() {
+            let wanted = self.applied.interfaces.iter().any(|i| i.name == *name)
+                || self.primary.contains(name)
+                || self.guests.contains(name)
+                || (self.guests.close && connects_a_guest(name));
+            if !wanted {
+                self.xdp_links.remove(name);
+                self.egress_attached.remove(name);
+                self.forget_attachment(name);
+            }
+        }
+        self.renamed = true;
+    }
+
+    /// Keep the names of the guests' ports in force.
+    pub(super) fn remember_guests(&mut self) {
+        if !self.guests.close {
+            return;
+        }
+        let of_the_host = host_interfaces(&self.applied, &self.primary);
+        let guests: Vec<String> = (self.applied.interfaces.iter())
+            .filter(|i| !of_the_host.contains(i.name.as_str()))
+            .filter(|i| i.vni != 0 || connects_a_guest(&i.name))
+            .map(|i| i.name.clone())
+            .collect();
+        self.guests.remember(guests);
+    }
+
+    /// Every port that was a guest's, for the next agent on this host.
+    pub fn known_guests(&self) -> &BTreeSet<String> {
+        &self.guests.known
+    }
+
+    pub fn closed_ports(&self) -> impl Iterator<Item = &String> {
+        self.closed_ingress.keys()
+    }
+}
+
+/// Move the entries of `map` whose name has changed. Two may have swapped.
+fn rename<T>(
+    map: &mut BTreeMap<String, T>,
+    names: &HashMap<String, String>,
+    follow: impl Fn(&mut T, &str),
+) {
+    let moved: Vec<(&String, T)> = (names.iter())
+        .filter_map(|(before, now)| Some((now, map.remove(before)?)))
+        .collect();
+    for (now, mut entry) in moved {
+        follow(&mut entry, now);
+        map.insert(now.clone(), entry);
+    }
+}
+
+/// What protects the host before there is a configuration.
+///
+/// Hooks of the agent before stay as they are, with two exceptions. If it was
+/// interrupted during an update, its programs refuse everything, and an uplink
+/// under them would keep the host from its controller: such an uplink gets the
+/// recovery filter. And guests' ports without a hook are closed.
+pub struct Guard {
+    ebpf: Option<Ebpf>,
+    mode: AttachMode,
+    persist: Option<Persist>,
+    guests: GuestPorts,
+    primary: Vec<String>,
+    ingress: BTreeMap<String, Ingress>,
+    egress: BTreeMap<String, Egress>,
+}
+
+impl Guard {
+    pub fn new(
+        mode: AttachMode,
+        persist: Option<Persist>,
+        guests: GuestPorts,
+        primary: &[String],
+    ) -> Self {
+        Self {
+            ebpf: None,
+            mode,
+            persist,
+            guests,
+            primary: primary.to_vec(),
+            ingress: BTreeMap::new(),
+            egress: BTreeMap::new(),
+        }
+    }
+
+    /// Put the pins of the agent before in order, and with a controller give the
+    /// host its uplinks back. New TCP connections are admitted on `tcp_ports`.
+    /// A local configuration needs no way to the host: it is there already.
+    pub fn take_stock(&mut self, tcp_ports: &[u16]) -> Result<()> {
+        let Some(persist) = self.persist.clone() else {
+            return Ok(());
+        };
+        persist.follow_devices()?;
+        if !self.guests.close {
+            return persist.sweep_unused_generations();
+        }
+        for hook in persist.cut_off_hooks()? {
+            if self.is_a_guests(&hook.iface) {
+                info!("{}: closed since an interrupted update", hook.iface);
+                continue;
+            }
+            self.recover(&hook, tcp_ports)
+                .with_context(|| format!("giving {} back to the host", hook.iface))?;
+            warn!(
+                "{}: the agent before was interrupted during an update; until a configuration \
+                 is in force only answers, routing and new connections to TCP {tcp_ports:?} pass",
+                hook.iface
+            );
+        }
+        persist.sweep_unused_generations()
+    }
+
+    fn is_a_guests(&self, name: &str) -> bool {
+        !self.primary.iter().any(|primary| primary == name)
+            && (self.guests.contains(name) || connects_a_guest(name))
+    }
+
+    fn recover(&mut self, hook: &PinnedHook, tcp_ports: &[u16]) -> Result<()> {
+        match hook.role {
+            LinkRole::Xdp(_) => {
+                let ebpf = self.ebpf()?;
+                program_link_layer(ebpf, &hook.iface)?;
+                let mut open: Array<_, u32> = Array::try_from(
+                    ebpf.map_mut("RECOVERY_PORTS")
+                        .ok_or_else(|| anyhow!("RECOVERY_PORTS map missing"))?,
+                )?;
+                for index in 0..MAX_RECOVERY_TCP_PORTS {
+                    let port = tcp_ports.get(index as usize).copied().unwrap_or(0);
+                    open.set(index, u32::from(port), 0)?;
+                }
+                load(ebpf, &[RECOVERY_PROGRAM])?;
+                let program: &mut Xdp = ebpf
+                    .program_mut(RECOVERY_PROGRAM)
+                    .ok_or_else(|| anyhow!("missing {RECOVERY_PROGRAM}"))?
+                    .try_into()?;
+                swap_pinned::<XdpLink>(&hook.path, hook.facts.ifindex, |link| {
+                    let id = program.attach_to_link(link)?;
+                    Ok(program.take_link(id)?)
+                })?;
+            }
+            // What the host sends is its own.
+            LinkRole::Egress => crate::persist::remove_pin(&hook.path)?,
+            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress => {}
+        }
+        Ok(())
+    }
+
+    /// Close the guests' ports that no hook filters. Call it again while waiting
+    /// for a configuration, because guests come and go.
+    pub fn close_guests(&mut self) -> Result<()> {
+        if !self.guests.close {
+            return Ok(());
+        }
+        self.ingress.retain(|name, (_, link)| link.is_current(name));
+        self.egress.retain(|name, link| link.is_current(name));
+        let mut hooked: HashSet<String> = (self.ingress.keys())
+            .filter(|name| self.egress.contains_key(*name))
+            .cloned()
+            .collect();
+        if let Some(persist) = &self.persist {
+            persist.follow_devices()?;
+            hooked.extend(
+                (persist.hooks()?.into_iter())
+                    .filter(|hook| matches!(hook.role, LinkRole::Xdp(_)))
+                    .map(|hook| hook.iface),
+            );
+        }
+        let mut failed = Vec::new();
+        for name in kernel_interfaces()? {
+            if !self.guests.contains(&name)
+                || self.primary.contains(&name)
+                || hooked.contains(&name)
+            {
+                continue;
+            }
+            let (mode, persist) = (self.mode, self.persist.clone());
+            let (ingress, egress) = (self.ingress.remove(&name), self.egress.remove(&name));
+            let closed = self
+                .ebpf()
+                .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), ingress, egress));
+            match closed {
+                Ok((ingress, egress)) => {
+                    info!("{name}: closed until there is a configuration");
+                    self.ingress.insert(name.clone(), ingress);
+                    self.egress.insert(name, egress);
+                }
+                Err(_) if if_nametoindex(&name).is_err() => {}
+                Err(error) => failed.push(format!("{name}: {error:#}")),
+            }
+        }
+        if !failed.is_empty() {
+            bail!("could not close {}", failed.join("; "));
+        }
+        Ok(())
+    }
+
+    /// The hooks of the closed ports, for the firewall to take over.
+    pub(super) fn take_closed(&mut self) -> (BTreeMap<String, Ingress>, BTreeMap<String, Egress>) {
+        (
+            std::mem::take(&mut self.ingress),
+            std::mem::take(&mut self.egress),
+        )
+    }
+
+    pub(super) fn persist(&self) -> Option<&Persist> {
+        self.persist.as_ref()
+    }
+
+    pub fn guests(&self) -> &GuestPorts {
+        &self.guests
+    }
+
+    /// The object with its large tables cut down: nothing here uses them.
+    fn ebpf(&mut self) -> Result<&mut Ebpf> {
+        if self.ebpf.is_none() {
+            super::bump_memlock_rlimit();
+            let object = crate::btf::kernel_object(aya::include_bytes_aligned!(concat!(
+                env!("OUT_DIR"),
+                "/velstra"
+            )))?;
+            let mut loader = aya::EbpfLoader::new();
+            for (name, _) in crate::state_tables::Sizing::for_connections(1).maps() {
+                loader.map_max_entries(name, 1);
+            }
+            crate::spb::size_maps(&mut loader, None);
+            let ebpf = loader.load(&object).context("loading the eBPF object")?;
+            self.ebpf = Some(ebpf);
+        }
+        Ok(self.ebpf.as_mut().expect("just loaded"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> RuntimeConfig {
+        let file =
+            std::env::temp_dir().join(format!("velstra-closed-{:?}", std::thread::current().id()));
+        std::fs::write(&file, text).unwrap();
+        let config = velstra_config::load_file(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        config
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn closed(guests: &GuestPorts, cfg: &RuntimeConfig, present: &[&str]) -> Vec<String> {
+        guests.without_policy(cfg, &names(&["eth0"]), &names(present), |_| false)
+    }
+
+    const NAMED: &str = r#"
+        [[policy]]
+        id = 7
+        [[interface]]
+        name = "tap-named"
+        policy = 7
+    "#;
+
+    #[test]
+    fn a_known_port_without_a_policy_is_closed_and_the_hosts_are_not() {
+        let guests = GuestPorts {
+            close: true,
+            known: ["tap-named", "tap-lost", "eth0", "lo"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let present = ["lo", "eth0", "eth1", "tap-named", "tap-lost", "tap-foreign"];
+        let cfg = config(NAMED);
+        assert_eq!(closed(&guests, &cfg, &present), ["tap-lost"]);
+        // A fabric that knows the host and none of its ports yet.
+        let empty = RuntimeConfig::passthrough();
+        assert_eq!(closed(&guests, &empty, &present), ["tap-named", "tap-lost"]);
+        let local = GuestPorts {
+            close: false,
+            ..guests
+        };
+        assert!(closed(&local, &empty, &present).is_empty());
+    }
+
+    #[test]
+    fn a_reserved_name_is_closed_until_the_configuration_has_it() {
+        let guests = GuestPorts {
+            reserved: Some("tap".into()),
+            policy: Some(7),
+            close: true,
+            ..Default::default()
+        };
+        let present = ["eth0", "tap-named", "tap-new", "dummy0"];
+        assert_eq!(closed(&guests, &config(NAMED), &present), ["tap-new"]);
+    }
+
+    #[test]
+    fn entries_swap_names() {
+        let mut map = BTreeMap::from([("a".to_string(), 1), ("b".into(), 2), ("c".into(), 3)]);
+        let names = HashMap::from([("a".to_string(), "b".to_string()), ("b".into(), "a".into())]);
+        rename(&mut map, &names, |_, _| {});
+        assert_eq!(Vec::from_iter(map.into_values()), [2, 1, 3]);
+    }
+
+    #[test]
+    fn a_port_with_the_prefix_needs_a_policy_that_exists() {
+        let guests = |policy, close| GuestPorts {
+            prefix: Some("tap".into()),
+            policy,
+            close,
+            ..Default::default()
+        };
+        let (cfg, present) = (config(NAMED), ["eth0", "tap-named", "tap-new"]);
+        assert_eq!(closed(&guests(None, true), &cfg, &present), ["tap-new"]);
+        assert_eq!(closed(&guests(Some(9), true), &cfg, &present), ["tap-new"]);
+        assert!(closed(&guests(Some(7), true), &cfg, &present).is_empty());
+        assert_eq!(guests(None, false).policy_of_unnamed(&cfg), Some(0));
+        assert_eq!(guests(Some(9), false).policy_of_unnamed(&cfg), Some(9));
+    }
+
+    #[test]
+    fn the_kind_of_a_device_tells_a_guests_port_from_an_interface_of_the_host() {
+        let root = std::env::temp_dir().join(format!("velstra-kind-{}", std::process::id()));
+        let device = |name: &str, files: &[(&str, &str)]| {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            for (file, text) in files {
+                std::fs::write(path.join(file), text).unwrap();
+            }
+            kind_connects_a_guest(&path)
+        };
+        let own = |index| {
+            [
+                ("ifindex", index),
+                ("iflink", index),
+                ("uevent", "INTERFACE=x\n"),
+            ]
+        };
+        assert!(!device("card", &own("2\n")));
+        assert!(!device("dummy", &own("3\n")));
+        assert!(device(
+            "veth",
+            &[("ifindex", "4\n"), ("iflink", "5\n"), ("uevent", "")]
+        ));
+        let vlan = [
+            ("ifindex", "6\n"),
+            ("iflink", "2\n"),
+            ("uevent", "DEVTYPE=vlan\n"),
+        ];
+        assert!(!device("vlan", &vlan));
+        assert!(!device("bridge", &[("ifindex", "7\n"), ("iflink", "7\n")]));
+        assert!(device(
+            "tap",
+            &[("tun_flags", "0x1002\n"), ("ifindex", "8\n")]
+        ));
+        assert!(!device("gone", &[]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

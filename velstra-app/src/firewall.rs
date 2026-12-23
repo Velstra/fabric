@@ -47,7 +47,10 @@ use velstra_config::{
     ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
 };
 
+mod closed;
 mod segment;
+
+pub use closed::{Guard, GuestPorts};
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -660,8 +663,11 @@ impl HookKind {
 /// fails, leaves the last policy enforcing.
 struct InterfaceLink<L> {
     ifindex: u32,
+    /// The kernel ID of the link; a netlink filter has none.
+    id: Option<u32>,
     pin: Option<LinkPin>,
-    _link: L,
+    /// Always there, except while [`Self::into_parts`] takes it away.
+    link: Option<L>,
 }
 
 /// A bpffs pin this agent owns, with the kernel id of the link behind it so a
@@ -702,16 +708,19 @@ impl<L> Drop for InterfaceLink<L> {
 }
 
 impl<L> InterfaceLink<L> {
-    fn new(iface: &str, ifindex: u32, link: L) -> Result<Self> {
-        Self::with_pin(iface, ifindex, link, None)
-    }
-
-    fn with_pin(iface: &str, ifindex: u32, link: L, pin: Option<LinkPin>) -> Result<Self> {
+    fn new(
+        iface: &str,
+        ifindex: u32,
+        link: L,
+        id: Option<u32>,
+        pin: Option<LinkPin>,
+    ) -> Result<Self> {
         // Constructed first, so a refusal below drops it and releases the pin.
         let this = Self {
             ifindex,
+            id,
             pin,
-            _link: link,
+            link: Some(link),
         };
         if if_nametoindex(iface)? != ifindex {
             bail!("interface {iface:?} changed while attaching its datapath");
@@ -719,13 +728,48 @@ impl<L> InterfaceLink<L> {
         Ok(this)
     }
 
+    /// The link itself, for another program to take it over. Its pin stays.
+    fn into_parts(mut self) -> (L, Option<u32>, Option<LinkPin>) {
+        let link = self.link.take().expect("a link is taken once");
+        (link, self.id, self.pin.take())
+    }
+
     fn pin_path(&self) -> Option<&std::path::Path> {
         self.pin.as_ref().map(|pin| pin.path.as_path())
     }
 
+    /// Whether the link still sits on its device. An index alone does not say
+    /// so: a device can be created again with the index of the one before.
+    fn holds_its_device(&self) -> bool {
+        let Some(id) = self.id else {
+            return true;
+        };
+        match crate::persist::link_facts(id) {
+            Ok(facts) => facts.ifindex == self.ifindex,
+            Err(error) => {
+                warn!("checking the hook of interface {}: {error}", self.ifindex);
+                true
+            }
+        }
+    }
+
+    /// The name its device has now, if that is not `iface`.
+    fn new_name(&self, iface: &str) -> Option<String> {
+        crate::persist::interface_name(self.ifindex)
+            .filter(|name| name != iface && self.holds_its_device())
+    }
+
+    /// Its device is called `name` now, and [`crate::persist::Persist`] has
+    /// renamed the pin.
+    fn follow(&mut self, name: &str) {
+        if let Some(pin) = &mut self.pin {
+            pin.path = crate::persist::renamed_pin(&pin.path, name);
+        }
+    }
+
     fn is_current(&self, iface: &str) -> bool {
         match if_nametoindex(iface) {
-            Ok(index) => index == self.ifindex,
+            Ok(index) => index == self.ifindex && self.holds_its_device(),
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
@@ -740,6 +784,21 @@ impl<L> InterfaceLink<L> {
                 true
             }
         }
+    }
+}
+
+/// Interfaces on which this agent's own hooks are not in place.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unfiltered {
+    /// Nothing filters them, or only one direction.
+    pub open: BTreeSet<String>,
+    /// They are closed, or a hook of the previous agent filters them.
+    pub held: BTreeSet<String>,
+}
+
+impl Unfiltered {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.held.is_empty()
     }
 }
 
@@ -758,6 +817,13 @@ pub struct Firewall {
     xdp_links: BTreeMap<String, InterfaceLink<XdpLink>>,
     primary: Vec<String>,
     attach_mode: AttachMode,
+    guests: GuestPorts,
+    /// The hooks of ports without a policy (see [`closed`]). One that gets a
+    /// policy gives them to the firewall's own programs, egress first.
+    closed_ingress: BTreeMap<String, (XdpMode, InterfaceLink<XdpLink>)>,
+    closed_egress: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    /// A device with a hook has another name since the last reconcile.
+    renamed: bool,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
     /// the entries that are no longer present before writing the new set.
     ///
@@ -968,6 +1034,10 @@ impl Firewall {
     /// sees the full ruleset — there is no window where traffic is processed
     /// against empty maps.
     ///
+    /// Takes over what `guard` has closed, and the hooks of the previous agent
+    /// if `guard` knows where they are pinned. A start that fails detaches none
+    /// of those.
+    ///
     /// Requires `CAP_NET_ADMIN` / root and must run inside a Tokio runtime (it
     /// spawns the `aya-log` forwarding task).
     pub fn load_and_attach(
@@ -975,7 +1045,7 @@ impl Firewall {
         mode: AttachMode,
         cfg: &RuntimeConfig,
         egress: bool,
-        auto_attach: Option<(&str, PolicyId)>,
+        guard: &mut Guard,
     ) -> Result<Self> {
         ensure_reader_barrier_supported()?;
         bump_memlock_rlimit();
@@ -987,22 +1057,17 @@ impl Firewall {
         let total_ram = crate::state_tables::host_memory().unwrap_or(0);
         let sizing = crate::state_tables::resolve(&cfg.state, total_ram);
         let state_maps = crate::persist::state_maps(&sizing);
-        let root = std::path::Path::new(crate::persist::ROOT);
-        let (persist, state_dir) = if cfg.state.persist {
-            let persist = crate::persist::Persist::open(root)?;
+        // Without persistence the hooks of a previous agent are taken over all
+        // the same, and lose their pins once this one has all of its own.
+        let persist = guard.persist().cloned();
+        let state_dir = if cfg.state.persist {
+            let persist = persist
+                .as_ref()
+                .ok_or_else(|| anyhow!("no directory to pin the datapath in"))?;
             let tag = crate::persist::layout_tag(&state_maps, &interface_policies(cfg));
-            let dir = persist.prepare_state(&tag, &state_maps)?;
-            (Some(persist), Some(dir))
+            Some(persist.prepare_state(&tag, &state_maps)?)
         } else {
-            // Persistence was switched off: what an earlier agent pinned would
-            // keep enforcing (and refuse this agent's XDP attach) forever.
-            if root.exists() {
-                match crate::persist::Persist::release(root) {
-                    Ok(()) => log::info!("released the datapath pinned by a previous agent"),
-                    Err(error) => warn!("keeping the pinned datapath: {error:#}"),
-                }
-            }
-            (None, None)
+            None
         };
         log::info!(
             "state tables sized for {} connections ({} firewall, {} NAT, {} SYN-proxy entries; \
@@ -1227,13 +1292,16 @@ impl Firewall {
             .try_into()?;
         loaded(program.load()).context("loading XDP program into the kernel")?;
 
+        let (mut closed_ingress, mut closed_egress) = guard.take_closed();
         let mut attached = Vec::with_capacity(present.len());
         let mut xdp_links = BTreeMap::new();
         for iface in &present {
             if xdp_links.contains_key(iface) {
                 continue;
             }
-            let (chosen, link) = attach_with_fallback(program, iface, mode, persist.as_ref())?;
+            let held = closed_ingress.remove(iface);
+            let (chosen, link) =
+                attach_with_fallback(program, iface, mode, persist.as_ref(), held)?;
             xdp_links.insert(iface.clone(), link);
             attached.push((iface.clone(), chosen));
         }
@@ -1243,7 +1311,8 @@ impl Firewall {
             if xdp_links.contains_key(&iface) {
                 continue;
             }
-            match attach_with_fallback(program, &iface, mode, persist.as_ref()) {
+            let held = closed_ingress.remove(&iface);
+            match attach_with_fallback(program, &iface, mode, persist.as_ref(), held) {
                 Ok((chosen, link)) => {
                     xdp_links.insert(iface.clone(), link);
                     attached.push((iface, chosen));
@@ -1259,7 +1328,12 @@ impl Firewall {
         let egress_attached = if egress_ifaces.is_empty() {
             BTreeMap::new()
         } else {
-            attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?
+            attach_egress(
+                &mut ebpf,
+                &egress_ifaces,
+                persist.as_ref(),
+                &mut closed_egress,
+            )?
         };
 
         let config_attached = cfg
@@ -1280,6 +1354,10 @@ impl Firewall {
             xdp_links,
             primary: ifaces.to_vec(),
             attach_mode: mode,
+            guests: guard.guests().clone(),
+            closed_ingress,
+            closed_egress,
+            renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),
             applied_intent: AppliedIntent { current: true },
@@ -1319,29 +1397,55 @@ impl Firewall {
         fw.es_hooks.sync(&mut fw.ebpf, cfg, fw.persist.as_ref());
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
-        if let Some((prefix, policy)) = auto_attach {
-            fw.reconcile_auto_attach(&kernel_interfaces()?, prefix, mode, policy);
-            fw.sync_egress_attachments(cfg)?;
-        }
-        fw.sweep_unheld_pins();
+        fw.reconcile_auto_attach(&kernel_interfaces()?);
+        fw.remember_guests();
+        let all_replaced = fw.sweep_unheld_pins();
         if let Some(persist) = &fw.persist {
             persist.settle();
         }
+        if !cfg.state.persist && all_replaced {
+            fw.stop_persisting()?;
+        }
         Ok(fw)
+    }
+
+    /// Keep every hook for as long as this process lives, and no longer.
+    fn stop_persisting(&mut self) -> Result<()> {
+        let Some(persist) = self.persist.take() else {
+            return Ok(());
+        };
+        let ingress = (self.xdp_links.values_mut())
+            .chain(self.closed_ingress.values_mut().map(|(_, link)| link));
+        for link in ingress {
+            link.pin = None;
+        }
+        let tc = (self.egress_attached.values_mut())
+            .chain(self.closed_egress.values_mut())
+            .chain(self.bum_attached.values_mut())
+            .chain(self.es_hooks.links_mut());
+        for link in tc {
+            link.pin = None;
+        }
+        self.program_arrays = None;
+        persist.discard()?;
+        log::info!("removed the pins of the previous agent");
+        Ok(())
     }
 
     /// Remove every link pin no current attachment holds: hooks the previous
     /// agent had on interfaces this configuration no longer filters. A hook that
     /// this agent needs and could not take over stays, because the old policy is
-    /// better than none.
-    fn sweep_unheld_pins(&self) {
+    /// better than none; the result says whether there is none of those.
+    fn sweep_unheld_pins(&self) -> bool {
         let Some(persist) = &self.persist else {
-            return;
+            return true;
         };
         let held: HashSet<&std::path::Path> = (self.xdp_links.values())
+            .chain(self.closed_ingress.values().map(|(_, link)| link))
             .filter_map(InterfaceLink::pin_path)
             .chain(
                 (self.egress_attached.values())
+                    .chain(self.closed_egress.values())
                     .chain(self.bum_attached.values())
                     .chain(self.es_hooks.links())
                     .filter_map(InterfaceLink::pin_path),
@@ -1380,28 +1484,53 @@ impl Firewall {
         {
             warn!("removing the previous agent's program arrays: {error:#}");
         }
+        !kept
     }
 
     /// The firewall hooks that present interfaces need and do not have.
     fn missing_hooks(&self) -> HashSet<(HookKind, String)> {
         let present = |name: &String| if_nametoindex(name).is_ok();
+        let interfaces = kernel_interfaces().unwrap_or_else(|error| {
+            warn!("{error:#}");
+            Vec::new()
+        });
+        let automatic = (interfaces.iter())
+            .filter(|name| self.guests.attaches(name) && !self.closed_ingress.contains_key(*name));
         let named = (self.applied.interfaces.iter().map(|i| &i.name))
             .chain(&self.primary)
+            .chain(automatic)
             .filter(|name| !self.xdp_links.contains_key(*name) && present(name))
             .map(|name| (HookKind::Ingress, name.clone()));
         let egress = egress_interfaces(&self.applied, &self.egress_candidates(&self.applied), true)
             .into_iter()
             .filter(|name| !self.egress_attached.contains_key(name) && present(name))
             .map(|name| (HookKind::Egress, name));
-        named.chain(egress).collect()
+        let unclosed = self.ports_to_close(&self.applied, &interfaces);
+        (named.chain(egress))
+            .chain(unclosed.into_iter().flat_map(|name| {
+                [HookKind::Ingress, HookKind::Egress].map(|kind| (kind, name.clone()))
+            }))
+            .collect()
     }
 
-    /// The present interfaces that this configuration filters and that lack a
-    /// hook. The agent is ready once there are none.
-    pub fn unfiltered_interfaces(&self) -> BTreeSet<String> {
-        (self.missing_hooks().into_iter())
-            .map(|(_, name)| name)
-            .collect()
+    /// The present interfaces that lack a hook of this agent. It is ready once
+    /// there are none.
+    pub fn unfiltered_interfaces(&self) -> Unfiltered {
+        let missing = self.missing_hooks();
+        let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
+            .filter_map(|persist| persist.link_pins().ok())
+            .flatten()
+            .map(|(role, name, _)| (HookKind::of(role), name))
+            .chain((self.closed_ingress.keys()).map(|name| (HookKind::Ingress, name.clone())))
+            .chain((self.closed_egress.keys()).map(|name| (HookKind::Egress, name.clone())))
+            .collect();
+        let (held, open): (Vec<_>, Vec<_>) =
+            missing.into_iter().partition(|hook| pinned.contains(hook));
+        let names = |hooks: Vec<(HookKind, String)>| hooks.into_iter().map(|(_, name)| name);
+        Unfiltered {
+            open: names(open).collect(),
+            held: names(held).collect(),
+        }
     }
 
     /// Leave every pinned hook attached and enforcing when this process exits,
@@ -1547,6 +1676,11 @@ impl Firewall {
     }
 
     fn prune_stale_links(&mut self) {
+        self.follow_renamed_devices();
+        self.closed_ingress
+            .retain(|name, (_, link)| link.is_current(name));
+        self.closed_egress
+            .retain(|name, link| link.is_current(name));
         self.xdp_links.retain(|name, link| link.is_current(name));
         self.bum_attached.retain(|name, link| link.is_current(name));
         self.es_hooks.prune();
@@ -1627,6 +1761,14 @@ impl Firewall {
     /// rules exist in maps but no hook ever evaluates packets bound for it.
     fn egress_candidates(&self, cfg: &RuntimeConfig) -> Vec<String> {
         let mut names = self.explicit_egress_ifaces.clone();
+        // A port that only its prefix names is not in the configuration, where
+        // `egress_interfaces` looks for the policies that need this hook.
+        if (self.guests.policy_of_unnamed(cfg))
+            .and_then(|id| cfg.policies.iter().find(|policy| policy.id == id))
+            .is_some_and(policy_needs_egress)
+        {
+            names.extend(self.auto_attached.iter().cloned());
+        }
         if cfg
             .policies
             .iter()
@@ -1663,6 +1805,7 @@ impl Firewall {
                     .map(|(name, _)| name.clone())
                     .collect::<Vec<_>>(),
                 self.persist.as_ref(),
+                &mut self.closed_egress,
             )?;
             self.egress_attached.extend(links);
         }
@@ -1674,6 +1817,8 @@ impl Firewall {
         let desired = egress_interfaces(cfg, &self.egress_candidates(cfg), true);
         self.egress_attached
             .retain(|name, link| desired.contains(name) && link.is_current(name));
+        self.closed_egress
+            .retain(|name, _| self.closed_ingress.contains_key(name));
     }
 
     /// Attach the (already-loaded) program to one more interface and assign it a
@@ -1701,49 +1846,58 @@ impl Firewall {
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let held = self.closed_ingress.remove(iface);
+        let (chosen, link) =
+            attach_with_fallback(program, iface, mode, self.persist.as_ref(), held)?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:
-    /// attach any new interface whose name starts with `prefix`, and drop any
+    /// attach any new interface with the prefix of [`GuestPorts`], and drop any
     /// previously auto-attached interface that has since disappeared.
     ///
     /// A newly-attached interface gets the policy from the config's interface
-    /// assignments if listed, else `default_policy`.
-    pub fn reconcile_auto_attach(
-        &mut self,
-        present: &[String],
-        prefix: &str,
-        mode: AttachMode,
-        default_policy: PolicyId,
-    ) {
+    /// assignments if listed, else the one for all others. Without that one it
+    /// is closed.
+    pub fn reconcile_auto_attach(&mut self, present: &[String]) {
+        if self.guests.prefix.is_none() {
+            return;
+        }
         self.prune_stale_links();
+        let applied = self.applied.clone();
+        if let Err(error) = self.close_ports_without_policy(&applied) {
+            warn!("{error:#}");
+        }
+        let unnamed = self.guests.policy_of_unnamed(&applied);
         // Collect new candidates first (ends the immutable borrow before we mutate).
         let candidates: Vec<(String, PolicyId)> = present
             .iter()
-            .filter(|name| name.starts_with(prefix))
+            .filter(|name| self.guests.attaches(name))
             .filter(|name| !self.attached.iter().any(|(n, _)| n == *name))
-            .map(|name| {
-                let policy = self
-                    .applied
-                    .interfaces
-                    .iter()
+            .filter_map(|name| {
+                let policy = (applied.interfaces.iter())
                     .find(|i| i.name == *name)
                     .map(|i| i.policy)
-                    .unwrap_or(default_policy);
-                (name.clone(), policy)
+                    .or(unnamed)?;
+                Some((name.clone(), policy))
             })
             .collect();
+        let found = !candidates.is_empty();
         for (name, policy) in candidates {
-            match self.attach_iface(&name, mode, policy) {
+            match self.attach_iface(&name, self.attach_mode, policy) {
                 Ok(chosen) => {
                     self.auto_attached.insert(name.clone());
                     log::info!("auto-attached {name} -> policy {policy} ({chosen:?})");
                 }
                 Err(e) => warn!("auto-attach {name} failed: {e:#}"),
+            }
+        }
+        if found {
+            match self.sync_egress_attachments(&applied) {
+                Ok(()) => self.retire_egress_attachments(&applied),
+                Err(error) => warn!("egress hooks of new interfaces failed: {error:#}"),
             }
         }
 
@@ -1823,7 +1977,9 @@ impl Firewall {
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let held = self.closed_ingress.remove(iface);
+        let (chosen, link) =
+            attach_with_fallback(program, iface, mode, self.persist.as_ref(), held)?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
@@ -1849,7 +2005,12 @@ impl Firewall {
                 self.xdp_links.len(),
                 self.bum_attached.len(),
                 self.egress_attached.len(),
-            );
+            )
+            && !std::mem::take(&mut self.renamed);
+        let applied = self.applied.clone();
+        if let Err(error) = self.close_ports_without_policy(&applied) {
+            warn!("{error:#}");
+        }
         let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
 
         // A guest can recreate a TAP under the same name between two polls.
@@ -2453,6 +2614,7 @@ impl Firewall {
         };
         let mut host_still_current = true;
         let update = (|| -> Result<HashSet<MappingKey>> {
+            self.close_ports_without_policy(&merged)?;
             self.sync_egress_attachments(&merged)?;
             let egress_hooked = egress_interfaces(&merged, &self.egress_candidates(&merged), true);
             apply_config_quiesced(
@@ -2479,6 +2641,7 @@ impl Firewall {
             Ok(retained) => retained,
             Err(error) => {
                 let rollback = (|| -> Result<()> {
+                    self.close_ports_without_policy(&previous)?;
                     self.sync_egress_attachments(&previous)?;
                     let previous_plan = PolicyPlan::new(&self.ebpf, &previous, &previous_host)?;
                     let egress_hooked =
@@ -2558,6 +2721,7 @@ impl Firewall {
         self.retire_egress_attachments(&merged);
         self.retag_state(&merged);
         self.applied = merged;
+        self.remember_guests();
         self.route_ifindices = prepared.route_ifindices.clone();
         self.applied_host = prepared;
         let reopened = self.reopen_configuration();
@@ -6699,7 +6863,9 @@ const EGRESS_TAIL_PROGRAMS: [(u32, &str); 9] = [
 ];
 
 /// The XDP entry points `verify-ebpf` verifies.
-const VERIFIED_XDP: [&str; 11] = [
+const VERIFIED_XDP: [&str; 13] = [
+    closed::XDP_PROGRAM,
+    closed::RECOVERY_PROGRAM,
     "velstra",
     "velstra_main",
     "velstra_v4_state",
@@ -6714,7 +6880,8 @@ const VERIFIED_XDP: [&str; 11] = [
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 19] = [
+const VERIFIED_TC: [&str; 20] = [
+    closed::TC_PROGRAM,
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -6780,6 +6947,13 @@ fn interface_policies(cfg: &RuntimeConfig) -> Vec<(String, PolicyId)> {
     (cfg.interfaces.iter())
         .map(|i| (i.name.clone(), i.policy))
         .collect()
+}
+
+/// Whether an interface with this policy is only filtered with the egress hook.
+fn policy_needs_egress(policy: &PolicyConfig) -> bool {
+    policy.global.has_flag(ConfigFlags::STATEFUL)
+        || policy.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+        || (policy.port_rules.iter()).any(|rule| rule.scope & PORT_RULE_OUT_ONLY != 0)
 }
 
 /// The interfaces start-up attaches the egress hook to: those
@@ -6860,6 +7034,7 @@ fn attach_egress(
     ebpf: &mut Ebpf,
     ifaces: &[String],
     persist: Option<&crate::persist::Persist>,
+    closed: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
 ) -> Result<BTreeMap<String, InterfaceLink<SchedClassifierLink>>> {
     for (slot, name) in EGRESS_TAIL_PROGRAMS {
         let fd = {
@@ -6890,7 +7065,8 @@ fn attach_egress(
     let mut links = BTreeMap::new();
     for iface in ifaces {
         let role = crate::persist::LinkRole::Egress;
-        let link = attach_tc(program, iface, role, persist, |program| {
+        let held = closed.remove(iface);
+        let link = attach_tc(program, iface, role, persist, held, |program| {
             let id = program
                 .attach(iface, TcAttachType::Egress)
                 .with_context(|| format!("attaching TC egress program to {iface}"))?;
@@ -6903,26 +7079,39 @@ fn attach_egress(
     Ok(links)
 }
 
-/// One TC hook: adopt the previous agent's pinned one when persisting, else
-/// `attach` it (and pin it when persisting). A TCX interface takes several
-/// programs, so a pin that is not adopted must be removed before attaching —
-/// two egress firewalls in a row would enforce the old policy and the new one.
+/// One TC hook: switch over the one `held`, adopt the previous agent's pinned
+/// one when persisting, else `attach` it (and pin it when persisting). A TCX
+/// interface takes several programs, so one that could not be switched over is
+/// removed, but only when the new one is in place.
 fn attach_tc(
     program: &mut SchedClassifier,
     iface: &str,
     role: crate::persist::LinkRole,
     persist: Option<&crate::persist::Persist>,
+    held: Option<InterfaceLink<SchedClassifierLink>>,
     attach: impl Fn(&mut SchedClassifier) -> Result<SchedClassifierLink>,
 ) -> Result<InterfaceLink<SchedClassifierLink>> {
     let ifindex = if_nametoindex(iface)?;
     // Idempotent: a pre-existing clsact qdisc is fine.
     let _ = qdisc_add_clsact(iface);
+    if let Some(held) = held.filter(|held| held.is_current(iface)) {
+        let (link, id, pin) = held.into_parts();
+        let switched = program
+            .attach_to_link(link)
+            .and_then(|id| program.take_link(id));
+        match switched {
+            Ok(link) => return InterfaceLink::new(iface, ifindex, link, id, pin),
+            Err(error) => warn!("{iface}: switching the {role:?} hook over failed: {error}"),
+        }
+    }
     let Some(persist) = persist else {
-        return InterfaceLink::new(iface, ifindex, attach(program)?);
+        let link = attach(program)?;
+        let id = tc_link_id(&link);
+        return InterfaceLink::new(iface, ifindex, link, id, None);
     };
     let path = persist.link_path(role, iface);
     if path.exists() {
-        match swap_pinned::<SchedClassifierLink>(&path, |link| {
+        match swap_pinned::<SchedClassifierLink>(&path, ifindex, |link| {
             let id = program.attach_to_link(link)?;
             Ok(program.take_link(id)?)
         }) {
@@ -6934,29 +7123,37 @@ fn attach_tc(
                     link_id,
                     settled,
                 };
-                return InterfaceLink::with_pin(iface, ifindex, link, Some(pin));
+                return InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin));
             }
             Err(error) => {
                 warn!(
                     "{iface}: not adopting {}: {error:#}; attaching afresh",
                     path.display()
                 );
-                crate::persist::remove_pin(&path)?;
+                persist.follow_devices()?;
             }
         }
     }
     let link = attach(program)?;
-    if <&aya::programs::links::FdLink>::try_from(&link).is_err() {
+    if tc_link_id(&link).is_none() {
         warn!("{iface}: the {role:?} hook is a netlink tc filter (no TCX); it cannot be pinned");
-        return InterfaceLink::new(iface, ifindex, link);
+        return InterfaceLink::new(iface, ifindex, link, None, None);
     }
     match pin_link::<SchedClassifierLink>(link, &path, persist) {
-        Ok((link, pin)) => InterfaceLink::with_pin(iface, ifindex, link, Some(pin)),
+        Ok((link, pin)) => InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin)),
         Err(error) => {
             warn!("{iface}: {error:#}; this {role:?} hook will not survive the agent");
-            InterfaceLink::new(iface, ifindex, attach(program)?)
+            let link = attach(program)?;
+            let id = tc_link_id(&link);
+            InterfaceLink::new(iface, ifindex, link, id, None)
         }
     }
+}
+
+/// The kernel ID of a TCX attachment; a netlink filter has none.
+fn tc_link_id(link: &SchedClassifierLink) -> Option<u32> {
+    let link = <&aya::programs::links::FdLink>::try_from(link).ok()?;
+    Some(link.info().ok()?.id())
 }
 
 /// Load the B2 `velstra_bum` TC classifier and attach it at **ingress** on each
@@ -6993,7 +7190,7 @@ fn attach_bum_ingress(
     let mut links = BTreeMap::new();
     for iface in ifaces {
         let role = crate::persist::LinkRole::Bum;
-        let link = attach_tc(program, iface, role, persist, |program| {
+        let link = attach_tc(program, iface, role, persist, None, |program| {
             let id = program
                 .attach(iface, TcAttachType::Ingress)
                 .with_context(|| format!("attaching TC BUM-replication program to {iface}"))?;
@@ -7005,19 +7202,31 @@ fn attach_bum_ingress(
     Ok(links)
 }
 
-/// Attach `program` to `iface`: adopt the previous agent's pinned attachment
-/// when persisting, else walk the candidate modes for `mode` until one
-/// succeeds (and pin the result when persisting).
+/// Attach `program` to `iface`: switch over the attachment `held`, adopt the
+/// previous agent's pinned one when persisting, else walk the candidate modes
+/// for `mode` until one succeeds (and pin the result when persisting).
 fn attach_with_fallback(
     program: &mut Xdp,
     iface: &str,
     mode: AttachMode,
     persist: Option<&crate::persist::Persist>,
+    held: Option<(XdpMode, InterfaceLink<XdpLink>)>,
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
     let ifindex = if_nametoindex(iface)?;
+    if let Some((chosen, held)) = held.filter(|(_, held)| held.is_current(iface)) {
+        let (link, id, pin) = held.into_parts();
+        let switched = program
+            .attach_to_link(link)
+            .and_then(|id| program.take_link(id));
+        match switched {
+            Ok(link) => {
+                return Ok((chosen, InterfaceLink::new(iface, ifindex, link, id, pin)?));
+            }
+            Err(error) => warn!("{iface}: switching the XDP attachment over failed: {error}"),
+        }
+    }
     let Some(persist) = persist else {
-        let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
-        return Ok((chosen, InterfaceLink::new(iface, ifindex, link)?));
+        return attach_unpinned(program, iface, ifindex, mode);
     };
     if let Some(adopted) = adopt_xdp(program, iface, ifindex, mode, persist)? {
         return Ok(adopted);
@@ -7027,16 +7236,32 @@ fn attach_with_fallback(
     match pin_link::<XdpLink>(link, &path, persist) {
         Ok((link, pin)) => Ok((
             chosen,
-            InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
+            InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin))?,
         )),
         Err(error) => {
             // The failed pin released the attachment; take one that at least
             // lives as long as this agent.
             warn!("{iface}: {error:#}; this XDP attachment will not survive the agent");
-            let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
-            Ok((chosen, InterfaceLink::new(iface, ifindex, link)?))
+            attach_unpinned(program, iface, ifindex, mode)
         }
     }
+}
+
+fn attach_unpinned(
+    program: &mut Xdp,
+    iface: &str,
+    ifindex: u32,
+    mode: AttachMode,
+) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
+    use aya::programs::links::FdLink;
+    let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    let link = FdLink::try_from(link).context("the XDP attachment is not a bpf_link")?;
+    let id = link.info().context("reading the new link")?.id();
+    let link = XdpLink::try_from(link).context("re-typing the new link")?;
+    Ok((
+        chosen,
+        InterfaceLink::new(iface, ifindex, link, Some(id), None)?,
+    ))
 }
 
 fn attach_xdp_fresh(
@@ -7064,9 +7289,9 @@ fn attach_xdp_fresh(
 }
 
 /// Swap `program` into the previous agent's pinned XDP attachment on `iface`
-/// (one atomic `bpf_link_update`: the interface is never unfiltered). A pin
-/// that cannot be adopted — another mode, a link whose interface was
-/// recreated — is removed so the fresh attach is not refused.
+/// (one atomic `bpf_link_update`: the interface is never unfiltered). It keeps
+/// its mode, because another one would need a moment without a filter. A pin that
+/// cannot be adopted stays: the old policy is better than none.
 fn adopt_xdp(
     program: &mut Xdp,
     iface: &str,
@@ -7076,38 +7301,49 @@ fn adopt_xdp(
 ) -> Result<Option<(XdpMode, InterfaceLink<XdpLink>)>> {
     for (name, path) in persist.xdp_pins(iface)? {
         let chosen = xdp_mode_of(name);
-        if mode.candidates().contains(&chosen) {
-            match swap_pinned::<XdpLink>(&path, |link| {
-                let id = program.attach_to_link(link)?;
-                Ok(program.take_link(id)?)
-            }) {
-                Ok((link, link_id)) => {
-                    log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
-                    let settled = persist.settled();
-                    let pin = LinkPin {
-                        path,
-                        link_id,
-                        settled,
-                    };
-                    return Ok(Some((
-                        chosen,
-                        InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
-                    )));
+        match swap_pinned::<XdpLink>(&path, ifindex, |link| {
+            let id = program.attach_to_link(link)?;
+            Ok(program.take_link(id)?)
+        }) {
+            Ok((link, link_id)) => {
+                log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
+                if !mode.candidates().contains(&chosen) {
+                    warn!(
+                        "{iface} keeps its {chosen:?} attachment; `velstra release-datapath` \
+                         before the start allows another mode, and opens the node meanwhile"
+                    );
                 }
-                Err(error) => warn!(
+                let settled = persist.settled();
+                let pin = LinkPin {
+                    path,
+                    link_id,
+                    settled,
+                };
+                return Ok(Some((
+                    chosen,
+                    InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin))?,
+                )));
+            }
+            Err(error) => {
+                warn!(
                     "{iface}: not adopting {}: {error:#}; attaching afresh",
                     path.display()
-                ),
+                );
+                persist.follow_devices()?;
             }
         }
-        crate::persist::remove_pin(&path)?;
     }
     Ok(None)
 }
 
 /// Open the pinned link at `path` and hand it to `update`, which swaps the new
-/// program in. Returns the updated link and its kernel id.
-fn swap_pinned<L>(path: &std::path::Path, update: impl FnOnce(L) -> Result<L>) -> Result<(L, u32)>
+/// program in. Returns the updated link and its kernel id. A pin is named after
+/// an interface, but its link follows the device it was attached to.
+fn swap_pinned<L>(
+    path: &std::path::Path,
+    ifindex: u32,
+    update: impl FnOnce(L) -> Result<L>,
+) -> Result<(L, u32)>
 where
     L: TryFrom<aya::programs::links::FdLink, Error = aya::programs::links::LinkError>,
 {
@@ -7115,6 +7351,11 @@ where
         aya::programs::links::PinnedLink::from_pin(path).context("opening the pin")?,
     );
     let link_id = link.info().context("reading the pinned link")?.id();
+    let device = crate::persist::link_facts(link_id)?.ifindex;
+    anyhow::ensure!(
+        device == ifindex,
+        "it is on interface {device}, not on {ifindex}"
+    );
     let typed = L::try_from(link).context("the pin is not this kind of attachment")?;
     Ok((update(typed).context("bpf_link_update")?, link_id))
 }

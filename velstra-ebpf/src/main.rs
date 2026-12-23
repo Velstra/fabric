@@ -8031,3 +8031,6 @@ static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
 // record carries the line it was logged from, so a module declared above would
 // shift every later line and change the bytes of existing programs that log.
 mod spb;
+
+// For ports without a valid configuration. Last for the same reason.
+mod closed;

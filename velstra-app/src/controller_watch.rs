@@ -6,9 +6,9 @@
 //! connection; this module leaves a dead one and asks the next controller.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     hash::{BuildHasher, BuildHasherDefault, RandomState},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use log::{info, warn};
@@ -36,6 +36,8 @@ pub struct ConfigFeed {
     backoff: Backoff,
     /// The mark of the last config returned.
     held: Option<FabricMark>,
+    /// Since when each controller has sent only configs that are not applied.
+    refused: BTreeMap<String, Instant>,
 }
 
 struct Open {
@@ -56,7 +58,14 @@ impl ConfigFeed {
             stream: None,
             backoff: Backoff::new(),
             held: None,
+            refused: BTreeMap::new(),
         }
+    }
+
+    /// Continue from a config that is in force already: one that would take the
+    /// node back from it is refused.
+    pub fn resume(&mut self, config: &NodeConfig) {
+        self.held = config.mark;
     }
 
     /// Wait for the next config. The first one after every (re)connect is
@@ -82,12 +91,18 @@ impl ConfigFeed {
                     Ok(()) => {
                         self.backoff.reset();
                         open.version = Some(config.version);
+                        self.refused.remove(&open.endpoint);
                         return config;
                     }
-                    Err(reason) => warn!(
-                        "not applying the config from {}, keeping the last one: {reason}",
-                        open.endpoint
-                    ),
+                    Err(reason) => {
+                        let since = (self.refused.entry(open.endpoint.clone()))
+                            .or_insert_with(Instant::now);
+                        warn!(
+                            "ignoring the config from {} for {} s now, the last one stays: {reason}",
+                            open.endpoint,
+                            since.elapsed().as_secs()
+                        );
+                    }
                 },
                 Ok(None) => warn!("{} closed the config stream; reconnecting", open.endpoint),
                 Err(e) => warn!("lost controller {}: {e}; reconnecting", open.endpoint),
@@ -166,7 +181,8 @@ fn admit(held: &mut Option<FabricMark>, config: &NodeConfig) -> Result<(), Strin
         (Some(_), None) => {
             return Err(
                 "it does not say how old it is. If this controller replaces a \
-                 cluster, or an upgrade was undone, restart this agent"
+                 cluster, or an upgrade was undone, stop this agent, run \
+                 `velstra forget-configuration` and start it again"
                     .into(),
             );
         }
@@ -219,8 +235,6 @@ fn random_part(limit: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::controller_client::fake::{Controller, config};
 

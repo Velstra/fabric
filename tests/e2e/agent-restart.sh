@@ -20,49 +20,10 @@ source ./lib.sh
 source ./controllers.sh
 # shellcheck source=enforcement.sh
 source ./enforcement.sh
+# shellcheck source=agents.sh
+source ./agents.sh
 # shellcheck disable=SC2034 # read by enforcement.sh
 WRITERS=1
-
-# `ip netns exec` gives every command a new /sys, and with it no bpffs. One
-# process keeps a mount namespace in which the pins of the node outlive agents.
-node_keeper() {
-  ip netns exec node sh -c 'mount -t bpf bpf /sys/fs/bpf && exec sleep infinity' &
-  KEEPER=$!
-  _AGENTS+=("$KEEPER")
-  wait_for 5 on_node mountpoint -q /sys/fs/bpf
-}
-on_node() { nsenter -t "$KEEPER" -m -n "$@"; }
-
-agent_begin() { # args...
-  LAST_LOG="$WORKDIR/agent-$RANDOM.log"
-  # Not through a function: the PID must be the agent's own.
-  nsenter -t "$KEEPER" -m -n env ${NOTIFY:+NOTIFY_SOCKET="$NOTIFY"} "$BIN" run --xdp-mode skb \
-    --stats-interval 1 --node-id n1 --controller "$(control 1)" "$@" >"$LAST_LOG" 2>&1 &
-  LAST_PID=$!
-  _AGENTS+=("$LAST_PID")
-}
-live() { grep -q 'Velstra is live' "$LAST_LOG" 2>/dev/null; }
-agent_end() { # signal
-  kill "-$1" "$LAST_PID" 2>/dev/null
-  wait "$LAST_PID" 2>/dev/null
-}
-agent_again() { # signal seconds-without args...
-  local signal=$1 without=$2
-  shift 2
-  agent_end "$signal"
-  sleep "$without"
-  agent_begin "$@"
-  wait_for 20 live || bad "the agent did not start again"
-}
-tc_hooks() { on_node find /sys/fs/bpf/velstra/links -name "$1-*" | wc -l; }
-
-single_controller() { # args...
-  ip netns exec c1 "$CTL" serve --listen 10.99.0.1:50051 --admin-listen 10.99.0.1:50052 \
-    --poll-interval 1 "$@" >>"$WORKDIR/c1.log" 2>&1 &
-  # shellcheck disable=SC2034 # read by controllers.sh
-  CTL_PID[1]=$!
-  _AGENTS+=("$!")
-}
 
 fails_to_start() {
   agent_end KILL
@@ -137,7 +98,11 @@ overlay() {
   wait_for 20 live || bad "no agent starts after a failed one"
 
   hold "the agent starts again and no controller answers" 8 without_controller
-  if live; then bad "the agent started without a controller"; fi
+  if live; then
+    ok "it has its last configuration in force"
+  else
+    bad "the agent waits for a controller although it has a configuration"
+  fi
   agent_end TERM
   if on_node "$BIN" release-datapath >/dev/null && wait_for 5 answered; then
     ok "release-datapath removes the hooks"
@@ -195,6 +160,7 @@ files() {
   single_controller --config-dir "$WORKDIR/nodes"
   # The refused guest is not named in the file.
   AUTO=(--auto-attach 'tap-ref*' --auto-policy 7)
+  STATE="$WORKDIR/state-files"
   agent_begin "${AUTO[@]}"
   wait_for 20 live || { bad "agent start"; return; }
   wait_for 10 refused || { bad "the file's policy is not in force"; return; }

@@ -14,9 +14,9 @@ use std::{
     },
 };
 
-/// The hooks are in place.
-pub fn ready() {
-    tell("READY=1\nSTATUS=The data plane is in place");
+/// Whatever waits for the agent may start.
+pub fn ready(status: &str) {
+    tell(&format!("READY=1\nSTATUS={status}"));
 }
 
 /// What the agent is doing, for `systemctl status`.

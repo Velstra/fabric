@@ -21,7 +21,9 @@
 //!
 //! One agent at a time owns the directory, by a lock that ends with its
 //! process. A start that fails detaches nothing: hooks are only taken away once
-//! the agent has all of its own in place (see [`Persist::settle`]).
+//! the agent has all of its own in place (see [`Persist::settle`]). That holds as
+//! well for an agent that does not persist its own: it takes over what is pinned
+//! and removes the pins afterwards.
 
 use std::{
     fs::File,
@@ -42,6 +44,9 @@ use aya::{
 use log::{info, warn};
 
 use crate::state_tables::Sizing;
+
+mod hooks;
+pub use hooks::{PinnedHook, interface_name, link_facts};
 
 /// Where everything is pinned. Must be on bpffs.
 pub const ROOT: &str = "/sys/fs/bpf/velstra";
@@ -244,6 +249,15 @@ pub fn parse_link_file(file: &str) -> Option<(LinkRole, &str)> {
     valid_iface(iface).then_some((LinkRole::Xdp(mode), iface))
 }
 
+/// Where the pin at `path` is once its interface is called `iface`.
+pub fn renamed_pin(path: &Path, iface: &str) -> PathBuf {
+    let file = path.file_name().and_then(|file| file.to_str());
+    match file.and_then(parse_link_file) {
+        Some((role, _)) => path.with_file_name(link_file(role, iface)),
+        None => path.to_path_buf(),
+    }
+}
+
 fn valid_iface(name: &str) -> bool {
     !name.is_empty() && name.len() < 16 && !name.contains(['/', '\0'])
 }
@@ -264,6 +278,18 @@ pub struct StateDir {
     /// The previous agent's maps are reused; `false` means fresh tables.
     pub adopted: bool,
 }
+
+/// Another agent owns the pin directory.
+#[derive(Debug)]
+pub struct Busy(PathBuf);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another running agent uses {}", self.0.display())
+    }
+}
+
+impl std::error::Error for Busy {}
 
 impl Persist {
     /// Open (creating if needed) the pin directory under `root`, which must be
@@ -294,6 +320,10 @@ impl Persist {
 
     pub fn unsettle(&self) {
         self.settled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled.load(Ordering::SeqCst)
     }
 
     /// Shared with every hook, which asks it when dropped.
@@ -389,8 +419,8 @@ impl Persist {
         Ok(pins)
     }
 
-    /// Pin this agent's tail-call program arrays (see [`PROGRAM_ARRAYS`]) in a
-    /// directory no other agent uses. Returns that directory.
+    /// Pin this agent's tail-call program arrays (see [`PROGRAM_ARRAYS`]) and its
+    /// gate in a directory no other agent uses. Returns that directory.
     pub fn pin_program_arrays(&self, ebpf: &aya::Ebpf) -> Result<PathBuf> {
         let generation = format!(
             "{PROGS_PREFIX}{}-{}",
@@ -401,7 +431,7 @@ impl Persist {
         );
         let dir = self.root.join(generation);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        for name in PROGRAM_ARRAYS {
+        for name in PROGRAM_ARRAYS.into_iter().chain([hooks::GATE]) {
             ebpf.map(name)
                 .with_context(|| format!("{name} missing"))?
                 .pin(dir.join(name))
@@ -424,6 +454,12 @@ impl Persist {
         Ok(())
     }
 
+    /// Remove every pin. What this process holds itself stays attached until it
+    /// ends.
+    pub fn discard(self) -> Result<()> {
+        remove_tree(&self.root)
+    }
+
     /// Detach every pinned link and drop every pinned state map. Refused while
     /// an agent uses them.
     pub fn release(root: &Path) -> Result<()> {
@@ -442,7 +478,7 @@ fn lock(root: &Path) -> Result<File> {
     if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
-            bail!("another running agent uses {}", root.display());
+            return Err(Busy(root.to_owned()).into());
         }
         return Err(error).with_context(|| format!("locking {}", root.display()));
     }
@@ -602,6 +638,8 @@ mod tests {
         ] {
             let file = link_file(role, iface);
             assert_eq!(parse_link_file(&file), Some((role, iface)), "{file}");
+            let renamed = renamed_pin(Path::new("/pins/").join(&file).as_path(), "other");
+            assert_eq!(renamed, Path::new("/pins/").join(link_file(role, "other")));
         }
         for foreign in [
             "xdp-",

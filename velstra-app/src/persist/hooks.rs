@@ -1,0 +1,284 @@
+//! What the kernel says about the pinned hooks: which device each one sits on,
+//! and whether the programs behind it still admit anything.
+//!
+//! Pins are named after interfaces, but a hook follows its device. While no
+//! agent runs, a device can be renamed, or deleted and created again.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::PathBuf,
+};
+
+use anyhow::{Context, Result};
+use aya::{
+    maps::{Array, Map, MapData},
+    programs::links::{FdLink, PinnedLink},
+};
+use log::{info, warn};
+use velstra_common::CONFIG_READY;
+
+use super::{LINKS, LinkRole, PROGS_PREFIX, Persist, link_file, parse_link_file, read_dir};
+
+/// The map that says whether a generation of programs has a complete
+/// configuration. Pinned beside its program arrays.
+pub(super) const GATE: &str = "APPLY_STATE";
+/// A hook on its way to another name. Interrupted, it is found by this.
+const MOVING: &str = "moving-";
+
+/// What the kernel knows about an attachment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkFacts {
+    pub program: u32,
+    /// Zero once the device is gone.
+    pub ifindex: u32,
+}
+
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
+const BPF_LINK_GET_FD_BY_ID: libc::c_int = 30;
+
+#[repr(C)]
+struct IdAttr {
+    id: u32,
+    next: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct InfoAttr {
+    fd: u32,
+    length: u32,
+    info: u64,
+}
+
+/// `struct bpf_link_info` up to the union, whose first field is the ifindex for
+/// an XDP and for a TCX attachment. Aya does not expose it.
+#[repr(C)]
+#[derive(Default)]
+struct RawLinkInfo {
+    kind: u32,
+    id: u32,
+    program: u32,
+    padding: u32,
+    ifindex: u32,
+    attach_type: u32,
+}
+
+fn bpf<T>(command: libc::c_int, attributes: &T) -> io::Result<libc::c_long> {
+    // SAFETY: the kernel reads `size_of::<T>()` bytes of a struct laid out as
+    // the command wants it, and writes only through the pointer in `InfoAttr`.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            command,
+            std::ptr::from_ref(attributes),
+            size_of::<T>(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(result)
+}
+
+/// Look up the XDP or TCX attachment with the kernel ID `id`.
+pub fn link_facts(id: u32) -> io::Result<LinkFacts> {
+    let link = bpf(
+        BPF_LINK_GET_FD_BY_ID,
+        &IdAttr {
+            id,
+            next: 0,
+            flags: 0,
+        },
+    )?;
+    // SAFETY: the kernel has just given this descriptor to us.
+    let link = unsafe { OwnedFd::from_raw_fd(link as i32) };
+    let mut info = RawLinkInfo::default();
+    bpf(
+        BPF_OBJ_GET_INFO_BY_FD,
+        &InfoAttr {
+            fd: link.as_raw_fd() as u32,
+            length: size_of::<RawLinkInfo>() as u32,
+            info: std::ptr::from_mut(&mut info) as u64,
+        },
+    )?;
+    Ok(LinkFacts {
+        program: info.program,
+        ifindex: info.ifindex,
+    })
+}
+
+/// The present name of the interface with this index in our namespace.
+pub fn interface_name(ifindex: u32) -> Option<String> {
+    let mut buffer = [0u8; libc::IF_NAMESIZE];
+    // SAFETY: the buffer has the size the call asks for.
+    let found = unsafe { libc::if_indextoname(ifindex, buffer.as_mut_ptr().cast()) };
+    if ifindex == 0 || found.is_null() {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&buffer).ok()?;
+    name.to_str().ok().map(str::to_owned)
+}
+
+/// One pinned hook.
+#[derive(Debug)]
+pub struct PinnedHook {
+    pub role: LinkRole,
+    pub iface: String,
+    pub path: PathBuf,
+    pub facts: LinkFacts,
+}
+
+/// The programs of one start of an agent.
+struct Generation {
+    dir: PathBuf,
+    /// The kernel ID and the content of its [`GATE`]. An earlier version did not
+    /// pin it.
+    gate: Option<(u32, u32)>,
+}
+
+impl Persist {
+    /// Every pinned hook with what the kernel knows about it.
+    pub fn hooks(&self) -> Result<Vec<PinnedHook>> {
+        let mut hooks = Vec::new();
+        for (role, iface, path) in self.link_pins()? {
+            match pinned_facts(&path) {
+                Ok(facts) => hooks.push(PinnedHook {
+                    role,
+                    iface,
+                    path,
+                    facts,
+                }),
+                Err(error) => warn!("reading {}: {error:#}", path.display()),
+            }
+        }
+        Ok(hooks)
+    }
+
+    /// Give every pin the present name of the device its hook sits on, and
+    /// remove those whose device is gone.
+    pub fn follow_devices(&self) -> Result<()> {
+        let mut moving = Vec::new();
+        for (number, entry) in read_dir(&self.root.join(LINKS))?.into_iter().enumerate() {
+            let path = entry.path();
+            let file = entry.file_name().to_string_lossy().into_owned();
+            // "moving-<number>-<pin name>" after an interruption.
+            let pin = file
+                .strip_prefix(MOVING)
+                .and_then(|rest| rest.split_once('-'))
+                .map_or(file.as_str(), |(_, pin)| pin);
+            let Some((role, iface)) = parse_link_file(pin) else {
+                continue;
+            };
+            let facts = match pinned_facts(&path) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    warn!("reading {}: {error:#}", path.display());
+                    continue;
+                }
+            };
+            let Some(name) = interface_name(facts.ifindex) else {
+                info!("{iface} is gone; removing its {role:?} hook");
+                super::remove_pin(&path)?;
+                continue;
+            };
+            if file != link_file(role, &name) {
+                // Two devices may have swapped their names.
+                let temporary = path.with_file_name(format!("{MOVING}{number}-{pin}"));
+                std::fs::rename(&path, &temporary)
+                    .with_context(|| format!("renaming {}", path.display()))?;
+                moving.push((temporary, role, iface.to_owned(), name));
+            }
+        }
+        for (temporary, role, before, name) in moving {
+            info!("{before} is now called {name}; its {role:?} hook goes with it");
+            std::fs::rename(&temporary, self.link_path(role, &name))
+                .with_context(|| format!("renaming {}", temporary.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The hooks whose programs refuse everything, because the agent they belong
+    /// to was interrupted while it changed its configuration.
+    pub fn cut_off_hooks(&self) -> Result<Vec<PinnedHook>> {
+        let shut: HashSet<u32> = (self.generations()?.iter())
+            .filter_map(|generation| generation.gate)
+            .filter(|(_, state)| *state != CONFIG_READY)
+            .map(|(id, _)| id)
+            .collect();
+        if shut.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hooks = self.hooks()?;
+        let maps = maps_of_programs(&hooks);
+        Ok((hooks.into_iter())
+            .filter(|hook| {
+                (maps.get(&hook.facts.program))
+                    .is_some_and(|maps| maps.iter().any(|map| shut.contains(map)))
+            })
+            .collect())
+    }
+
+    /// Remove the programs of starts that failed. Those a hook still runs stay.
+    pub fn sweep_unused_generations(&self) -> Result<()> {
+        let generations = self.generations()?;
+        let hooks = self.hooks()?;
+        let used: HashSet<u32> = (maps_of_programs(&hooks).into_values()).flatten().collect();
+        for generation in generations {
+            if generation.gate.is_some_and(|(id, _)| !used.contains(&id)) {
+                info!("removing the programs of a start that failed");
+                super::remove_tree(&generation.dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn generations(&self) -> Result<Vec<Generation>> {
+        let mut generations = Vec::new();
+        for entry in read_dir(&self.root)? {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(PROGS_PREFIX)
+            {
+                let dir = entry.path();
+                let gate = dir.join(GATE);
+                let gate = if gate.exists() {
+                    Some(read_gate(&gate).with_context(|| format!("reading {}", gate.display()))?)
+                } else {
+                    None
+                };
+                generations.push(Generation { dir, gate });
+            }
+        }
+        Ok(generations)
+    }
+}
+
+fn pinned_facts(path: &std::path::Path) -> Result<LinkFacts> {
+    let link = FdLink::from(PinnedLink::from_pin(path).context("opening the pin")?);
+    let id = link.info().context("reading the link")?.id();
+    link_facts(id).context("reading the link's device")
+}
+
+fn read_gate(path: &std::path::Path) -> Result<(u32, u32)> {
+    let data = MapData::from_pin(path)?;
+    let id = data.info()?.id();
+    let gate: Array<_, u32> = Array::try_from(Map::Array(data))?;
+    Ok((id, gate.get(&0, 0)?))
+}
+
+/// The maps each program behind `hooks` uses.
+fn maps_of_programs(hooks: &[PinnedHook]) -> HashMap<u32, Vec<u32>> {
+    let wanted: HashSet<u32> = hooks.iter().map(|hook| hook.facts.program).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    // Programs of others come and go while we list them.
+    aya::programs::loaded_programs()
+        .filter_map(Result::ok)
+        .filter(|program| wanted.contains(&program.id()))
+        .filter_map(|program| Some((program.id(), program.map_ids().ok()??)))
+        .collect()
+}

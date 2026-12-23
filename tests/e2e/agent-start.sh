@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Velstra agent starts under bad conditions: the host stays reachable, and no
+# guest is ever without a filter.
+#
+# The agent before was killed during an update, the node was rebooted, no
+# controller answers, devices have other names than before, or a start fails.
+#
+#   sudo ./tests/e2e/agent-start.sh
+#
+# Needs root (loads eBPF), iproute2, ping, python3, a kernel with TCX (6.6), and
+# the release binaries:
+#   cargo build --release
+
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+# shellcheck source=lib.sh
+source ./lib.sh
+# shellcheck source=controllers.sh
+source ./controllers.sh
+# shellcheck source=enforcement.sh
+source ./enforcement.sh
+# shellcheck source=agents.sh
+source ./agents.sh
+
+UPLINK=10.99.0.10 # of the node; its controller is only reachable through it
+# shellcheck disable=SC2034 # read by enforcement.sh
+FROM=routed TO=192.168.102.10
+
+node_file() { # [more lines]
+  cat >"$WORKDIR/nodes/.n1" <<TOML
+[[policy]]
+id = 7
+default_action = "drop"
+drop_icmp = true
+[[policy]]
+id = 8
+[[interface]]
+name = "tap-refused"
+policy = 7
+[[interface]]
+name = "tap-routed"
+policy = 8
+${1:-}
+TOML
+  mv "$WORKDIR/nodes/.n1" "$WORKDIR/nodes/n1.toml"
+}
+controller() { single_controller --config-dir "$WORKDIR/nodes"; }
+
+host_answers() { nse ops ping -c1 -W1 "$UPLINK" >/dev/null 2>&1; }
+opens() { # port
+  nse ops timeout 1 python3 -c "import socket; socket.create_connection(('$UPLINK', $1), 1)" 2>/dev/null
+}
+routed() { nse routed ping -c1 -W1 192.168.102.10 >/dev/null 2>&1; }
+routed_refused() { ! routed; }
+generations() { on_node find /sys/fs/bpf/velstra -maxdepth 1 -name 'progs-*' | wc -l; }
+state_lost() { find "$STATE" -type f -delete; }
+
+# The agent dies between closing its gate and opening it again.
+killed_during_an_update() {
+  agent_end KILL
+  local gate
+  for gate in $(on_node find /sys/fs/bpf/velstra -name APPLY_STATE); do
+    on_node python3 "$PWD/probe.py" gate "$gate" 1
+  done
+}
+reboot() {
+  agent_end KILL
+  on_node umount /sys/fs/bpf
+  on_node mount -t bpf bpf /sys/fs/bpf
+}
+rename_link() { # from to
+  nse node ip link set "$1" down
+  nse node ip link set "$1" name "$2"
+  nse node ip link set "$2" up
+}
+# Addresses and neighbours go with the device; only routes are lost, and they
+# come back with the link.
+swap_names() {
+  rename_link tap-refused swap
+  rename_link tap-routed tap-refused
+  rename_link swap tap-routed
+  nse node ip neigh replace 192.168.100.12 dev tap-routed lladdr "$(mac_of refused)"
+}
+
+interrupted() {
+  section "agent start — after a kill during an update"
+  controller
+  agent_begin --iface eth0
+  wait_for 20 live || { bad "agent start"; return; }
+  if ! wait_for 10 refused || ! routed || ! host_answers; then
+    bad "the policy is not in force"
+    return
+  fi
+  killed_during_an_update
+  if host_answers; then
+    bad "the interrupted update does not cut the host off, so nothing here proves anything"
+    return
+  fi
+  controller_kill 1
+  hold_policy "a start without a controller" 6 agent_begin --iface eth0
+  if live && host_answers && routed; then
+    ok "the last configuration is in force and the host is reachable"
+  else
+    bad "the host stays cut off"
+  fi
+
+  killed_during_an_update
+  state_lost
+  hold_policy "a start without a controller and without a configuration" 5 agent_begin --iface eth0
+  if live; then bad "the agent runs without a configuration"; fi
+  if host_answers && opens 22; then
+    ok "the host answers, and accepts a login"
+  else
+    bad "nobody reaches the host"
+    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
+  fi
+  if opens 8080; then bad "the host is open meanwhile"; else ok "its other services stay closed"; fi
+  if routed; then bad "a guest is open meanwhile"; else ok "guests stay closed"; fi
+  controller
+  if wait_for 20 live && wait_for 10 routed && refused && opens 8080; then
+    ok "the controller is reached through the uplink, and its configuration applies"
+  else
+    bad "the agent does not get its configuration"
+    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
+  fi
+}
+
+rebooted() {
+  section "agent start — after a reboot"
+  controller_kill 1
+  reboot
+  if refused; then bad "the reboot leaves filters behind, so nothing here proves anything"; fi
+  agent_begin --iface eth0
+  if wait_for 20 live && refused && routed; then
+    ok "the last configuration is in force before a controller answers"
+  else
+    bad "the node waits for a controller"
+  fi
+
+  reboot
+  local digest
+  digest=$(find "$STATE" -type f)
+  truncate -s -1 "$digest"
+  agent_begin --iface eth0 --guest-prefix 'tap-*'
+  if wait_for 10 refused && wait_for 5 routed_refused && ! live; then
+    ok "without a usable one guests are closed until a controller answers"
+  else
+    bad "guests are open while the agent waits"
+    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
+  fi
+  if host_answers && opens 8080; then ok "the host is not touched"; else bad "the host is cut off"; fi
+  ns_add young
+  veth_pair node tap-young 192.168.106.10/24 young eth0 192.168.106.11/24
+  sleep 2
+  if nse young ping -c1 -W1 192.168.106.10 >/dev/null; then
+    bad "a guest that starts meanwhile is open"
+  else
+    ok "a guest that starts meanwhile is closed"
+  fi
+  controller
+  if wait_for 20 live && wait_for 10 routed && refused; then
+    ok "the configuration opens the ports it names"
+  else
+    bad "the configuration does not apply"
+  fi
+  agent_end TERM
+}
+
+devices() {
+  section "agent start — devices with other names"
+  agent_begin --iface eth0
+  wait_for 20 live || { bad "agent start"; return; }
+  rename_link tap-routed tap-moved
+  if wait_for 6 routed_refused; then
+    ok "a guest's port that gets a name nobody knows is closed"
+  else
+    bad "a renamed port is open"
+  fi
+  rename_link tap-moved tap-routed
+  if wait_for 6 routed; then ok "with its name it gets its policy back"; else bad "it stays closed"; fi
+
+  agent_end KILL
+  swap_names
+  agent_begin --iface eth0
+  if wait_for 20 live && wait_for 6 answered && routed_refused; then
+    ok "two ports that swapped names while no agent ran swapped policies"
+  else
+    bad "a hook went to the wrong port"
+  fi
+  swap_names
+  wait_for 8 refused || bad "the names were swapped back, the policies were not"
+
+  agent_end KILL
+  nse node ip link del tap-refused
+  refused_link
+  if refused; then bad "a new device has a filter, so nothing here proves anything"; fi
+  agent_begin --iface eth0
+  if wait_for 20 live && wait_for 6 refused; then
+    ok "a device that was created again while no agent ran is filtered"
+  else
+    bad "a new device with an old name is open"
+  fi
+  local index
+  index=$(nse node cat /sys/class/net/tap-refused/ifindex)
+  nse node ip link del tap-refused
+  refused_link index "$index"
+  if wait_for 6 refused; then
+    ok "so is one with the same index while it runs"
+  else
+    bad "a new device with an old index is open"
+  fi
+}
+
+fails() { # args...
+  agent_begin "$@"
+  wait "$LAST_PID" && bad "the agent started on an interface that is taken"
+}
+failed() {
+  section "agent start — a start that fails"
+  nsenter -t "$KEEPER" -m -n "$BIN" run --iface taken --xdp-mode skb >"$WORKDIR/other.log" 2>&1 &
+  _AGENTS+=("$!")
+  sleep 3
+  local running=$LAST_PID
+  agent_begin --iface eth0
+  sleep 3
+  if kill -0 "$LAST_PID" 2>/dev/null; then
+    bad "a second agent runs beside the first one"
+    agent_end KILL
+  else
+    ok "a second agent ends"
+  fi
+  LAST_PID=$running
+  agent_end KILL
+  hold "a start with --persist false fails" 1 fails --persist false --iface eth0 --iface taken
+  local before
+  fails --iface eth0 --iface taken
+  fails --iface eth0 --iface taken
+  before=$(generations)
+  for _ in 1 2 3; do fails --iface eth0 --iface taken; done
+  if [ "$(generations)" -le "$before" ]; then
+    ok "failed starts do not pile up programs"
+  else
+    bad "three failed starts left $(($(generations) - before)) sets of programs"
+  fi
+
+  agent_begin --iface eth0
+  sleep 0.3
+  kill -TERM "$LAST_PID"
+  if wait_for 15 eval '! kill -0 "$LAST_PID" 2>/dev/null'; then
+    ok "an agent that is told to stop while it starts stops"
+  else
+    bad "the signal is lost"
+    agent_end KILL
+  fi
+
+  # Named by the configuration, and another program holds it.
+  agent_begin --iface eth0
+  wait_for 20 live || bad "agent start"
+  node_file $'[[interface]]\nname = "taken"\npolicy = 8'
+  wait_for 10 grep -q 'Nothing filters taken' "$LAST_LOG" || bad "nobody hears about it"
+  agent_end KILL
+  python3 ./probe.py notified "$WORKDIR/notify" true >"$WORKDIR/ready.txt" &
+  _AGENTS+=("$!")
+  wait_for 5 test -S "$WORKDIR/notify"
+  NOTIFY="$WORKDIR/notify"
+  agent_begin --iface eth0
+  NOTIFY=
+  wait_for 20 grep -q 'Nothing filters taken' "$WORKDIR/ready.txt" \
+    || bad "the status does not name the interface"
+  if grep -q READY "$WORKDIR/ready.txt"; then
+    bad "the agent is ready at once"
+  elif wait_for 40 grep -q READY "$WORKDIR/ready.txt"; then
+    ok "an interface that cannot be filtered delays the others only for a time"
+  else
+    bad "the agent is never ready"
+  fi
+  node_file
+  sleep 3
+
+  hold "a start with --persist false" 4 agent_again KILL 1 --persist false --iface eth0
+  if on_node test -e /sys/fs/bpf/velstra; then bad "its pins are left"; else ok "it removes the pins"; fi
+  agent_end TERM
+  if wait_for 5 answered; then ok "and its hooks go with it"; else bad "hooks are left"; fi
+}
+
+main() {
+  require_root
+  require_bin
+  [ -x "$CTL" ] || { echo "error: missing $CTL — build first" >&2; exit 1; }
+  ns_add sw
+  nse sw ip link add br0 type bridge
+  nse sw ip link set br0 up
+  machine node 10
+  machine ops 20
+  machine c1 1
+  guests
+  ns_add routed
+  veth_pair node tap-routed 192.168.102.10/24 routed eth0 192.168.102.11/24
+  nse node ip link add taken type dummy
+  nse node ip link set taken up
+  local port
+  for port in 22 8080; do
+    ip netns exec node python3 ./probe.py serve "$port" &
+    _AGENTS+=("$!")
+  done
+  node_keeper || { echo "error: cannot mount a bpffs" >&2; exit 1; }
+  mkdir "$WORKDIR/nodes"
+  node_file
+  interrupted
+  rebooted
+  devices
+  failed
+}
+
+main "$@"
+summary

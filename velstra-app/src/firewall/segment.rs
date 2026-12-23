@@ -89,6 +89,12 @@ impl EsHooks {
         self.mark.values().chain(self.egress.values())
     }
 
+    pub(super) fn links_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut InterfaceLink<SchedClassifierLink>> {
+        self.mark.values_mut().chain(self.egress.values_mut())
+    }
+
     /// Forget hooks whose interface has gone; they detached with it.
     pub(super) fn prune(&mut self) {
         self.mark.retain(|name, link| link.is_current(name));
@@ -134,7 +140,7 @@ fn attach_first(
         Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
         Err(e) => return Err(e).with_context(|| format!("loading {program}")),
     }
-    attach_tc(classifier, iface, role, persist, |classifier| {
+    attach_tc(classifier, iface, role, persist, None, |classifier| {
         let id = match classifier.attach_with_options(
             iface,
             attach_type,

@@ -70,7 +70,7 @@ agent_waits() { # what
 agent_waiting_start() { # args...
   LAST_LOG="$WORKDIR/agent-$RANDOM.log"
   ip netns exec node "$BIN" run --xdp-mode skb --stats-interval 1 --iface eth0 \
-    --node-id n1 "$@" >"$LAST_LOG" 2>&1 &
+    --state-dir "$WORKDIR/state-$RANDOM" --node-id n1 "$@" >"$LAST_LOG" 2>&1 &
   LAST_PID=$!
   _AGENTS+=("$LAST_PID")
 }
@@ -122,16 +122,24 @@ cluster() {
   closed_network true
   wait_for 20 refused || bad "the network was not tightened again"
   hold "all three restart at once without their state" 12 restart_all empty
-  hold "the fabric is built anew, more open than before" 8 build_fabric
-  if write_on "1 2 3" adopt-restored-state >/dev/null && wait_for 20 answered; then
-    ok "an operator can make agents accept the new fabric"
+  hold "a new fabric knows only the host" 8 build_host
+  hold_policy "an operator makes agents accept it before it is complete" 8 adopt
+  if connected; then
+    bad "a guest's port is open although the fabric does not know it"
   else
-    bad "adopt-restored-state has no effect"
+    ok "ports that the fabric does not know yet are closed"
+  fi
+  build_networks
+  if wait_for 20 answered && wait_for 10 connected; then
+    ok "the agent follows the new fabric, and opens the ports it knows"
+  else
+    bad "the ports of the new fabric stay closed"
     grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
   fi
   agent_stop
   for id in 1 2 3; do controller_kill "$id"; done
 }
+adopt() { write_on "1 2 3" adopt-restored-state >/dev/null; }
 controllers_answer() { nse ops "$CTL" orch --endpoint "$(admin 1)" list-ports >/dev/null 2>&1; }
 
 files_controller() {
@@ -141,12 +149,12 @@ files_controller() {
   CTL_PID[4]=$!
   _AGENTS+=("$!")
 }
-valid_file() {
-  cat >"$WORKDIR/nodes/n1.toml" <<'TOML'
+valid_file() { # [default action of the refused guest]
+  cat >"$WORKDIR/nodes/n1.toml" <<TOML
 [[policy]]
 id = 7
-default_action = "drop"
-drop_icmp = true
+default_action = "${1:-drop}"
+drop_icmp = $([ $# = 0 ] && echo true || echo false)
 [[policy]]
 id = 8
 [[interface]]
@@ -157,6 +165,7 @@ name = "tap-routed"
 policy = 8
 TOML
 }
+without_interfaces() { echo 'log = true' >"$WORKDIR/nodes/n1.toml"; }
 typo() { echo 'default_action = oops' >"$WORKDIR/nodes/n1.toml"; }
 restart_without_directory() {
   mv "$WORKDIR/nodes" "$WORKDIR/unmounted"
@@ -184,7 +193,13 @@ files() {
   valid_file
   hold "the controller restarts before its directory is there" 8 restart_without_directory
   mv "$WORKDIR/unmounted" "$WORKDIR/nodes"
-  echo 'log = true' >"$WORKDIR/nodes/n1.toml"
+  hold_policy "the file names no interface" 8 without_interfaces
+  if nse routed ping -c1 -W1 192.168.102.10 >/dev/null; then
+    bad "a port that the file no longer names is open"
+  else
+    ok "a port that the file no longer names is closed"
+  fi
+  valid_file pass
   if wait_for 25 answered; then
     ok "the agent follows its file again"
   else
