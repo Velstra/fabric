@@ -1227,16 +1227,6 @@ impl Firewall {
             attached.push((iface.clone(), chosen));
         }
 
-        // Which interfaces need the TC egress hook, and why — see
-        // [`egress_interfaces`]. Kept out of here so the rule can be read and
-        // tested without loading an eBPF object.
-        let egress_ifaces = present_egress_interfaces(cfg, ifaces, egress);
-        let egress_attached = if egress_ifaces.is_empty() {
-            BTreeMap::new()
-        } else {
-            attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?
-        };
-
         let config_attached = cfg
             .interfaces
             .iter()
@@ -1275,7 +1265,7 @@ impl Firewall {
             route_ifindices: prepared.route_ifindices,
             bum_attached: BTreeMap::new(),
             es_hooks: segment::EsHooks::default(),
-            egress_attached,
+            egress_attached: BTreeMap::new(),
             explicit_egress_ifaces: if egress { ifaces.to_vec() } else { Vec::new() },
             conntrack: None,
             torn_inventory_polls: 0,
@@ -1292,6 +1282,8 @@ impl Firewall {
         fw.sync_bum_attachments(cfg);
         fw.es_hooks.sync(&mut fw.ebpf, cfg);
         fw.reopen_configuration()?;
+        // The ingress hooks of the configured interfaces that are not primary,
+        // then every egress hook.
         fw.reconcile_links()?;
         fw.sweep_unheld_pins();
         Ok(fw)
@@ -1406,23 +1398,35 @@ impl Firewall {
         Ok(())
     }
 
+    /// Hook every interface that exists and should have a hook: all ingress
+    /// hooks first, then the egress hooks. An egress hook tracks what leaves, so
+    /// in between, one interface would track packets that another one of its
+    /// zone let in unseen.
     pub fn reconcile_links(&mut self) -> Result<()> {
         let present = kernel_interfaces()?;
         self.reconcile_config_interfaces(&present, self.attach_mode);
+        // A primary interface that cannot be hooked must not cost the others
+        // their egress hooks; it is reported at the end.
+        let mut primaries = Ok(());
+        for iface in self.primary.clone() {
+            if if_nametoindex(&iface).is_ok()
+                && !self.xdp_links.contains_key(&iface)
+                && let Err(error) = self.attach_iface(&iface, self.attach_mode, 0)
+            {
+                primaries = Err(error);
+            }
+        }
         let desired = self.applied.clone();
         self.sync_egress_attachments(&desired)?;
         self.retire_egress_attachments(&desired);
+        // A held link may have waited for its egress hook only.
+        self.activate_held_links(false);
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "{}",
             self.configuration_status()?
         );
-        for iface in self.primary.clone() {
-            if if_nametoindex(&iface).is_ok() && !self.xdp_links.contains_key(&iface) {
-                self.attach_iface(&iface, self.attach_mode, 0)?;
-            }
-        }
-        Ok(())
+        primaries
     }
 
     /// The primary (`--iface`) interfaces that carry no XDP hook: absent when
