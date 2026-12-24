@@ -24,6 +24,7 @@ scenario_hook_order() {
   done
   order_restart --iface ow0.20.30 --iface ow0.20 --iface ow0
   order_restart --iface ow0
+  order_held
   order_sorted
   order_vanished
   order_occupied
@@ -190,6 +191,7 @@ persist = true'
   echo "$pinned" >>"$WORKDIR/order.toml"
   if order_agent auto --iface ow0.20.30 --iface ow0.20; then
     agent_stop
+    [ -z "${held:-}" ] || order_hold
     order_stream ow0.20.30
     order_config ow0.20.30 ow0.20 ow0
     echo "$pinned" >>"$WORKDIR/order.toml"
@@ -200,12 +202,31 @@ persist = true'
       agent_stop
     else
       bad "the agent starts below the hooks of the one before"
+      wait "$ORDER_STREAM"
     fi
   else
     bad "agent start"
   fi
   umount "$WORKDIR/order-bpf"
   order_gone
+}
+
+# A pinned hook does not go at once when its pin goes. Here it never would,
+# because someone else has it open.
+order_held() {
+  local held=yes ORDER_HOLD=""
+  order_restart --iface ow0
+  [ -z "$ORDER_HOLD" ] || { kill "$ORDER_HOLD"; wait "$ORDER_HOLD" 2>/dev/null; }
+}
+
+order_hold() {
+  python3 -B bond-probe.py hold "$WORKDIR"/order-bpf/velstra/links/* >"$WORKDIR/order-hold" &
+  ORDER_HOLD=$!
+  for _ in $(seq 50); do
+    grep -q open "$WORKDIR/order-hold" && return
+    sleep 0.1
+  done
+  bad "the hooks of the agent before are open"
 }
 
 order_vlans() { # more VLANs, so that moving their hooks takes a while

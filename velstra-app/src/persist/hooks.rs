@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
@@ -37,12 +37,18 @@ pub struct LinkFacts {
 
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_LINK_GET_FD_BY_ID: libc::c_int = 30;
+const BPF_LINK_DETACH: libc::c_int = 34;
 
 #[repr(C)]
 struct IdAttr {
     id: u32,
     next: u32,
     flags: u32,
+}
+
+#[repr(C)]
+struct DetachAttr {
+    link_fd: u32,
 }
 
 #[repr(C)]
@@ -84,6 +90,10 @@ fn bpf<T>(command: libc::c_int, attributes: &T) -> io::Result<libc::c_long> {
 
 /// Look up the XDP or TCX attachment with the kernel ID `id`.
 pub fn link_facts(id: u32) -> io::Result<LinkFacts> {
+    facts_of(&open_link(id)?)
+}
+
+fn open_link(id: u32) -> io::Result<OwnedFd> {
     let link = bpf(
         BPF_LINK_GET_FD_BY_ID,
         &IdAttr {
@@ -93,7 +103,10 @@ pub fn link_facts(id: u32) -> io::Result<LinkFacts> {
         },
     )?;
     // SAFETY: the kernel has just given this descriptor to us.
-    let link = unsafe { OwnedFd::from_raw_fd(link as i32) };
+    Ok(unsafe { OwnedFd::from_raw_fd(link as i32) })
+}
+
+fn facts_of(link: &OwnedFd) -> io::Result<LinkFacts> {
     let mut info = RawLinkInfo::default();
     bpf(
         BPF_OBJ_GET_INFO_BY_FD,
@@ -107,6 +120,30 @@ pub fn link_facts(id: u32) -> io::Result<LinkFacts> {
         program: info.program,
         ifindex: info.ifindex,
     })
+}
+
+/// Take the program of a pinned hook off the interface `ifindex`, and remove the
+/// pin. A pin whose hook sits on another device by now is left alone.
+///
+/// Without the pin the kernel does that by itself, but later, in a worker. Until
+/// then it refuses programs on this interface and on those above and below.
+pub fn detach_pinned(path: &Path, ifindex: u32) -> Result<()> {
+    let link = pinned_id(path).and_then(|id| Ok(open_link(id)?));
+    let detached = link.and_then(|link| {
+        let device = facts_of(&link)?.ifindex;
+        if device != 0 && device != ifindex {
+            return Ok(false);
+        }
+        let link_fd = link.as_raw_fd() as u32;
+        bpf(BPF_LINK_DETACH, &DetachAttr { link_fd })?;
+        Ok(true)
+    });
+    match detached {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(error) => warn!("taking the program of {} off: {error:#}", path.display()),
+    }
+    super::remove_pin(path)
 }
 
 /// The present name of the interface with this index in our namespace.
@@ -263,13 +300,16 @@ impl Persist {
     }
 }
 
-fn pinned_facts(path: &std::path::Path) -> Result<LinkFacts> {
+fn pinned_id(path: &Path) -> Result<u32> {
     let link = FdLink::from(PinnedLink::from_pin(path).context("opening the pin")?);
-    let id = link.info().context("reading the link")?.id();
-    link_facts(id).context("reading the link's device")
+    Ok(link.info().context("reading the link")?.id())
 }
 
-fn read_gate(path: &std::path::Path) -> Result<(u32, u32)> {
+fn pinned_facts(path: &Path) -> Result<LinkFacts> {
+    link_facts(pinned_id(path)?).context("reading the link's device")
+}
+
+fn read_gate(path: &Path) -> Result<(u32, u32)> {
     let data = MapData::from_pin(path)?;
     let id = data.info()?.id();
     let gate: Array<_, u32> = Array::try_from(Map::Array(data))?;

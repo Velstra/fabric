@@ -46,7 +46,7 @@ use log::{info, warn};
 use crate::state_tables::Sizing;
 
 mod hooks;
-pub use hooks::{PinnedHook, interface_name, link_facts};
+pub use hooks::{PinnedHook, detach_pinned, interface_name, link_facts};
 
 /// Where everything is pinned. Must be on bpffs.
 pub const ROOT: &str = "/sys/fs/bpf/velstra";

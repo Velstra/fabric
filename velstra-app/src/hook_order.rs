@@ -28,6 +28,7 @@ use log::{info, warn};
 
 use crate::{
     firewall::{AttachMode, InterfaceLink, attach_with_fallback},
+    link_index::if_nametoindex,
     persist::Persist,
     port_numbers::KernelPortNumbers,
     xdp_devices,
@@ -281,11 +282,14 @@ impl Hooks<'_> {
     }
 
     fn detach(&mut self, iface: &str) -> Result<()> {
+        // Before the link goes, which removes its pin.
+        if let Ok(index) = if_nametoindex(iface) {
+            for pin in self.pins(iface)? {
+                crate::persist::detach_pinned(&pin, index)?;
+            }
+        }
         self.links.remove(iface);
         self.attached.retain(|(name, _)| name != iface);
-        for pin in self.pins(iface)? {
-            crate::persist::remove_pin(&pin)?;
-        }
         xdp_devices::lock(self.devices).detached(iface)
     }
 
