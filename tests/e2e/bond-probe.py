@@ -12,10 +12,13 @@
         how the agent says it is attached: the mode, and "warning" or "error"
     bond-probe.py query SOCKET WORDS
         the agent's answer
+    bond-probe.py hold PIN...
+        keep what is pinned there open until killed; prints "open" once it is
 """
 
 import ctypes
 import json
+import platform
 import socket
 import sys
 import threading
@@ -162,10 +165,25 @@ def hook(path, interface):
     print(answer.pop("xdp"), *answer)
 
 
+def hold(*pins):
+    libc = ctypes.CDLL(None, use_errno=True)
+    number = {"x86_64": 321, "aarch64": 280}[platform.machine()]
+    for pin in pins:
+        path = ctypes.create_string_buffer(pin.encode())
+        # BPF_OBJ_GET: the path, then no descriptor and no flags.
+        attribute = (ctypes.c_uint64 * 2)(ctypes.addressof(path), 0)
+        if libc.syscall(number, 7, attribute, 16) < 0:
+            raise OSError(ctypes.get_errno(), pin)
+    print("open", flush=True)
+    while True:
+        time.sleep(60)
+
+
 {
     "udp": udp,
     "tcp": tcp,
     "stream": stream,
     "hook": hook,
+    "hold": hold,
     "query": lambda *words: print(query(*words), end=""),
 }[sys.argv[1]](*sys.argv[2:])

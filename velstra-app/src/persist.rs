@@ -20,7 +20,12 @@
 //! also checked against the expected kernel definition before it is reused.
 
 use std::{
+    ffi::CString,
     io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
 };
 
@@ -404,6 +409,68 @@ pub fn remove_pin(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
     }
+}
+
+/// Take the program of a pinned link off its interface, and remove the pin.
+///
+/// Without the pin the kernel does that by itself, but later, in a worker. Until
+/// then it refuses programs on this interface and on those above and below.
+pub fn detach_pinned(path: &Path) -> Result<()> {
+    match detach_link(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            warn!("taking the program of {} off: {error}", path.display());
+        }
+        _ => {}
+    }
+    remove_pin(path)
+}
+
+fn detach_link(path: &Path) -> io::Result<()> {
+    // Linux UAPI enum bpf_cmd.
+    const BPF_OBJ_GET: libc::c_int = 7;
+    const BPF_LINK_DETACH: libc::c_int = 34;
+
+    #[repr(C)]
+    struct ObjGet {
+        pathname: u64,
+        bpf_fd: u32,
+        file_flags: u32,
+    }
+    #[repr(C)]
+    struct LinkDetach {
+        link_fd: u32,
+    }
+
+    fn bpf<T>(command: libc::c_int, attribute: &T) -> io::Result<libc::c_int> {
+        // SAFETY: the kernel only reads the attribute, which has the given size.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                command,
+                std::ptr::from_ref(attribute),
+                std::mem::size_of::<T>(),
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result as libc::c_int)
+    }
+
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    let link = bpf(
+        BPF_OBJ_GET,
+        &ObjGet {
+            pathname: name.as_ptr() as u64,
+            bpf_fd: 0,
+            file_flags: 0,
+        },
+    )?;
+    // SAFETY: link is a newly created descriptor nobody else owns.
+    let link = unsafe { OwnedFd::from_raw_fd(link) };
+    let link_fd = link.as_raw_fd() as u32;
+    bpf(BPF_LINK_DETACH, &LinkDetach { link_fd })?;
+    Ok(())
 }
 
 fn check_pinned(path: &Path, expected: &StateMap) -> Result<()> {

@@ -260,11 +260,12 @@ impl Hooks<'_> {
     }
 
     fn detach(&mut self, iface: &str) -> Result<()> {
+        // Before the link goes, which removes its pin.
+        for pin in self.pins(iface)? {
+            crate::persist::detach_pinned(&pin)?;
+        }
         self.links.remove(iface);
         self.attached.retain(|(name, _)| name != iface);
-        for pin in self.pins(iface)? {
-            crate::persist::remove_pin(&pin)?;
-        }
         xdp_devices::lock(self.devices).detached(iface)
     }
 
