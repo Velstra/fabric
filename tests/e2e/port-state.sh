@@ -20,6 +20,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 # shellcheck source=lib.sh
 source ./lib.sh
 
+CTL="${VELSTRA_CTL:-$(cd ../.. && pwd)/target/release/velstra-controller}"
 PROBE="$PWD/port-policy-probe.py"
 # Two networks with the same two guests in each.
 A4=192.168.100.10 B4=192.168.100.12 A6=fd00:100::10 B6=fd00:100::12
@@ -238,6 +239,52 @@ restart() {
   umount "$WORKDIR/bpf"
 }
 
+# With a controller a port is closed first, and its hook is switched over later.
+follow() {
+  agent_start psh -- --iface up0 --controller http://127.0.0.1:50051 --node-id n1 &&
+    logged "attached.* tapb\|adopted the pinned XDP attachment on tapb" 1 && return
+  bad "the agent starts and attaches the ports"
+  return 1
+}
+controlled() {
+  local velstra=$BIN controller
+  section "ports that a controller configures"
+  mkdir -p "$WORKDIR/bpf" "$WORKDIR/nodes"
+  mount -t bpf bpf "$WORKDIR/bpf" ||
+    { bad "a bpffs to pin state in: nothing about a controller was checked"; return; }
+  pinning_agent "$velstra"
+  config bound >"$WORKDIR/nodes/n1.toml"
+  ip netns exec psh "$CTL" serve --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 \
+    --config-dir "$WORKDIR/nodes" --state-dir "$WORKDIR/controller" >"$WORKDIR/ctl.log" 2>&1 &
+  controller=$!
+  _AGENTS+=("$controller")
+  follow || return
+  refused psa psb "nobody has sent: nothing arrives"
+  arrives psa psb "the guest gets what it asked for" sends
+  agent_stop
+  follow || return
+  arrives psa psb "a restart keeps the connection, whoever sends next"
+  nse psh ip link del tapb
+  logged "tapb disappeared" 1 || bad "the agent noticed that the port is gone"
+  port psb tapb $INDEX $BM br1
+  logged "attached config interface tapb" 1 || bad "the agent noticed the new port"
+  sleep 1
+  refused psa psb "the next guest at that index gets nothing of it"
+  arrives psa psb "until it sends itself" sends
+  agent_stop
+  nse psh ip link del tapb
+  port psb tapb $INDEX $BM br1
+  follow || return
+  refused psa psb "nor does one that came while no agent ran"
+  arrives psa psb "until it sends itself" sends
+  agent_stop
+  # Its mount namespace has the bpffs as well, and with it the hooks.
+  kill "$controller"
+  wait "$controller" 2>/dev/null
+  BIN=$velstra
+  umount "$WORKDIR/bpf"
+}
+
 upgrade() { # the new agent
   section "an older agent is replaced"
   rm -rf "$WORKDIR/bpf/velstra"
@@ -266,6 +313,7 @@ upgrade() { # the new agent
 main() {
   require_root
   require_bin
+  [ -x "$CTL" ] || { echo "error: missing $CTL — build first" >&2; exit 1; }
   have ethtool || { echo "ethtool is required to prepare the links" >&2; exit 1; }
   have python3 || { echo "python3 is required to build the probes" >&2; exit 1; }
   topology
@@ -273,6 +321,7 @@ main() {
   dropped_packets
   reused_index
   restart
+  controlled
   large_indexes
   summary
 }
