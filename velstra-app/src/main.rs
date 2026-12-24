@@ -40,6 +40,7 @@ mod routes;
 mod spb;
 mod state_tables;
 mod wren;
+mod xdp_devices;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 

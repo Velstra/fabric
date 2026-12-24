@@ -51,6 +51,16 @@
   longer apply its configuration. It blocked all traffic, and did not start
   again after a restart.
 
+- **The policy of a bond holds in native XDP mode.** The kernel runs the program
+  on the members of a bond and names the member as the incoming interface. What
+  is configured for the bond (policy, source validation, address translation,
+  the fence of a high-availability standby) was looked up under the member and
+  not found, and the global policy applied. The agent now assigns the members to
+  their bond before it attaches and follows members that join and leave. A frame
+  from a device that is not assigned is dropped. The agent warns if a device
+  strips the VLAN tags its VLANs are told apart by. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+
 - **A tenant port's policy covers traffic into the guest again.**
   - A security group or network with `default_action = drop` refused only what
     the guest sent. The default for what the guest receives was a separate
