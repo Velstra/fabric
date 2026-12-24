@@ -8,7 +8,8 @@
                                     ms between the first and the last one answered
   probe.py flood PORT ADDRESS       send UDP every 2 ms, whatever becomes of it
   probe.py heard PORT               until SIGTERM, then print for every sender when the
-                                    first and the last packet that arrived was sent
+                                    first and the last packet that arrived was sent,
+                                    and the longest time without one between them
   probe.py now                      the time as `heard` prints it
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
@@ -141,9 +142,10 @@ def heard(port):
         except TimeoutError:
             continue
         sent = struct.unpack("d", data)[0]
-        senders.setdefault(sender, [sent, sent])[1] = sent
-    for sender, (first, last) in senders.items():
-        print(sender, first, last)
+        first, last, silence = senders.get(sender, (sent, sent, 0))
+        senders[sender] = (first, sent, max(silence, sent - last))
+    for sender, (first, last, silence) in senders.items():
+        print(sender, first, last, silence)
 
 
 def names(address):

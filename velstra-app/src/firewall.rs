@@ -27,6 +27,7 @@ use aya::{
 };
 use clap::ValueEnum;
 use log::warn;
+use recheck::{HostUnsettled, recheck};
 use tokio::sync::Mutex;
 use velstra_common::{
     Action, AliasSet, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING,
@@ -49,11 +50,12 @@ use velstra_config::{
 };
 
 use crate::{
-    link_index::{if_nametoindex, interface_missing, is_gone},
+    link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
 };
 
 mod closed;
+mod recheck;
 mod segment;
 
 pub use closed::{Guard, GuestPorts, SharedGuard, lock};
@@ -920,6 +922,8 @@ pub struct Firewall {
     /// controller declared). Tracked separately from auto-attach so each is
     /// forgotten when its netdev disappears.
     config_attached: BTreeMap<String, u32>,
+    /// Since when the packet gate is closed.
+    gate_closed: Option<Instant>,
     /// Route egress devices can appear without being declared as firewall ports.
     route_ifindices: BTreeMap<String, u32>,
     /// Where the HA guard is installed: link name → the ifindex it went on.
@@ -1307,7 +1311,7 @@ impl Firewall {
         let present = present_interfaces(ifaces, if_nametoindex)?;
         // Link-layer framing before the first packet can reach the program.
         for name in &present {
-            program_link_layer(&mut ebpf, name)?;
+            program_link_layer(&mut ebpf, name, if_nametoindex(name)?)?;
         }
         // The policy is programmed and every ingress tail call registered, so
         // open the gate before attaching. A fresh attach sees no packet before
@@ -1426,6 +1430,7 @@ impl Firewall {
             ),
             auto_attached: HashSet::new(),
             config_attached,
+            gate_closed: None,
             route_ifindices: prepared.route_ifindices,
             bum_attached: BTreeMap::new(),
             es_hooks: segment::EsHooks::default(),
@@ -1964,8 +1969,8 @@ impl Firewall {
     }
 
     fn assign_policy(&mut self, iface: &str, policy_id: PolicyId) -> Result<()> {
-        program_link_layer(&mut self.ebpf, iface)?;
         let ifindex = if_nametoindex(iface)?;
+        program_link_layer(&mut self.ebpf, iface, ifindex)?;
         let mut iface_policy: HashMap<_, u32, PolicyId> = HashMap::try_from(
             self.ebpf
                 .map_mut("IFACE_POLICY")
@@ -2759,41 +2764,47 @@ impl Firewall {
                     .context("configuration snapshot failed; firewall remains closed");
             }
         };
-        let mut host_still_current = true;
-        let update = (|| -> Result<HashSet<MappingKey>> {
-            self.with_hooks(|fw| fw.prepare_hooks(&merged))?;
-            let egress_hooked = egress_interfaces(&merged, &self.egress_candidates(&merged), true);
-            // For an interface that becomes a guest's port only now.
-            let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
-            for link in self.xdp_links.values() {
-                if let Some(pin) = &link.pin {
-                    numbers.attached(link.ifindex, pin.link_id);
-                }
+        // Links come and go during a rewrite. If the maps do not fit the host any
+        // more, they are written again at once, still behind the closed gate.
+        let (started, mut tries) = (Instant::now(), 1);
+        let (mut prepared, mut plan) = (prepared, plan);
+        let mut replaced: Option<PreparedHostConfig> = None;
+        let update = loop {
+            let old = match &replaced {
+                Some(host) => (&merged, host),
+                None => (&previous, &previous_host),
+            };
+            let error = match self.write_rules(&merged, old, &prepared, reset, &quiesced, &plan) {
+                Err(error) if error.downcast_ref::<HostUnsettled>().is_some() => error,
+                other => break other,
+            };
+            if tries == REWRITE_TRIES || started.elapsed() >= REWRITE_LIMIT {
+                break Err(error);
             }
-            apply_config_quiesced(
-                &mut self.ebpf,
-                &merged,
-                Some((&previous, &previous_host)),
-                &prepared,
-                reset,
-                &quiesced,
-                &plan,
-                &mut self.tries,
-                &egress_hooked,
-            )?;
-            self.assign_automatic(&merged)?;
-            let retained = self.reapply_runtime_mappings(&merged, &prepared.ipv4)?;
-            // Other map writers also resolve Linux names. If a link/address
-            // changed during the transaction, none of those mixed identities
-            // may become active. Retry a new coherent snapshot next poll.
-            let observed = revalidate_host_config(&merged, &prepared);
-            host_still_current = observed.is_ok();
-            observed.context("host inventory changed or became unreadable during policy update")?;
-            Ok(retained)
-        })();
+            log::info!("the host changed during the rewrite, which starts again: {error:#}");
+            let next = prepare_host_config(&merged).and_then(|host| {
+                let plan = PolicyPlan::new(&self.ebpf, &merged, &host, blocks)?;
+                Ok((host, plan))
+            });
+            match next {
+                Ok((host, next_plan)) => {
+                    replaced = Some(std::mem::replace(&mut prepared, host));
+                    plan = next_plan;
+                    tries += 1;
+                }
+                Err(error) => break Err(error.context(HostUnsettled)),
+            }
+        };
         let retained_mappings = match update {
             Ok(retained) => retained,
             Err(error) => {
+                let host_still_current =
+                    tries == 1 && error.downcast_ref::<HostUnsettled>().is_none();
+                // The same for the maps, but with the links that only the rules name.
+                let previous_host = prepare_host_config(&previous)
+                    .ok()
+                    .filter(|now| *now == previous_host)
+                    .unwrap_or(previous_host);
                 let rollback = (|| -> Result<()> {
                     self.with_hooks(|fw| fw.prepare_hooks(&previous))?;
                     let previous_plan =
@@ -2830,6 +2841,7 @@ impl Firewall {
                 })();
                 match rollback {
                     Ok(()) => {
+                        self.applied_host = previous_host.clone();
                         self.last_apply_error = Some(format!("{error:#}"));
                         if reopen_rollback && host_still_current {
                             // Early map failures never reach the candidate's
@@ -2837,7 +2849,7 @@ impl Firewall {
                             // Linux network changes. Only a fresh observation
                             // of the previous intent can authorize reopening.
                             if let Err(observation_error) =
-                                revalidate_host_config(&previous, &previous_host)
+                                recheck(&previous, &previous_host, &self.filtered())
                             {
                                 self.last_apply_error = Some(format!(
                                     "{error:#}; rollback host observation: {observation_error:#}"
@@ -2899,6 +2911,48 @@ impl Firewall {
         Ok(())
     }
 
+    /// Write every map for `merged` on `prepared`, in place of what was written for
+    /// `old`. Fails with [`HostUnsettled`] if the host has changed meanwhile.
+    fn write_rules(
+        &mut self,
+        merged: &RuntimeConfig,
+        old: (&RuntimeConfig, &PreparedHostConfig),
+        prepared: &PreparedHostConfig,
+        reset: bool,
+        quiesced: &ReaderQuiescence,
+        plan: &PolicyPlan,
+    ) -> Result<HashSet<MappingKey>> {
+        self.with_hooks(|fw| fw.prepare_hooks(merged))?;
+        let egress_hooked = egress_interfaces(merged, &self.egress_candidates(merged), true);
+        // For an interface that becomes a guest's port only now.
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
+        for link in self.xdp_links.values() {
+            if let Some(pin) = &link.pin {
+                numbers.attached(link.ifindex, pin.link_id);
+            }
+        }
+        apply_config_quiesced(
+            &mut self.ebpf,
+            merged,
+            Some(old),
+            prepared,
+            reset,
+            quiesced,
+            plan,
+            &mut self.tries,
+            &egress_hooked,
+        )?;
+        self.assign_automatic(merged)?;
+        let retained = self.reapply_runtime_mappings(merged, &prepared.ipv4)?;
+        recheck(merged, prepared, &self.filtered())?;
+        Ok(retained)
+    }
+
+    /// The interfaces with an XDP hook.
+    fn filtered(&self) -> BTreeSet<u32> {
+        self.xdp_links.values().map(|link| link.ifindex).collect()
+    }
+
     /// The pinned connection state now belongs to `cfg`. If the next agent could
     /// not tell, it would end every connection.
     fn retag_state(&mut self, cfg: &RuntimeConfig) {
@@ -2946,7 +3000,17 @@ impl Firewall {
                 .map_mut("APPLY_STATE")
                 .ok_or_else(|| anyhow!("APPLY_STATE map missing"))?,
         )?;
-        map.set(0, state, 0).context("writing configuration state")
+        map.set(0, state, 0)
+            .context("writing configuration state")?;
+        if state != CONFIG_READY {
+            self.gate_closed.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.gate_closed.take() {
+            log::info!(
+                "configuration gate open again after {} ms",
+                since.elapsed().as_millis()
+            );
+        }
+        Ok(())
     }
 
     fn reopen_configuration(&mut self) -> Result<()> {
@@ -4040,7 +4104,7 @@ pub fn render_mac(mac: [u8; 6]) -> String {
 
 /// Remove every map entry that `old` installed, so a reconfigure doesn't leave
 /// stale rules behind. Missing keys are ignored (the entry may already be gone).
-fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
+fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig, links: &LinkNumbers) -> Result<()> {
     {
         let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
             ebpf.map_mut("CONFIG")
@@ -4067,7 +4131,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_policy.remove(&ifindex);
             }
         }
@@ -4078,7 +4142,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_L3 map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_policy.remove(&ifindex);
             }
         }
@@ -4089,7 +4153,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_VNI map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_vni.remove(&ifindex);
             }
         }
@@ -4100,7 +4164,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("MASQUERADE map missing"))?,
         )?;
         for iface in old.interfaces.iter().filter(|i| i.masquerade) {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = masq.remove(&ifindex);
             }
         }
@@ -4283,8 +4347,11 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
 }
 
 /// Host-dependent values must be observed before a candidate changes policy.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct PreparedHostConfig {
+    /// What each interface name meant. Every map of a rewrite is written with these
+    /// numbers: a link that appears meanwhile is in none of them.
+    links: LinkNumbers,
     overlay: OverlayConfig,
     srv6: Srv6Config,
     route_ifindices: BTreeMap<String, u32>,
@@ -4294,6 +4361,25 @@ struct PreparedHostConfig {
     /// resolve with it; empty otherwise, so a configuration without one keeps
     /// its old refresh behaviour exactly.
     local: BTreeSet<std::net::IpAddr>,
+}
+
+impl PartialEq for PreparedHostConfig {
+    /// Whether the maps would be the same. Not every link of the host is in them.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            links: _,
+            overlay,
+            srv6,
+            route_ifindices,
+            ipv4,
+            local,
+        } = self;
+        *overlay == other.overlay
+            && *srv6 == other.srv6
+            && *route_ifindices == other.route_ifindices
+            && *ipv4 == other.ipv4
+            && *local == other.local
+    }
 }
 
 /// The merged source intent and the applied maps are known to agree only after
@@ -4407,71 +4493,45 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
         }
         None => Srv6Config::DISABLED,
     };
-    let (ipv4, local) = observe_host(cfg)?;
+    let (ipv4, local, links) = observe_host(cfg)?;
     Ok(PreparedHostConfig {
         overlay,
         srv6,
-        route_ifindices: route_interface_indices(&cfg.routes)?,
+        route_ifindices: route_interface_indices(&cfg.routes, &links),
+        links,
         ipv4,
         local,
     })
 }
 
-/// One rtnetlink observation, as the two host facts derived from it: the
-/// configured interfaces' IPv4 inventory, and — only when a rule needs it —
-/// every address the host holds.
-fn observe_host(cfg: &RuntimeConfig) -> Result<(Ipv4Inventory, BTreeSet<std::net::IpAddr>)> {
+type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
+
+fn observe_host(cfg: &RuntimeConfig) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
     host_view(cfg, crate::host_inventory::read()?)
 }
 
-/// What one host observation means for `cfg`: the IPv4 inventory and the
-/// local-destination set (observed addresses plus configured virtual ones).
+/// What one host observation means for `cfg`: the configured interfaces' IPv4
+/// inventory, the local-destination set (observed addresses plus configured
+/// virtual ones, and only when a rule needs it), and the numbers of all links.
 fn host_view(
     cfg: &RuntimeConfig,
     links: Vec<crate::host_inventory::Interface>,
-) -> Result<(Ipv4Inventory, BTreeSet<std::net::IpAddr>)> {
+) -> Result<HostView> {
     let local = crate::local_destination::local_set(cfg, &links);
-    Ok((ipv4_inventory_from(links, &cfg.interfaces)?, local))
+    let numbers = LinkNumbers::of(&links);
+    Ok((ipv4_inventory_from(links, &cfg.interfaces)?, local, numbers))
 }
 
-fn revalidate_host_config(cfg: &RuntimeConfig, prepared: &PreparedHostConfig) -> Result<()> {
-    let _timing = timing::Span::start(timing::Phase::HostRevalidate);
-    let (ipv4, local) = observe_host(cfg)?;
-    anyhow::ensure!(
-        ipv4 == prepared.ipv4,
-        "interface IPv4 inventory no longer matches the prepared policy"
-    );
-    anyhow::ensure!(
-        local == prepared.local,
-        "host addresses no longer match the prepared local-destination rules"
-    );
-    anyhow::ensure!(
-        route_interface_indices(&cfg.routes)? == prepared.route_ifindices,
-        "route interface identities no longer match the prepared policy"
-    );
-    Ok(())
-}
-
-fn route_interface_indices(routes: &[ResolvedRoute]) -> Result<BTreeMap<String, u32>> {
-    let mut indices = BTreeMap::new();
-    for name in routes
-        .iter()
-        .map(|route| &route.out_iface)
-        .collect::<BTreeSet<_>>()
-    {
-        match if_nametoindex(name) {
-            Ok(index) => {
-                indices.insert(name.clone(), index);
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(interface_missing) => {}
-            Err(error) => return Err(error).context("checking route interface dependencies"),
-        }
-    }
-    Ok(indices)
+fn route_interface_indices(routes: &[ResolvedRoute], links: &LinkNumbers) -> BTreeMap<String, u32> {
+    (routes.iter())
+        .filter_map(|route| {
+            Some((
+                route.out_iface.clone(),
+                links.number(&route.out_iface).ok()?,
+            ))
+        })
+        .collect()
 }
 
 /// Evidence for one continuously closed policy transaction, never a request to
@@ -4531,8 +4591,11 @@ fn apply_config_quiesced(
     // The writers below see only concrete rules; the symbolic configuration
     // stays what the caller keeps (and fingerprints).
     let cfg = &*crate::local_destination::concrete(cfg, &prepared.local);
-    let old_concrete = old.map(|(o, host)| crate::local_destination::concrete(o, &host.local));
-    let old = old_concrete.as_deref();
+    let links = &prepared.links;
+    let old = old.map(|(old, host)| {
+        let concrete = crate::local_destination::concrete(old, &host.local);
+        (concrete, &host.links)
+    });
     let gate = Array::<_, u32>::try_from(
         ebpf.map("APPLY_STATE")
             .ok_or_else(|| anyhow!("APPLY_STATE map missing"))?,
@@ -4555,11 +4618,11 @@ fn apply_config_quiesced(
         epoch.set(0, writing, 0)?;
         writing
     };
-    if let Some(old) = old {
+    if let Some((old, old_links)) = &old {
         if reset {
             reset_runtime_namespace(ebpf)?;
         }
-        remove_stale(ebpf, old)?;
+        remove_stale(ebpf, old, old_links)?;
     }
 
     if old.is_some() {
@@ -4606,8 +4669,8 @@ fn apply_config_quiesced(
         .context("programming conntrack timeouts")?;
 
     program_policies(ebpf, &cfg.policies, plan, written)?;
-    program_interfaces(ebpf, &cfg.interfaces)?;
-    program_routes(ebpf, &cfg.routes, egress_hooked)?;
+    program_interfaces(ebpf, &cfg.interfaces, links)?;
+    program_routes(ebpf, &cfg.routes, egress_hooked, links)?;
     program_services(ebpf, &cfg.services, &cfg.interfaces, &prepared.ipv4)?;
     program_port_forwards(ebpf, &cfg.port_forwards, &cfg.interfaces, &prepared.ipv4)?;
     let policy_ids: Vec<PolicyId> = cfg.policies.iter().map(|p| p.id).collect();
@@ -4616,13 +4679,13 @@ fn apply_config_quiesced(
         &synproxy_entries(&cfg.synproxy, &cfg.port_forwards, &policy_ids),
     )?;
     program_masquerade(ebpf, &cfg.interfaces, &prepared.ipv4)?;
-    program_mss_clamp(ebpf, &cfg.interfaces)?;
-    program_port_bindings(ebpf, &cfg.interfaces, &cfg.es_pins)?;
-    program_port_limits(ebpf, &cfg.interfaces)?;
-    program_es_ports(ebpf, &cfg.es_ports)?;
+    program_mss_clamp(ebpf, &cfg.interfaces, links)?;
+    program_port_bindings(ebpf, &cfg.interfaces, &cfg.es_pins, links)?;
+    program_port_limits(ebpf, &cfg.interfaces, links)?;
+    program_es_ports(ebpf, &cfg.es_ports, links)?;
     program_mac_rules(ebpf, &cfg.policies)?;
-    program_cgnat(ebpf, &cfg.interfaces)?;
-    program_npt66(ebpf, &cfg.npt66)?;
+    program_cgnat(ebpf, &cfg.interfaces, links)?;
+    program_npt66(ebpf, &cfg.npt66, links)?;
     program_overlay(
         ebpf,
         prepared.overlay,
@@ -4633,6 +4696,7 @@ fn apply_config_quiesced(
         &cfg.neighbors,
         &cfg.nd_neighbors,
         &cfg.flood_vteps,
+        links,
     )?;
     program_srv6(
         ebpf,
@@ -4642,6 +4706,7 @@ fn apply_config_quiesced(
         &cfg.srv6_local_sids,
         &cfg.srv6_floods,
         &cfg.srv6_irb_routes,
+        links,
     )?;
 
     Array::<_, u64>::try_from(
@@ -4774,7 +4839,9 @@ impl PolicyPlan {
         let concrete = crate::local_destination::concrete(cfg, &host.local);
         let policies = &concrete.policies;
         let limits = rate_limit_plan(policies)?;
-        let tries = crate::policy_tries::desired(policies, &limits.slots, rule_ifindex)?;
+        let tries = crate::policy_tries::desired(policies, &limits.slots, |name| {
+            rule_ifindex(name, &host.links)
+        })?;
         crate::policy_tries::check_capacity(ebpf, &tries)?;
         Ok(Self {
             limits,
@@ -4968,8 +5035,7 @@ fn raw_ip_link(kind: u32) -> bool {
     RAW_IP_LINK_TYPES.contains(&kind)
 }
 
-fn program_link_layer(ebpf: &mut Ebpf, name: &str) -> Result<bool> {
-    let index = if_nametoindex(name)?;
+fn program_link_layer(ebpf: &mut Ebpf, name: &str, index: u32) -> Result<bool> {
     let kind: u32 = std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
         .with_context(|| format!("reading link type of {name}"))?
         .trim()
@@ -4991,10 +5057,16 @@ fn program_link_layer(ebpf: &mut Ebpf, name: &str) -> Result<bool> {
 /// Map each configured interface to its policy id (`IFACE_POLICY`) and overlay
 /// segment (`IFACE_VNI`). The two are independent: a port's firewall ruleset and
 /// its virtual network are separate concerns.
-fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_interfaces(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let mut raw_links = HashSet::new();
     for iface in interfaces {
-        if if_nametoindex(&iface.name).is_ok() && program_link_layer(ebpf, &iface.name)? {
+        if let Ok(index) = links.number(&iface.name)
+            && program_link_layer(ebpf, &iface.name, index)?
+        {
             raw_links.insert(iface.name.as_str());
         }
     }
@@ -5007,7 +5079,7 @@ fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Resu
     // not-yet-present interface must not fail the whole reconfigure.
     let prepared: Vec<(u32, PolicyId, u32)> = interfaces
         .iter()
-        .filter_map(|i| match if_nametoindex(&i.name) {
+        .filter_map(|i| match links.number(&i.name) {
             Ok(ifindex) => Some((
                 ifindex,
                 i.policy,
@@ -5380,6 +5452,12 @@ fn local_egress_addresses(
 /// changing under every observation for longer than that still closes the gate.
 const MAX_TORN_INVENTORY_POLLS: u32 = 3;
 
+/// How often the maps are written while the gate is closed, if the host keeps
+/// changing, and after what time no further try begins. The next one comes with the
+/// poll.
+const REWRITE_TRIES: u32 = 3;
+const REWRITE_LIMIT: Duration = Duration::from_secs(1);
+
 /// Whether a failed inventory poll keeps the last good snapshot (`true`) or
 /// blocks the datapath (`false`). Only a raced observation is tolerated, and
 /// only [`MAX_TORN_INVENTORY_POLLS`] times in a row; any other failure blocks
@@ -5547,11 +5625,11 @@ fn program_masquerade(
 /// be expressed in the map at all, so the honest answer is to refuse the apply
 /// and leave the previous configuration in force — the fail-closed direction for
 /// a firewall, and the one the operator will notice.
-pub(crate) fn rule_ifindex(name: &str) -> Result<u32> {
+fn rule_ifindex(name: &str, links: &LinkNumbers) -> Result<u32> {
     if name.is_empty() {
         return Ok(0);
     }
-    if_nametoindex(name).map_err(|e| {
+    links.number(name).map_err(|e| {
         anyhow!(
             "a firewall rule is scoped to interface `{name}`, which does not exist on this \
              host ({e}); refusing the configuration rather than applying the rule to every \
@@ -5596,11 +5674,15 @@ fn program_mac_rules(ebpf: &mut Ebpf, policies: &[PolicyConfig]) -> Result<()> {
 /// Write the `MSS_CLAMP` map: egress ifindex → the largest MSS a departing SYN
 /// may advertise. Only interfaces that configure one get an entry, so a box with
 /// no tunnels pays nothing and the datapath's lookup misses immediately.
-fn program_mss_clamp(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_mss_clamp(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let prepared: Vec<(u32, u16)> = interfaces
         .iter()
         .filter(|i| i.mss != 0)
-        .filter_map(|i| if_nametoindex(&i.name).ok().map(|idx| (idx, i.mss)))
+        .filter_map(|i| links.number(&i.name).ok().map(|idx| (idx, i.mss)))
         .collect();
     // No early return: removing the last entry must empty the map, not skip it.
     let keep: HashSet<u32> = prepared.iter().map(|(idx, _)| *idx).collect();
@@ -5678,6 +5760,7 @@ fn program_port_bindings(
     ebpf: &mut Ebpf,
     interfaces: &[ResolvedInterface],
     es_pins: &[ResolvedEsPin],
+    links: &LinkNumbers,
 ) -> Result<()> {
     // Program known local destinations independently of traffic learning. An
     // idle guest must remain reachable after this agent replaces its maps.
@@ -5688,7 +5771,7 @@ fn program_port_bindings(
             if interface.vni == 0 {
                 return None;
             }
-            let index = if_nametoindex(&interface.name).ok()?;
+            let index = links.number(&interface.name).ok()?;
             Some((LocalMacKey::new(interface.vni, mac), index))
         })
         .collect();
@@ -5699,7 +5782,7 @@ fn program_port_bindings(
     // for it are lost, which is why it is a warning.
     let pins: Vec<(LocalMacKey, u32)> = es_pins
         .iter()
-        .filter_map(|pin| match if_nametoindex(&pin.iface) {
+        .filter_map(|pin| match links.number(&pin.iface) {
             Ok(index) => Some((LocalMacKey::new(pin.vni, pin.mac), index)),
             Err(_) => {
                 warn!(
@@ -5740,7 +5823,7 @@ fn program_port_bindings(
                 (None, 0) => return None,
                 (None, _) => &unbound,
             };
-            match if_nametoindex(&i.name) {
+            match links.number(&i.name) {
                 Ok(idx) => Some((idx, i.guest, identity)),
                 Err(_) => {
                     warn!("port binding skipped: no interface named {}", i.name);
@@ -5754,7 +5837,7 @@ fn program_port_bindings(
     let vnis: BTreeMap<u32, u32> = interfaces
         .iter()
         .filter(|i| i.guest & PORT_GUEST != 0)
-        .filter_map(|i| Some((if_nametoindex(&i.name).ok()?, i.vni)))
+        .filter_map(|i| Some((links.number(&i.name).ok()?, i.vni)))
         .collect();
     let guests = bound
         .iter()
@@ -5850,11 +5933,15 @@ fn program_port_bindings(
 /// Write the C16 `CGNAT` map: egress ifindex → its deterministic port-block
 /// layout, for every masquerade interface that configures one. No entry means the
 /// plain hash-spread NAPT, so a box that is not a carrier NAT is untouched.
-fn program_cgnat(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_cgnat(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let prepared: Vec<(u32, CgnatLayout)> = interfaces
         .iter()
         .filter(|i| i.masquerade && i.cgnat.is_enabled())
-        .filter_map(|i| match if_nametoindex(&i.name) {
+        .filter_map(|i| match links.number(&i.name) {
             Ok(ifindex) => Some((ifindex, i.cgnat)),
             Err(_) => {
                 warn!(
@@ -5879,10 +5966,10 @@ fn program_cgnat(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()
     Ok(())
 }
 
-fn program_npt66(ebpf: &mut Ebpf, rules: &[ResolvedNpt66]) -> Result<()> {
+fn program_npt66(ebpf: &mut Ebpf, rules: &[ResolvedNpt66], links: &LinkNumbers) -> Result<()> {
     let prepared: Vec<(u32, Npt66)> = rules
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.interface) {
+        .filter_map(|r| match links.number(&r.interface) {
             Ok(ifindex) => Some((ifindex, r.npt)),
             Err(_) => {
                 warn!(
@@ -6192,11 +6279,14 @@ fn pool_reply_policy(
 /// The `MAC_ALIAS` entries for `aliases`: one [`AliasSet`] per aliased MAC,
 /// its PEs in configured order. An alias whose egress interface is not present
 /// yet is deferred, like a MAC route's; traffic then goes to the MAC route.
-fn prepare_mac_aliases(aliases: &[ResolvedMacAlias]) -> Vec<(MacFdbKey, AliasSet)> {
+fn prepare_mac_aliases(
+    aliases: &[ResolvedMacAlias],
+    links: &LinkNumbers,
+) -> Vec<(MacFdbKey, AliasSet)> {
     aliases
         .iter()
         .filter_map(|a| {
-            let Ok(ifindex) = if_nametoindex(&a.out_iface) else {
+            let Ok(ifindex) = links.number(&a.out_iface) else {
                 log::debug!(
                     "mac_alias egress {} not present yet; deferring its alias set",
                     a.out_iface
@@ -6242,6 +6332,7 @@ fn program_overlay(
     neighbors: &[ResolvedNeighbor],
     nd_neighbors: &[ResolvedNd6],
     flood_vteps: &[ResolvedFloodVtep],
+    links: &LinkNumbers,
 ) -> Result<()> {
     {
         let mut cfg_map: Array<_, OverlayConfig> = Array::try_from(
@@ -6283,7 +6374,7 @@ fn program_overlay(
     // a set whole, so the data plane sees the old set or the new one, and a
     // miss falls back to the MAC_FDB entry. Dropped even when nothing else is
     // left to program, so the last alias of a reconfigure does not linger.
-    let prepared_alias = prepare_mac_aliases(mac_aliases);
+    let prepared_alias = prepare_mac_aliases(mac_aliases, links);
     {
         let mut alias_map: HashMap<_, MacFdbKey, AliasSet> = HashMap::try_from(
             ebpf.map_mut("MAC_ALIAS")
@@ -6311,7 +6402,7 @@ fn program_overlay(
     // overlay traffic after remove_stale already ran.
     let prepared: Vec<(Key<TunnelKey>, TunnelEndpoint)> = tunnels
         .iter()
-        .filter_map(|t| match if_nametoindex(&t.out_iface) {
+        .filter_map(|t| match links.number(&t.out_iface) {
             Ok(ifindex) => {
                 let (_, addr) = t.inner_dst.lpm_key();
                 let key = Key::new(
@@ -6337,7 +6428,7 @@ fn program_overlay(
     // exact-match MAC-FDB key `(vni, inner dst MAC)` → endpoint.
     let prepared_mac: Vec<(MacFdbKey, TunnelEndpoint)> = mac_routes
         .iter()
-        .filter_map(|m| match if_nametoindex(&m.out_iface) {
+        .filter_map(|m| match links.number(&m.out_iface) {
             Ok(ifindex) => Some((
                 MacFdbKey::new(m.vni, m.mac),
                 TunnelEndpoint::new(ifindex, m.remote_vtep_ip, m.outer_dst_mac),
@@ -6358,7 +6449,7 @@ fn program_overlay(
     // the routed VNI travels in the value.
     let prepared_irb: Vec<(Key<TunnelKey>, IrbEndpoint)> = irb_routes
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.out_iface) {
+        .filter_map(|r| match links.number(&r.out_iface) {
             Ok(ifindex) => {
                 let (_, addr) = r.inner_dst.lpm_key();
                 let key = Key::new(
@@ -6395,7 +6486,7 @@ fn program_overlay(
     // scope here.
     let mut flood_groups: Vec<(u32, Vec<TunnelEndpoint>)> = Vec::new();
     for fv in flood_vteps {
-        let ifindex = match if_nametoindex(&fv.out_iface) {
+        let ifindex = match links.number(&fv.out_iface) {
             Ok(i) => i,
             Err(_) => {
                 log::debug!(
@@ -6586,6 +6677,7 @@ fn program_overlay(
 /// the `TX_PORTS` devmap so the datapath can redirect encapsulated frames. The
 /// SRv6 analogue of the [`program_overlay`] unicast path; SRv6 and VXLAN are
 /// mutually exclusive per host, so exactly one of the two configs is enabled.
+#[allow(clippy::too_many_arguments)]
 fn program_srv6(
     ebpf: &mut Ebpf,
     srv6: Option<&ResolvedSrv6>,
@@ -6594,6 +6686,7 @@ fn program_srv6(
     local_sids: &[ResolvedSrv6LocalSid],
     floods: &[ResolvedSrv6Flood],
     irb_routes: &[ResolvedSrv6IrbRoute],
+    links: &LinkNumbers,
 ) -> Result<()> {
     {
         let mut cfg_map: Array<_, Srv6Config> = Array::try_from(
@@ -6653,7 +6746,7 @@ fn program_srv6(
     // the whole reconfigure — consistent with program_overlay/program_routes.
     let prepared: Vec<(MacFdbKey, Srv6Endpoint)> = routes
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.out_iface) {
+        .filter_map(|r| match links.number(&r.out_iface) {
             Ok(ifindex) => Some((
                 MacFdbKey::new(r.vni, r.mac),
                 Srv6Endpoint::new(ifindex, r.remote_sid, r.outer_dst_mac),
@@ -6687,7 +6780,7 @@ fn program_srv6(
     // later is picked up on the next reconcile rather than aborting this one.
     let mut flood_groups: Vec<(u32, Vec<Srv6Endpoint>)> = Vec::new();
     for f in floods {
-        let ifindex = match if_nametoindex(&f.out_iface) {
+        let ifindex = match links.number(&f.out_iface) {
             Ok(i) => i,
             Err(_) => {
                 log::debug!(
@@ -6726,7 +6819,7 @@ fn program_srv6(
     let prepared_irb: Vec<(Key<TunnelKey>, Srv6IrbEndpoint)> = irb_routes
         .iter()
         .filter_map(|r| {
-            let ifindex = match if_nametoindex(&r.out_iface) {
+            let ifindex = match links.number(&r.out_iface) {
                 Ok(i) => i,
                 Err(_) => {
                     log::debug!(
@@ -6807,6 +6900,7 @@ fn program_routes(
     ebpf: &mut Ebpf,
     routes: &[ResolvedRoute],
     egress_hooked: &[String],
+    links: &LinkNumbers,
 ) -> Result<()> {
     if routes.is_empty() {
         return Ok(());
@@ -6821,7 +6915,7 @@ fn program_routes(
     // reconcile re-runs once the interface appears.
     let prepared: Vec<PreparedRoute> = routes
         .iter()
-        .filter_map(|r| match prepare_route(r, egress_hooked) {
+        .filter_map(|r| match prepare_route(r, egress_hooked, links) {
             Ok(p) => Some(p),
             Err(e) => {
                 log::debug!(
@@ -6903,8 +6997,12 @@ fn route_flags(route: &ResolvedRoute, egress_hooked: &[String]) -> u16 {
 
 /// Resolve a [`ResolvedRoute`]'s egress interface to an ifindex (and, if needed,
 /// its MAC) and build the kernel [`RouteEntry`].
-fn prepare_route(route: &ResolvedRoute, egress_hooked: &[String]) -> Result<PreparedRoute> {
-    let ifindex = if_nametoindex(&route.out_iface)?;
+fn prepare_route(
+    route: &ResolvedRoute,
+    egress_hooked: &[String],
+    links: &LinkNumbers,
+) -> Result<PreparedRoute> {
+    let ifindex = links.number(&route.out_iface)?;
     let src_mac = match route.src_mac {
         Some(mac) => mac,
         None => read_iface_mac(&route.out_iface)?,
@@ -8122,6 +8220,7 @@ mod tests {
         let previous = PreparedHostConfig {
             overlay: OverlayConfig::DISABLED,
             srv6: Srv6Config::DISABLED,
+            links: LinkNumbers::default(),
             route_ifindices: BTreeMap::from([("lan0".into(), 9)]),
             ipv4: BTreeMap::from([(
                 "lan0".into(),
@@ -8213,15 +8312,15 @@ mod tests {
         let link = |v4: &[[u8; 4]]| crate::host_inventory::Interface {
             name: "lan0".into(),
             index: 9,
-            mac: None,
             addresses: v4.iter().map(|a| (*a, [255, 255, 255, 0])).collect(),
-            addresses6: Vec::new(),
+            ..Default::default()
         };
         let prepared = |cfg: &RuntimeConfig, v4: &[[u8; 4]]| {
-            let (ipv4, local) = host_view(cfg, vec![link(v4)]).unwrap();
+            let (ipv4, local, links) = host_view(cfg, vec![link(v4)]).unwrap();
             PreparedHostConfig {
                 overlay: OverlayConfig::DISABLED,
                 srv6: Srv6Config::DISABLED,
+                links,
                 route_ifindices: BTreeMap::new(),
                 ipv4,
                 local,
@@ -9347,7 +9446,11 @@ mod tests {
 /// The bucket starts full, so a port is not throttled for the first instant
 /// after a config apply — a limiter that made the first frames wait would look
 /// exactly like packet loss whenever anything was committed.
-fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_port_limits(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     // The loop below clears the ceiling of an interface still in the
     // configuration whose limit was taken away. It cannot see an interface
     // deleted from the configuration outright, which kept its ceiling — hence
@@ -9355,7 +9458,7 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
     let keep: HashSet<u32> = interfaces
         .iter()
         .filter(|i| i.rate_limit_mbit.is_some())
-        .filter_map(|i| if_nametoindex(&i.name).ok())
+        .filter_map(|i| links.number(&i.name).ok())
         .collect();
     let mut limits: HashMap<_, u32, RateBucket> = HashMap::try_from(
         ebpf.map_mut("PORT_LIMITS")
@@ -9363,7 +9466,7 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
     )?;
     drop_unlisted(&mut limits, &keep)?;
     for iface in interfaces {
-        let Ok(ifindex) = if_nametoindex(&iface.name) else {
+        let Ok(ifindex) = links.number(&iface.name) else {
             // Not present yet — a tap that has not been created. The next apply
             // picks it up; programming a ceiling for an ifindex that does not
             // exist would be a ceiling on whatever gets that number next.
@@ -9391,10 +9494,14 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
 /// removed outright, or whose interface has gone, loses its entry, and the
 /// filter then passes everything on that ifindex. An attachment not present
 /// yet is skipped; the apply that follows its creation writes it.
-fn program_es_ports(ebpf: &mut Ebpf, es_ports: &[ResolvedEsPort]) -> Result<()> {
+fn program_es_ports(
+    ebpf: &mut Ebpf,
+    es_ports: &[ResolvedEsPort],
+    links: &LinkNumbers,
+) -> Result<()> {
     let present: Vec<(u32, &ResolvedEsPort)> = es_ports
         .iter()
-        .filter_map(|p| if_nametoindex(&p.iface).ok().map(|ifindex| (ifindex, p)))
+        .filter_map(|p| links.number(&p.iface).ok().map(|ifindex| (ifindex, p)))
         .collect();
     let keep: HashSet<u32> = present.iter().map(|(ifindex, _)| *ifindex).collect();
     let mut map: HashMap<_, u32, EsPort> = HashMap::try_from(
@@ -9472,22 +9579,26 @@ mod interface_scoping {
 
     use super::*;
 
+    fn links() -> LinkNumbers {
+        LinkNumbers::of(&[crate::host_inventory::Interface {
+            name: "lan0".into(),
+            index: 9,
+            ..Default::default()
+        }])
+    }
+
     /// The unscoped rule keeps its meaning: no name, index `0`, matches anywhere.
     #[test]
     fn an_unnamed_interface_is_the_unscoped_rule() {
-        assert_eq!(rule_ifindex("").expect("the empty name is not an error"), 0);
+        assert_eq!(
+            rule_ifindex("", &links()).expect("the empty name is not an error"),
+            0
+        );
     }
 
-    /// The loopback exists on every host this ever runs on, so it is the one
-    /// name a unit test may resolve for real — and it must not come back as the
-    /// unscoped sentinel.
     #[test]
     fn a_real_interface_resolves_to_its_own_index() {
-        let idx = rule_ifindex("lo").expect("lo does not resolve on this host");
-        assert_ne!(
-            idx, 0,
-            "a named interface resolved to the any-interface sentinel"
-        );
+        assert_eq!(rule_ifindex("lan0", &links()).unwrap(), 9);
     }
 
     /// The defect this module exists for. Before the fix this returned `0`, so a
@@ -9495,8 +9606,8 @@ mod interface_scoping {
     /// including the WAN — and the apply reported success.
     #[test]
     fn a_mistyped_interface_is_refused_rather_than_widened() {
-        let error =
-            rule_ifindex("nosuchif0").expect_err("an interface that does not exist was accepted");
+        let error = rule_ifindex("nosuchif0", &links())
+            .expect_err("an interface that does not exist was accepted");
         let text = error.to_string();
         assert!(
             text.contains("nosuchif0"),

@@ -297,12 +297,11 @@ action = "pass"
         crate::host_inventory::Interface {
             name: "lan0".into(),
             index: 9,
-            mac: None,
             addresses: v4
                 .iter()
                 .map(|a| (a.parse::<Ipv4Addr>().unwrap().octets(), [255, 255, 255, 0]))
                 .collect(),
-            addresses6: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -311,7 +310,6 @@ action = "pass"
         let links = vec![crate::host_inventory::Interface {
             name: "lo".into(),
             index: 1,
-            mac: None,
             addresses: vec![
                 ([127, 0, 0, 1], [255, 0, 0, 0]),
                 ([192, 0, 2, 1], [255, 255, 255, 0]),
@@ -320,6 +318,7 @@ action = "pass"
                 Ipv6Addr::LOCALHOST.octets(),
                 "fe80::1".parse::<Ipv6Addr>().unwrap().octets(),
             ],
+            ..Default::default()
         }];
         let seen = observed(&links);
         assert_eq!(seen, local(&["192.0.2.1", "fe80::1"]));

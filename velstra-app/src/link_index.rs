@@ -1,12 +1,16 @@
 //! The number of an interface.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Result, anyhow, bail};
+
+use crate::host_inventory::Interface;
 
 /// Of `struct nlmsghdr`. `struct ifinfomsg` follows, as long as that.
 const HEADER: usize = 16;
@@ -15,6 +19,57 @@ const ATTRIBUTES: usize = 2 * HEADER;
 const KIND: usize = 4;
 const INDEX: usize = HEADER + 4;
 const ERRNO: usize = HEADER;
+
+/// The numbers of all interfaces at one moment.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinkNumbers {
+    by_name: BTreeMap<String, u32>,
+    /// The names that somebody relied on, found or not.
+    asked: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl LinkNumbers {
+    pub(crate) fn of(links: &[Interface]) -> Self {
+        let others =
+            (links.iter()).flat_map(|link| link.other_names.iter().map(|n| (n, link.index)));
+        let own = links.iter().map(|link| (&link.name, link.index));
+        Self {
+            by_name: others
+                .chain(own)
+                .map(|(name, index)| (name.clone(), index))
+                .collect(),
+            asked: Arc::default(),
+        }
+    }
+
+    /// As [`if_nametoindex`] would have answered at that moment.
+    pub(crate) fn number(&self, name: &str) -> Result<u32> {
+        (self.asked.lock().unwrap_or_else(PoisonError::into_inner))
+            .insert(without_alias(name).to_owned());
+        self.peek(name).ok_or_else(|| {
+            anyhow!(io::Error::from_raw_os_error(libc::ENODEV))
+                .context(format!("interface {name:?} not found"))
+        })
+    }
+
+    /// Without relying on it.
+    pub(crate) fn peek(&self, name: &str) -> Option<u32> {
+        self.by_name.get(without_alias(name)).copied()
+    }
+
+    pub(crate) fn asked(&self) -> BTreeSet<String> {
+        (self.asked.lock().unwrap_or_else(PoisonError::into_inner)).clone()
+    }
+
+    pub(crate) fn has_index(&self, index: u32) -> bool {
+        self.by_name.values().any(|known| *known == index)
+    }
+}
+
+/// `eth0` of `eth0:1`, as [`if_nametoindex`] has it.
+fn without_alias(name: &str) -> &str {
+    name.split_once(':').map_or(name, |(link, _)| link)
+}
 
 /// The number of the interface `name`, from the kernel itself: some versions of
 /// libc's function of that name report a failure to open a socket as an interface
@@ -257,6 +312,23 @@ mod tests {
     fn the_name_of_a_second_address_is_that_of_the_interface() {
         assert_eq!(if_nametoindex("lo:1").unwrap(), with_ioctl("lo").unwrap());
         assert!(interface_missing(&with_netlink("lo:1").unwrap_err()));
+    }
+
+    #[test]
+    fn the_numbers_of_one_moment_answer_as_the_kernel_does() {
+        let link = Interface {
+            name: "eth0".into(),
+            index: 7,
+            other_names: vec!["enp1s0".into()],
+            ..Interface::default()
+        };
+        let numbers = LinkNumbers::of(&[link]);
+        for name in ["eth0", "eth0:1", "enp1s0"] {
+            assert_eq!(numbers.number(name).unwrap(), 7, "{name}");
+        }
+        assert!(says_gone(&numbers.number("eth1").unwrap_err()));
+        let asked = ["enp1s0", "eth0", "eth1"].map(String::from);
+        assert_eq!(numbers.asked(), BTreeSet::from(asked));
     }
 
     #[test]

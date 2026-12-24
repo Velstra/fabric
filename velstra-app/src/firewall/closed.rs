@@ -645,7 +645,7 @@ impl Guard {
                     self.admit(allowed)?;
                 }
                 let ebpf = self.ebpf()?;
-                program_link_layer(ebpf, &hook.iface)?;
+                program_link_layer(ebpf, &hook.iface, hook.facts.ifindex)?;
                 load(ebpf, &[RECOVERY_PROGRAM])?;
                 let program: &mut Xdp = ebpf
                     .program_mut(RECOVERY_PROGRAM)

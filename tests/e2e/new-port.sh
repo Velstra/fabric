@@ -73,6 +73,9 @@ open_for() { # name [since]
     $1 == of { from = $2 > since ? $2 : since; ms = ($3 - from) * 1000 }
     END { print int(ms > 0 ? ms : 0) }' "$WORKDIR/heard.txt"
 }
+silence_of() { # name: ms
+  awk -v of="10.7.${NUMBER[$1]}.2" '$1 == of { print int($4 * 1000) }' "$WORKDIR/heard.txt"
+}
 last_of() { awk -v of="10.7.${NUMBER[$1]}.2" '$1 == of { print $3 }' "$WORKDIR/heard.txt"; }
 longest() { printf '%s\n' "$@" | sort -n | tail -1; }
 
@@ -312,6 +315,90 @@ many_missing() {
     bad "it has its rules only after $since ms"
   fi
 }
+
+# While its maps are written the agent stops the whole node. A port that appears
+# meanwhile is no reason to keep it stopped until the next poll.
+in_a_row() {
+  section "new port — many of them, one after the other"
+  local n names="r0:8" arriving=() open=() rewrites silence
+  for n in $(seq 1 24); do names+=" s$n:7"; done
+  guest r0
+  configure "$names"
+  wait_for 20 rules_for r0 || { bad "the port never gets its rules"; quiet r0; return; }
+  sleep 3
+  rewrites=$(grep -c 'gate closed for a full rewrite' "$LAST_LOG")
+  listen
+  sleep 1
+  for n in $(seq 1 24); do
+    guest "s$n"
+    arriving+=("s$n")
+    sleep 0.3
+  done
+  sleep 3
+  listened
+  rewrites=$(($(grep -c 'gate closed for a full rewrite' "$LAST_LOG") - rewrites))
+  silence=$(silence_of r0)
+  [ "$rewrites" -ge 3 ] || bad "only $rewrites updates, so nothing here proves anything"
+  if [ "${silence:-99999}" -le 1000 ]; then
+    ok "a guest that runs is never stopped for more than $silence ms, in $rewrites updates"
+  else
+    bad "a guest that runs is stopped for ${silence:-ever} ms"
+    grep 'gate\|starts again\|failed' "$LAST_LOG" | tail -12 | sed 's/^/       /'
+  fi
+  for n in "${arriving[@]}"; do open+=("$(open_for "$n")"); done
+  report "the ports that appear" "$(longest "${open[@]}")"
+  if grep -q 'configuration gate open again after [0-9]* ms' "$LAST_LOG"; then
+    ok "the log says how long"
+  else
+    bad "the log does not say how long"
+  fi
+  quiet r0 "${arriving[@]}"
+}
+
+# An address that changes while the maps are written makes them wrong. They are
+# written again at once, and not only when the agent looks at the host again.
+address_meanwhile() {
+  section "new port — an address changes during an update"
+  local round again silence follower
+  guest q0
+  configure "q0:8"
+  wait_for 20 rules_for q0 || { bad "the port never gets its rules"; quiet q0; return; }
+  sleep 3
+  again=$(grep -c 'starts again' "$LAST_LOG")
+  # An update is over soon: `ip` runs already and waits for a line, and `tail` would
+  # look only once a second on some file systems.
+  (
+    tail -n 0 -f -s 0.002 "$LAST_LOG" | {
+      n=100
+      while read -r line; do
+        [[ $line == *"gate closed for a full rewrite (configuration changed)"* ]] || continue
+        echo "addr add 10.7.${NUMBER[q0]}.$((n++))/32 dev tap-q0"
+      done
+    } | nse node ip -force -batch -
+  ) &
+  follower=$!
+  _AGENTS+=("$follower")
+  listen
+  sleep 1
+  for round in 1 2 3 4 5; do
+    configure "q0:8" "$RULES" $((round * 20))
+    sleep 5
+  done
+  listened
+  pkill -P "$follower"
+  kill "$follower" 2>/dev/null
+  again=$(($(grep -c 'starts again' "$LAST_LOG") - again))
+  silence=$(silence_of q0)
+  if [ "${silence:-99999}" -gt 1000 ]; then
+    bad "a guest that runs is stopped for ${silence:-ever} ms"
+    grep 'gate\|starts again\|failed' "$LAST_LOG" | tail -12 | sed 's/^/       /'
+  elif [ "$again" -lt 2 ]; then
+    bad "only $again updates were hit, so nothing here proves anything"
+  else
+    ok "a guest that runs is never stopped for more than $silence ms, $again updates were hit"
+  fi
+  quiet q0
+}
 rules_for() { nse node ip -details link show "tap-$1" | grep -q 'name velstra '; }
 
 # No program can be attached to the egress of its port any more.
@@ -487,6 +574,8 @@ main() {
   configured_later
   configured_before
   many_missing
+  in_a_row
+  address_meanwhile
   occupied
   one_by_one
   one_by_one_automatic

@@ -33,6 +33,11 @@ const DONE: u16 = 3;
 const OVERRUN: u16 = 4;
 const MULTI: u16 = 2;
 const DUMP_INTR: u16 = 0x10;
+const LINK: u16 = 5;
+const MASTER: u16 = 10;
+const LINK_NETNSID: u16 = 37;
+const PROP_LIST: u16 = 52;
+const ALT_IFNAME: u16 = 53;
 
 /// Complete fresh observations attempted before a torn snapshot is reported.
 const RACE_ATTEMPTS: usize = 4;
@@ -65,14 +70,23 @@ fn raced(reason: &'static str) -> anyhow::Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     name: String,
+    other_names: Vec<String>,
     mac: Option<Vec<u8>>,
+    /// The interface it is made on, of the same network namespace.
+    lower: Option<u32>,
+    /// The bridge, bond or VRF that it belongs to.
+    master: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Interface {
     pub(crate) name: String,
+    /// Its alternative names, which work wherever the kernel is asked for a name.
+    pub(crate) other_names: Vec<String>,
     pub(crate) index: u32,
     pub(crate) mac: Option<Vec<u8>>,
+    /// The interfaces directly below it: the one it is made on, and its members.
+    pub(crate) below: Vec<u32>,
     /// Preserve kernel order: the first address is implicit masquerade's source.
     pub(crate) addresses: Vec<Prefix>,
     /// The link's IPv6 addresses, in kernel order. Only "is this one of the
@@ -139,14 +153,23 @@ fn finish(
     if first != second {
         return Err(raced("link identities changed during address observation"));
     }
+    let mut below: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (index, link) in &first {
+        below.entry(*index).or_default().extend(link.lower);
+        if let Some(master) = link.master {
+            below.entry(master).or_default().push(*index);
+        }
+    }
     Ok(first
         .into_iter()
         .map(|(index, link)| {
             let observed = addresses.remove(&index).unwrap_or_default();
             Interface {
                 name: link.name,
+                other_names: link.other_names,
                 index,
                 mac: link.mac,
+                below: below.remove(&index).unwrap_or_default(),
                 addresses: observed.v4,
                 addresses6: observed.v6,
             }
@@ -193,6 +216,8 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
     ensure!(index > 0 && index <= i32::MAX as u32, "invalid link index");
     let mut name = None;
     let mut mac = None;
+    let mut other_names = Vec::new();
+    let (mut lower, mut master, mut is_elsewhere) = (None, None, false);
     attributes(&payload[16..], |kind, value| {
         match kind & 0x3fff {
             3 => {
@@ -210,6 +235,29 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
                 ensure!(kind == 1 && mac.is_none(), "ambiguous link MAC attribute");
                 mac = Some(value.to_vec());
             }
+            LINK | MASTER => {
+                ensure!(value.len() == 4, "invalid number of a related link");
+                let related = Some(u32_at(value, 0)).filter(|index| *index != 0);
+                if kind & 0x3fff == LINK {
+                    lower = related;
+                } else {
+                    master = related;
+                }
+            }
+            LINK_NETNSID => is_elsewhere = true,
+            PROP_LIST => attributes(value, |kind, value| {
+                if kind == ALT_IFNAME {
+                    let text = value
+                        .strip_suffix(&[0])
+                        .context("invalid alternative link name")?;
+                    other_names.push(
+                        std::str::from_utf8(text)
+                            .context("non-UTF8 link name")?
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            })?,
             _ => {}
         }
         Ok(())
@@ -219,7 +267,16 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
         !links.contains_key(&index) && !links.values().any(|link| link.name == name),
         "duplicate observed link identity"
     );
-    links.insert(index, Link { name, mac });
+    links.insert(
+        index,
+        Link {
+            name,
+            other_names,
+            mac,
+            lower: lower.filter(|_| !is_elsewhere),
+            master,
+        },
+    );
     Ok(())
 }
 
@@ -716,6 +773,39 @@ mod tests {
             ]
         );
         assert!(observed[1].addresses.is_empty());
+    }
+
+    #[test]
+    fn native_parser_keeps_what_a_link_belongs_to_and_its_other_names() {
+        let related = |index, name, attributes: &[(u16, u32)]| {
+            let mut bytes = link(index, name);
+            for (kind, value) in attributes {
+                bytes.extend(attr(*kind, &value.to_ne_bytes()));
+            }
+            bytes
+        };
+        let mut links = BTreeMap::new();
+        add_link(&mut links, &link(2, "bond0")).unwrap();
+        add_link(&mut links, &related(3, "port0", &[(10, 2)])).unwrap();
+        add_link(&mut links, &related(4, "vlan0", &[(5, 2)])).unwrap();
+        // Its other end is elsewhere, and so is the number.
+        add_link(&mut links, &related(5, "veth0", &[(5, 2), (37, 0)])).unwrap();
+        add_link(&mut links, &related(6, "gre0", &[(5, 0)])).unwrap();
+        let mut named = link(7, "enp1s0");
+        let names = [attr(53, b"wan0\0"), attr(53, b"a-name-with-20-bytes\0")].concat();
+        named.extend(attr(52 | 0x8000, &names));
+        add_link(&mut links, &named).unwrap();
+        let observed = finish(links.clone(), links, BTreeMap::new()).unwrap();
+        let below: Vec<&[u32]> = observed.iter().map(|link| &link.below[..]).collect();
+        assert_eq!(below, [&[3][..], &[], &[2], &[], &[], &[]]);
+        assert_eq!(observed[5].other_names, ["wan0", "a-name-with-20-bytes"]);
+        assert!(
+            add_link(
+                &mut BTreeMap::new(),
+                &[link(8, "x"), attr(10, &[1])].concat()
+            )
+            .is_err()
+        );
     }
 
     #[test]

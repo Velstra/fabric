@@ -88,6 +88,11 @@
 - **Configured interfaces that do not exist no longer slow each update down.** The
   kernel started `modprobe` whenever the agent asked for such a name, and the agent
   waited for it while no packet passed. With a hundred names that took seconds.
+- **An interface that appears during an update no longer stops all traffic until
+  the next poll.** The update stays valid if everything it was made for is the
+  same, and the new interface gets its rules with the next one. After any other
+  change of the host the agent writes the rules again at once, up to three times.
+  The log says how long the packet gate was closed.
 - **A restarted controller waits for the routes from Wren** before it answers
   agents, until BGP has converged. They used to lose the learned routes
   meanwhile. If all sessions are up and there is no route, it waits 30 seconds,
