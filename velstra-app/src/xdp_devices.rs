@@ -60,6 +60,11 @@ pub struct XdpDevices {
     tags_due: bool,
     /// What [`Self::warn_about_tags`] has said already, with the interface.
     warned: BTreeSet<(String, String)>,
+    /// Whether the program misses the tags of VLANs above an interface, as last
+    /// looked at. Asking the driver waits for changes of interfaces.
+    misses_tags: BTreeMap<String, bool>,
+    /// The answers of [`Self::misses_tags`] that `egress_vlans.rs` has acted on.
+    acted_on: BTreeMap<u32, bool>,
     /// Why the last attempt to attach to an interface failed.
     failed: BTreeMap<String, String>,
 }
@@ -86,6 +91,8 @@ impl XdpDevices {
             written: Table::new(),
             tags_due: false,
             warned: BTreeSet::new(),
+            misses_tags: BTreeMap::new(),
+            acted_on: BTreeMap::new(),
             failed: BTreeMap::new(),
         })))
     }
@@ -101,6 +108,7 @@ impl XdpDevices {
     }
 
     fn set(&mut self, iface: &str, hook: Hook) -> Result<()> {
+        self.misses_tags.remove(iface);
         self.hooked.insert(iface.to_owned(), (hook, see(iface)?));
         self.tags_due = true;
         self.write()
@@ -125,13 +133,44 @@ impl XdpDevices {
     /// The program is no longer on `iface`.
     pub fn detached(&mut self, iface: &str) -> Result<()> {
         self.hooked.remove(iface);
+        self.misses_tags.remove(iface);
         self.write()
+    }
+
+    /// Whether the program runs on the interface with this index but cannot tell
+    /// the frames of a VLAN above from its own.
+    pub fn misses_tags(&mut self, interface: u32) -> bool {
+        let Some((name, (hook, _))) = self
+            .hooked
+            .iter()
+            .find(|(_, (_, seen))| seen.index == Some(interface))
+        else {
+            return false;
+        };
+        *self
+            .misses_tags
+            .entry(name.clone())
+            .or_insert_with(|| !missed_tags(name, *hook).is_empty())
+    }
+
+    pub fn acted_on(&mut self, answers: BTreeMap<u32, bool>) {
+        self.acted_on = answers;
+    }
+
+    /// Whether an answer that was acted on is another one now.
+    pub fn tags_changed(&mut self) -> bool {
+        let before = self.acted_on.clone();
+        before
+            .into_iter()
+            .any(|(interface, missed)| self.misses_tags(interface) != missed)
     }
 
     /// Only the interfaces that `is_hooked` says are left.
     pub fn retain(&mut self, is_hooked: impl Fn(&str) -> bool) {
         let before = self.hooked.len();
         self.hooked.retain(|name, _| is_hooked(name));
+        self.misses_tags
+            .retain(|name, _| self.hooked.contains_key(name));
         if self.hooked.len() != before
             && let Err(error) = self.write()
         {
@@ -144,6 +183,7 @@ impl XdpDevices {
     pub fn rename(&mut self, names: &std::collections::HashMap<String, String>) {
         crate::firewall::rename(&mut self.hooked, names, |_, _| {});
         crate::firewall::rename(&mut self.failed, names, |_, _| {});
+        crate::firewall::rename(&mut self.misses_tags, names, |_, _| {});
         self.tags_due = true;
     }
 
@@ -210,43 +250,20 @@ impl XdpDevices {
     /// it never gets to the VLAN.
     fn warn_about_tags(&mut self) {
         let mut found = BTreeSet::new();
+        let mut looked = BTreeMap::new();
         for (name, (hook, _)) in &self.hooked {
             if *hook == Hook::Trying || !carries_vlans(name) {
                 continue;
             }
-            let below = members(name).unwrap_or_default();
-            let texts: Vec<String> = if below.is_empty() {
-                strips_tags(name)
-                    .then(|| {
-                        format!(
-                            "{name} takes VLAN tags out of received frames; turn rx-vlan-offload \
-                             off"
-                        )
-                    })
-                    .into_iter()
-                    .collect()
-            } else if *hook == Hook::Generic {
-                vec![format!(
-                    "{name} runs in generic XDP mode, in which the program sees no VLAN tags"
-                )]
-            } else {
-                below
-                    .iter()
-                    .filter(|member| strips_tags(member))
-                    .map(|member| {
-                        format!(
-                            "{member} below {name} takes VLAN tags out of received frames; turn \
-                             rx-vlan-offload off"
-                        )
-                    })
-                    .collect()
-            };
+            let texts = missed_tags(name, *hook);
+            looked.insert(name.clone(), !texts.is_empty());
             found.extend(texts.into_iter().map(|text| (name.clone(), text)));
         }
         for (_, problem) in found.difference(&self.warned) {
             warn!("{problem}: the policy below a VLAN judges its frames before that of the VLAN");
         }
         self.warned = found;
+        self.misses_tags = looked;
         self.tags_due = false;
     }
 }
@@ -319,6 +336,38 @@ fn members(iface: &str) -> Result<BTreeSet<String>> {
         }
     }
     Ok(found)
+}
+
+/// Why the program on `iface` does not see the tags of the VLANs above it.
+fn missed_tags(iface: &str, hook: Hook) -> Vec<String> {
+    // The kernel takes out the tag of this VLAN only, and that of one above later.
+    if is_vlan(iface).unwrap_or(false) {
+        return Vec::new();
+    }
+    let below = members(iface).unwrap_or_default();
+    if below.is_empty() {
+        return strips_tags(iface)
+            .then(|| {
+                format!("{iface} takes VLAN tags out of received frames; turn rx-vlan-offload off")
+            })
+            .into_iter()
+            .collect();
+    }
+    if hook == Hook::Generic {
+        return vec![format!(
+            "{iface} runs in generic XDP mode, in which the program sees no VLAN tags"
+        )];
+    }
+    below
+        .iter()
+        .filter(|member| strips_tags(member))
+        .map(|member| {
+            format!(
+                "{member} below {iface} takes VLAN tags out of received frames; turn \
+                 rx-vlan-offload off"
+            )
+        })
+        .collect()
 }
 
 fn carries_vlans(iface: &str) -> bool {

@@ -29,6 +29,7 @@ scenario_vlan_egress() {
   done
   vlan_in_vlan
   vlan_without_zone
+  vlan_unseen
   vlan_beside
   vlan_new
   vlan_remade
@@ -127,10 +128,14 @@ vlan_config() { # masquerade, interface, those above it that have a zone
   done
 }
 
-vlan_agent() { # interfaces
+vlan_agent() { # [--xdp-mode=native|generic] interfaces
   local name args=()
   # shellcheck disable=SC2034
   local VELSTRA_E2E_XDP_MODE=auto
+  case "$1" in
+    --xdp-mode=generic) VELSTRA_E2E_XDP_MODE=skb; shift ;;
+    --xdp-mode=native) shift ;;
+  esac
   for name in "$@"; do args+=(--iface "$name"); done
   agent_start vfw -- "${args[@]}" --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/vlan.sock"
 }
@@ -208,6 +213,61 @@ vlan_without_zone() {
 
 vlan_blocked() { # by the zone below the VLAN: address
   sed -i "/^id = 1$/a blocklist = [\"${1:-10.73.2.2}/32\"]" "$WORKDIR/vlan.toml"
+}
+
+# If the tag is not in the frame, the program below the VLAN judges what comes in
+# over it. It has to know the connections then.
+vlan_unseen() {
+  local mode link
+  for mode in native generic; do
+    for link in vp0 vbr0; do
+      section "A VLAN with a zone above $link, which does not see the tags ($mode)"
+      vlan_topology vp0 off
+      vlan_tags_beside on
+      [ "$link" = vp0 ] || vlan_onto_bridge
+      vlan_config false "$link" "$link.20"
+      if vlan_agent "--xdp-mode=$mode" "$link" "$link.20" vi0; then
+        vlan_out_only
+        if [ "$link" = vp0 ]; then
+          vlan_tags_beside off
+          sleep 6
+          vlan_traffic 2
+          vlan_tags_beside on
+          sleep 6
+          vlan_out_only
+        fi
+        agent_stop
+      else
+        bad "agent start"
+      fi
+      vlan_gone
+    done
+  done
+}
+
+vlan_tags_beside() { # on or off
+  nse vfw ethtool -K vp0 rxvlan "$1" >/dev/null
+  nse vup ethtool -K vs0 txvlan "$1" >/dev/null
+}
+
+vlan_onto_bridge() { # move the addresses and the VLAN of vp0 to a bridge
+  nse vfw ip link del vp0.20
+  nse vfw ip addr flush dev vp0
+  nse vfw ip link add vbr0 type bridge
+  nse vfw ip link set vp0 master vbr0
+  vlan_link vfw vbr0 1 1
+  nse vfw ip link add link vbr0 name vbr0.20 type vlan id 20
+  vlan_link vfw vbr0.20 2 1
+  sleep 1
+}
+
+vlan_out_only() {
+  bond_udp "UDP from the host" "10 10" vfw vup 10.73.2.2 9100
+  bond_tcp "TCP from the host" 10.73.2.1 vfw vup 10.73.2.2 9100
+  bond_udp "UDP from inside" "10 10" vin vup 10.73.2.2 9100
+  bond_tcp "TCP from inside" 10.73.3.3 vin vup 10.73.2.2 9100
+  bond_tcp "IPv6: TCP from inside" fd73:3::2 vin vup fd73:2::2 9100
+  bond_udp "the zone below refuses what the VLAN accepts" "0 0" vup vfw 10.73.2.1 9002
 }
 
 # The kernel keeps the mark of a hook when a packet is received and routed, so a

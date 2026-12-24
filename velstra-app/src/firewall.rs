@@ -1400,7 +1400,7 @@ impl Firewall {
             // `reconcile_links` tries again and decides what follows.
             unhooked.extend(failed.into_iter().map(|(name, _)| name));
             let hooked: Vec<String> = egress_attached.keys().cloned().collect();
-            crate::egress_vlans::write(&mut ebpf, &hooked)?;
+            crate::egress_vlans::write(&mut ebpf, &hooked, &xdp_devices)?;
         }
 
         let config_attached = cfg
@@ -1733,6 +1733,7 @@ impl Firewall {
                 result = Err(error);
             }
         }
+        self.sync_vlan_tags();
         result
     }
 
@@ -1986,7 +1987,7 @@ impl Firewall {
             .into_iter()
             .filter(|name| self.egress_attached.contains_key(name))
             .collect();
-        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked);
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked, &self.xdp_devices);
         attached.and(written)
     }
 
@@ -2033,6 +2034,21 @@ impl Firewall {
         }
         anyhow::ensure!(open.is_empty(), "{}", open.join("; "));
         Ok(())
+    }
+
+    /// A device can start or stop taking the VLAN tags out of what it receives.
+    pub fn follow_vlan_tags(&mut self) {
+        self.with_hooks(Self::sync_vlan_tags);
+    }
+
+    fn sync_vlan_tags(&mut self) {
+        if !crate::xdp_devices::lock(&self.xdp_devices).tags_changed() {
+            return;
+        }
+        let desired = self.applied.clone();
+        if let Err(error) = self.sync_egress_attachments(&desired) {
+            warn!("egress hooks after a change of the VLAN tags failed: {error:#}");
+        }
     }
 
     /// Retire obsolete hooks only after map application or rollback succeeds.
@@ -2228,6 +2244,8 @@ impl Firewall {
                 Err(error) => warn!("attaching config interface {name} failed: {error:#}"),
             }
         }
+        // Only a hook tells whether the program sees the tags of the VLANs above.
+        self.sync_vlan_tags();
     }
 
     /// Whether the maps have the rules of `name` for the device it has now.

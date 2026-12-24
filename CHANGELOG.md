@@ -203,7 +203,8 @@
   interface below. The second one judged and tracked it once more, dropped
   segments it knew no connection for, and masqueraded the packet if that was
   configured for the interface. It now leaves alone what the hook of the VLAN
-  has judged. A VLAN without a policy of its own is judged below as before.
+  has judged. A VLAN without a policy of its own is judged below as before, and
+  so is every VLAN above an interface that does not see the VLAN tags.
 - **The hooks of a VLAN persist across an agent restart.** With
   `[state] persist = true` the agent could not pin the hooks of an interface with
   a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
