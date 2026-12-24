@@ -3,6 +3,7 @@
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::Path,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -19,14 +20,37 @@ const ERRNO: usize = HEADER;
 /// libc's function of that name report a failure to open a socket as an interface
 /// that does not exist.
 ///
-/// Not with `SIOCGIFINDEX`: for a name that it does not know, the kernel starts
-/// modprobe then and waits for it. That takes milliseconds, and the packet gate can
-/// be closed for that long.
+/// There are two ways to ask, and each is slow for some names:
+///
+/// - For a name that it does not know, `SIOCGIFINDEX` starts modprobe and waits for
+///   it. That takes milliseconds.
+/// - `RTM_GETLINK` waits for the lock that every change of an interface holds (RTNL),
+///   up to 0.1 s for a few names while others make and remove interfaces.
+///
+/// The packet gate can be closed for that long. So sysfs, which does neither, tells
+/// which way to take. It does not decide more than that: `/sys` can be that of another
+/// network namespace, and does not have alternative names. If the interface goes away
+/// between the two, modprobe runs once.
+///
+/// `eth0:1` was the name of a second address of `eth0`. Only the ioctl still takes it
+/// for `eth0`.
+///
+/// If netlink gives no answer, `SIOCGIFINDEX` does: some callers take every error for
+/// an interface that is gone.
 pub(crate) fn if_nametoindex(name: &str) -> Result<u32> {
     if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
         bail!("invalid interface name {name:?}");
     }
-    ask(name).map_err(|error| {
+    let is_known = || {
+        let path = Path::new("/sys/class/net").join(name);
+        path.symlink_metadata().is_ok()
+    };
+    let answer = if name.contains(':') || is_known() {
+        with_ioctl(name)
+    } else {
+        settle(with_netlink(name), || with_ioctl(name))
+    };
+    answer.map_err(|error| {
         let context = if interface_missing(&error) {
             format!("interface {name:?} not found")
         } else {
@@ -40,7 +64,40 @@ pub(crate) fn interface_missing(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO))
 }
 
-fn ask(name: &str) -> io::Result<u32> {
+/// `answer`, or that of `otherwise` if it says neither yes nor no.
+fn settle(answer: io::Result<u32>, otherwise: impl FnOnce() -> io::Result<u32>) -> io::Result<u32> {
+    match answer {
+        Err(error) if !interface_missing(&error) => otherwise(),
+        settled => settled,
+    }
+}
+
+fn with_ioctl(name: &str) -> io::Result<u32> {
+    // SAFETY: socket takes no pointers.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw is a newly created descriptor nobody else owns.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: an all-zero ifreq is valid.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    // The name is shorter than the field, so a zero follows it.
+    for (to, from) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *to = from as libc::c_char;
+    }
+    transfer(|| {
+        // SAFETY: request is a writable ifreq.
+        let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFINDEX, &mut request) };
+        result as isize
+    })?;
+    // SAFETY: SIOCGIFINDEX has written this member.
+    let index = unsafe { request.ifr_ifru.ifru_ifindex };
+    u32::try_from(index)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid number of a link"))
+}
+
+fn with_netlink(name: &str) -> io::Result<u32> {
     // SAFETY: socket takes no pointers.
     let raw = unsafe {
         libc::socket(
@@ -156,6 +213,41 @@ mod tests {
             let cause = error.downcast_ref::<io::Error>().unwrap();
             assert!(interface_missing(cause), "{name}: {error:#}");
         }
+    }
+
+    #[test]
+    fn without_an_answer_from_netlink_the_ioctl_decides() {
+        let refused = |code| Err(io::Error::from_raw_os_error(code));
+        for code in [libc::EMFILE, libc::ENOBUFS, libc::EPERM, libc::EAGAIN] {
+            assert_eq!(settle(refused(code), || Ok(7)).unwrap(), 7);
+            let missing = settle(refused(code), || refused(libc::ENODEV)).unwrap_err();
+            assert!(interface_missing(&missing));
+            let neither = settle(refused(code), || refused(libc::ENFILE)).unwrap_err();
+            assert_eq!(neither.raw_os_error(), Some(libc::ENFILE));
+        }
+        let unexpected = Err(io::ErrorKind::InvalidData.into());
+        assert_eq!(settle(unexpected, || Ok(7)).unwrap(), 7);
+        let never = || -> io::Result<u32> { panic!("asked although netlink has answered") };
+        assert_eq!(settle(Ok(3), never).unwrap(), 3);
+        for code in [libc::ENODEV, libc::ENXIO] {
+            assert!(interface_missing(
+                &settle(refused(code), never).unwrap_err()
+            ));
+        }
+    }
+
+    #[test]
+    fn both_ways_agree() {
+        assert_eq!(with_ioctl("lo").unwrap(), with_netlink("lo").unwrap());
+        assert!(interface_missing(
+            &with_ioctl("~~~~~~~~~~~~~~~").unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn the_name_of_a_second_address_is_that_of_the_interface() {
+        assert_eq!(if_nametoindex("lo:1").unwrap(), with_ioctl("lo").unwrap());
+        assert!(interface_missing(&with_netlink("lo:1").unwrap_err()));
     }
 
     #[test]
