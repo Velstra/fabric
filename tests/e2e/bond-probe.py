@@ -10,6 +10,8 @@
         arrived and the longest time without one, in milliseconds
     bond-probe.py hook SOCKET INTERFACE
         how the agent says it is attached: the mode, and "warning" or "error"
+    bond-probe.py query SOCKET WORDS
+        the agent's answer
 """
 
 import ctypes
@@ -138,13 +140,23 @@ def stream(there, here, address, seconds, *ports):
         print(port, count[port], round(longest * 1000))
 
 
-def hook(path, interface):
+def query(path, words):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.connect(path)
-        sock.sendall(b"hooks\n")
+        sock.sendall(words.encode() + b"\n")
         sock.shutdown(socket.SHUT_WR)
-        answer = json.loads(sock.makefile().read())[interface]
+        return sock.makefile().read()
+
+
+def hook(path, interface):
+    answer = json.loads(query(path, "hooks"))[interface]
     print(answer.pop("xdp"), *answer)
 
 
-{"udp": udp, "tcp": tcp, "stream": stream, "hook": hook}[sys.argv[1]](*sys.argv[2:])
+{
+    "udp": udp,
+    "tcp": tcp,
+    "stream": stream,
+    "hook": hook,
+    "query": lambda *words: print(query(*words), end=""),
+}[sys.argv[1]](*sys.argv[2:])

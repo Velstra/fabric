@@ -630,7 +630,7 @@ impl AttachMode {
 /// the FD leaves it attached. Dropping one therefore also removes its pin —
 /// that is what retiring a hook means — unless the agent is shutting down for
 /// a restart, when [`Self::keep_pinned`] leaves the last policy enforcing.
-struct InterfaceLink<L> {
+pub(crate) struct InterfaceLink<L> {
     ifindex: u32,
     pin: Option<LinkPin>,
     _link: L,
@@ -731,6 +731,7 @@ pub struct Firewall {
     xdp_links: BTreeMap<String, InterfaceLink<XdpLink>>,
     /// Which device the program runs on for which interface.
     xdp_devices: crate::xdp_devices::Shared,
+    hook_order: crate::hook_order::HookOrder,
     primary: Vec<String>,
     attach_mode: AttachMode,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
@@ -1193,14 +1194,30 @@ impl Firewall {
 
         let mut attached = Vec::with_capacity(present.len());
         let mut xdp_links = BTreeMap::new();
-        for iface in &present {
+        let mut hook_order = crate::hook_order::HookOrder::default();
+        // What is pinned is taken over in place, in any order.
+        let mut in_order = present.clone();
+        crate::hook_order::sort(&mut in_order);
+        in_order.sort_by_key(|name| {
+            !persist
+                .as_ref()
+                .is_some_and(|p| p.xdp_pins(name).is_ok_and(|pins| !pins.is_empty()))
+        });
+        for iface in &in_order {
             if xdp_links.contains_key(iface) {
                 continue;
             }
-            let (chosen, link) =
-                attach_with_fallback(program, iface, mode, persist.as_ref(), &xdp_devices)?;
-            xdp_links.insert(iface.clone(), link);
-            attached.push((iface.clone(), chosen));
+            crate::hook_order::Hooks {
+                ebpf: &mut ebpf,
+                links: &mut xdp_links,
+                attached: &mut attached,
+                order: &mut hook_order,
+                devices: &xdp_devices,
+                persist: persist.as_ref(),
+                mode,
+                configured: configured_interfaces(cfg, ifaces),
+            }
+            .attach(iface)?;
         }
 
         // Which interfaces need the TC egress hook, and why — see
@@ -1230,6 +1247,7 @@ impl Firewall {
             attached,
             xdp_links,
             xdp_devices,
+            hook_order,
             primary: ifaces.to_vec(),
             attach_mode: mode,
             applied: cfg.clone(),
@@ -1269,6 +1287,11 @@ impl Firewall {
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
         fw.sweep_unheld_pins();
+        let unhooked = configured_interfaces(&fw.applied, &fw.primary)
+            .into_iter()
+            .filter(|name| !fw.xdp_links.contains_key(name))
+            .collect();
+        crate::hook_order::open_after_start(&unhooked)?;
         Ok(fw)
     }
 
@@ -1429,6 +1452,9 @@ impl Firewall {
                     hook.insert("xdp".into(), "none".into());
                     if let Some(error) = devices.error(name) {
                         hook.insert("error".into(), error.into());
+                    }
+                    if self.hook_order.is_closed(name) {
+                        hook.insert("closed".into(), true.into());
                     }
                 }
             }
@@ -1622,6 +1648,20 @@ impl Firewall {
             .retain(|name, link| desired.contains(name) && link.is_current(name));
     }
 
+    fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
+        crate::hook_order::Hooks {
+            ebpf: &mut self.ebpf,
+            links: &mut self.xdp_links,
+            attached: &mut self.attached,
+            order: &mut self.hook_order,
+            devices: &self.xdp_devices,
+            persist: self.persist.as_ref(),
+            mode,
+            configured: configured_interfaces(&self.applied, &self.primary),
+        }
+        .attach(iface)
+    }
+
     /// Attach the (already-loaded) program to one more interface and assign it a
     /// policy. Used by both startup and auto-attach.
     pub fn attach_iface(
@@ -1642,21 +1682,7 @@ impl Firewall {
                 .insert(ifindex, policy_id, 0)
                 .with_context(|| format!("assigning {iface} to policy {policy_id}"))?;
         }
-        let program: &mut Xdp = self
-            .ebpf
-            .program_mut("velstra")
-            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
-            .try_into()?;
-        let (chosen, link) = attach_with_fallback(
-            program,
-            iface,
-            mode,
-            self.persist.as_ref(),
-            &self.xdp_devices,
-        )?;
-        self.xdp_links.insert(iface.to_owned(), link);
-        self.attached.push((iface.to_string(), chosen));
-        Ok(chosen)
+        self.attach_xdp(iface, mode)
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:
@@ -1770,21 +1796,7 @@ impl Firewall {
                     .with_context(|| format!("registering local redirect device {iface}"))?;
             }
         }
-        let program: &mut Xdp = self
-            .ebpf
-            .program_mut("velstra")
-            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
-            .try_into()?;
-        let (chosen, link) = attach_with_fallback(
-            program,
-            iface,
-            mode,
-            self.persist.as_ref(),
-            &self.xdp_devices,
-        )?;
-        self.xdp_links.insert(iface.to_owned(), link);
-        self.attached.push((iface.to_string(), chosen));
-        Ok(chosen)
+        self.attach_xdp(iface, mode)
     }
 
     /// Reconcile the **config-named** interfaces against `present`: attach (and
@@ -1889,6 +1901,9 @@ impl Firewall {
                 Err(e) => warn!("attaching config interface {name} failed: {e:#}"),
             }
         }
+
+        self.hook_order
+            .open_unused(&configured_interfaces(&self.applied, &self.primary));
 
         if changed {
             if self
@@ -6281,6 +6296,12 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
     parse_mac(text.trim()).map_err(|e| anyhow!("MAC of {iface}: {e}"))
 }
 
+/// The interfaces the XDP hook belongs on.
+fn configured_interfaces(cfg: &RuntimeConfig, primary: &[String]) -> BTreeSet<String> {
+    let named = cfg.interfaces.iter().map(|interface| &interface.name);
+    named.chain(primary).cloned().collect()
+}
+
 /// The interfaces the TC **egress** hook has to be attached to.
 ///
 /// The XDP ingress hook is attached to every configured interface; this one is
@@ -6411,7 +6432,8 @@ const VERIFIED_XDP: [&str; 13] = [
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 12] = [
+const VERIFIED_TC: [&str; 13] = [
+    crate::hook_order::PROGRAM,
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -6659,7 +6681,7 @@ fn attach_bum_ingress(
 
 /// [`attach_or_adopt`], with the devices the program then runs on written down
 /// before the first packet reaches it.
-fn attach_with_fallback(
+pub(crate) fn attach_with_fallback(
     program: &mut Xdp,
     iface: &str,
     mode: AttachMode,

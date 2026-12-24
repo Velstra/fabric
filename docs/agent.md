@@ -28,6 +28,12 @@ Name the bond with `--iface`, not its members. In native mode the kernel runs th
 - **Set a member down before you remove it from the bond.**
 - **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
 
+### An interface that gets its policy later
+
+The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next start removes it.
+
+A member of a natively hooked bond gets no program of its own. The `hooks` query on the agent's query socket says for each interface how the program is attached, or why it is not.
+
 ## Live updates
 
 During a full policy replacement, the agent closes the packet gate and drains existing kernel readers before changing maps. Arriving packets are dropped, not buffered. If applying a replacement fails, it attempts to restore the previous state. A failed restoration keeps the gate closed. The update barrier requires Linux global membarrier support and a kernel without `nohz_full` isolation. This mechanism applies while the agent runs.

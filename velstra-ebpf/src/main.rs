@@ -167,6 +167,12 @@ pub fn velstra_ha_exit(_ctx: RawTracePointContext) -> u32 {
     }
     0
 }
+/// Drops what an interface receives while its XDP program is off, see
+/// `hook_order.rs` in the agent.
+#[classifier]
+pub fn velstra_closed(_ctx: TcContext) -> i32 {
+    TC_ACT_SHOT as i32
+}
 /// Netlink-attached ingress AND egress fallback. Its kernel attachment and map
 /// pins survive agent exit, including orderly shutdown of the ordinary hooks.
 #[classifier]

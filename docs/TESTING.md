@@ -39,6 +39,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `lb` |
 | Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_mac_fdb`, `overlay_port_rules`, `large_index`, `local_mac_learn` |
 | Bonds and their VLANs | `bond` |
+| Interfaces hooked below others | `hook_order` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 
 Other integration fixtures target different layers:

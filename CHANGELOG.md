@@ -18,6 +18,12 @@
   from a device that is not assigned is dropped. The agent warns if a device
   strips the VLAN tags its VLANs are told apart by. See
   [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **An interface below one with a policy can get its own.** The kernel refuses an
+  XDP program below another. A VLAN's parent that was configured after the VLAN
+  stayed without its ingress hook, also after later attempts. The agent now
+  attaches in the order of the interfaces and puts the programs above back
+  afterwards. Meanwhile these interfaces drop what they receive. See
+  [An interface that gets its policy later](docs/agent.md#an-interface-that-gets-its-policy-later).
 - **The hooks of a VLAN persist across an agent restart.** With
   `[state] persist = true` the agent could not pin the hooks of an interface with
   a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did

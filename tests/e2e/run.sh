@@ -15,6 +15,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 # shellcheck source=lib.sh
 source ./lib.sh
 source ./bond.sh
+source ./hook-order.sh
 
 # A TCP connect attempt using bash's /dev/tcp (no `nc` dependency). Succeeds if
 # the SYN gets through and is accepted/refused; fails (times out) if dropped.
@@ -876,7 +877,7 @@ ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_blocklist_v6
   egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_mac_fdb
   overlay_port_rules large_index
-  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn bond
+  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn bond hook_order
 )
 
 main() {
