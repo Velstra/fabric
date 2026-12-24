@@ -43,6 +43,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `routing_egress`, `lb` |
 | Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `overlay_port_rules`, `block_without_room`, `local_mac_learn` |
 | Interfaces that are hooked later | `late_ingress`, `running_connections` |
+| Bonds and their VLANs | `bond` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 | EVPN multihoming | `evpn_multihoming`, `evpn_aliasing` |
 
