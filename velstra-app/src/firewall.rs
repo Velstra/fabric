@@ -1229,8 +1229,9 @@ impl Firewall {
         let egress_attached = if egress_ifaces.is_empty() {
             BTreeMap::new()
         } else {
+            let links = attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?;
             crate::egress_vlans::write(&mut ebpf, &egress_ifaces)?;
-            attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?
+            links
         };
 
         let config_attached = cfg
@@ -1625,24 +1626,25 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
-        crate::egress_vlans::write(&mut self.ebpf, &desired)?;
-        let wanted: Vec<(String, u32)> = desired
-            .into_iter()
-            .filter(|name| !self.egress_attached.contains_key(name))
-            .filter_map(|name| if_nametoindex(&name).ok().map(|index| (name, index)))
+        let wanted: Vec<String> = desired
+            .iter()
+            .filter(|name| !self.egress_attached.contains_key(*name))
+            .filter(|name| if_nametoindex(name).is_ok())
+            .cloned()
             .collect();
-        if !wanted.is_empty() {
-            let links = attach_egress(
-                &mut self.ebpf,
-                &wanted
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>(),
-                self.persist.as_ref(),
-            )?;
-            self.egress_attached.extend(links);
-        }
-        Ok(())
+        let attached = if wanted.is_empty() {
+            Ok(())
+        } else {
+            attach_egress(&mut self.ebpf, &wanted, self.persist.as_ref())
+                .map(|links| self.egress_attached.extend(links))
+        };
+        // Also if a hook is missing, to forget a VLAN that has gone.
+        let hooked: Vec<String> = desired
+            .into_iter()
+            .filter(|name| self.egress_attached.contains_key(name))
+            .collect();
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked);
+        attached.and(written)
     }
 
     /// Retire obsolete hooks only after map application or rollback succeeds.

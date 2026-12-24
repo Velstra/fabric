@@ -1,45 +1,152 @@
 //! Which VLANs are above an interface with a TC egress hook, so that it can leave
 //! alone what the hook of the VLAN has judged (`velstra-ebpf/src/egress_vlan.rs`).
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use anyhow::{Context, Result};
-use aya::{Ebpf, maps::HashMap};
+use aya::{
+    Ebpf,
+    maps::{HashMap, IterableMap as _},
+};
+use log::warn;
 
-use crate::{firewall::if_nametoindex, hook_order::linked, xdp_devices::is_vlan};
+use crate::{
+    link_index::{Vlan, if_nametoindex, vlan},
+    xdp_devices::is_vlan,
+};
 
 pub const MAP: &str = "EGRESS_VLANS";
 
-/// Write down the VLANs among `hooked`, before they get their hooks. One too
-/// many does no harm: what no hook has judged is not taken for judged.
+type Table = BTreeMap<[u32; 2], u32>;
+
+/// Write down the VLANs among `hooked`, which have their hooks already: until
+/// then the interface below judges what leaves over them.
 pub fn write(ebpf: &mut Ebpf, hooked: &[String]) -> Result<()> {
-    let mut wanted = BTreeSet::new();
-    for vlan in hooked.iter().filter(|name| is_vlan(name)) {
-        let Ok(index) = if_nametoindex(vlan) else {
-            continue;
-        };
-        wanted.insert([index, 0]);
-        // A VLAN in between may have no hook.
-        let mut upper = vlan.clone();
-        while is_vlan(&upper)
-            && let Some(lower) = linked(&upper, "lower_")?.pop_first()
-        {
-            if let Ok(below) = if_nametoindex(&lower) {
-                wanted.insert([below, index & 0xffff]);
-            }
-            upper = lower;
-        }
-    }
+    static LEFT_OUT: AtomicUsize = AtomicUsize::new(0);
+
     let map = ebpf
         .map_mut(MAP)
         .with_context(|| format!("{MAP} map missing"))?;
     let mut map: HashMap<_, [u32; 2], u32> = HashMap::try_from(map)?;
-    let written: BTreeSet<[u32; 2]> = map.keys().collect::<Result<_, _>>()?;
-    for key in written.difference(&wanted) {
+    let written: Table = map.iter().collect::<Result<_, _>>()?;
+    let mut vlans = Vec::new();
+    for name in hooked {
+        // Asking for the tag waits for RTNL, maybe with the packet gate closed. So
+        // not for what sysfs knows is no VLAN, and once only for one that is.
+        if !is_vlan(name).unwrap_or(true) {
+            continue;
+        }
+        match numbers(name).and_then(|(index, below)| known(&written, index, below)) {
+            Some(known) => vlans.push(known),
+            None => vlans.extend(vlan(name)?),
+        }
+    }
+    let room = map.map().info()?.max_entries() as usize;
+    let (wanted, left_out) = table(&vlans, room);
+    if LEFT_OUT.swap(left_out, Ordering::Relaxed) != left_out && left_out != 0 {
+        warn!(
+            "no room for {left_out} of the VLANs with a policy: the policy of the interface \
+             below applies to what leaves over them as well"
+        );
+    }
+    // First, to make room.
+    for key in written.keys().filter(|key| !wanted.contains_key(*key)) {
         map.remove(key)?;
     }
-    for key in wanted.difference(&written) {
-        map.insert(key, 1, 0)?;
+    for (key, tag) in wanted {
+        if written.get(&key) != Some(&tag) {
+            map.insert(key, tag, 0)?;
+        }
     }
     Ok(())
+}
+
+/// The number of an interface and that of the one below, without RTNL.
+fn numbers(name: &str) -> Option<(u32, u32)> {
+    let below = std::fs::read_to_string(format!("/sys/class/net/{name}/iflink")).ok()?;
+    Some((if_nametoindex(name).ok()?, below.trim().parse().ok()?))
+}
+
+/// A VLAN as it is written down. Its tag and the interface below never change.
+fn known(written: &Table, index: u32, below: u32) -> Option<Vlan> {
+    let tag = *written.get(&[index, 0])?;
+    (written.get(&[below, index]) == Some(&tag)).then_some(Vlan { index, below, tag })
+}
+
+/// What the map is to hold, and how many VLANs have no place in it. Those with
+/// the lowest numbers have one, so that it stays theirs.
+fn table(vlans: &[Vlan], room: usize) -> (Table, usize) {
+    let vlans: BTreeSet<_> = vlans.iter().map(|v| (v.index, v.below, v.tag)).collect();
+    let mut table = BTreeMap::new();
+    let mut left_out = 0;
+    for (index, below, tag) in vlans {
+        // The mark of a hook has 16 bits.
+        if index > u32::from(u16::MAX) || table.len() + 2 > room {
+            left_out += 1;
+            continue;
+        }
+        table.insert([index, 0], tag);
+        table.insert([below, index], tag);
+    }
+    (table, left_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on_eth0(index: u32) -> Vlan {
+        Vlan {
+            index,
+            below: 2,
+            tag: 0x8100_0000 | (index & 0xfff),
+        }
+    }
+
+    #[test]
+    fn an_interface_knows_the_tag_of_each_vlan_directly_above() {
+        let inner = Vlan {
+            index: 6,
+            below: 5,
+            tag: 0x8100_001e,
+        };
+        let (table, left_out) = table(&[inner, on_eth0(5)], 8);
+        let expected = [
+            ([2, 5], 0x8100_0005),
+            ([5, 0], 0x8100_0005),
+            ([5, 6], 0x8100_001e),
+            ([6, 0], 0x8100_001e),
+        ];
+        assert_eq!((table, left_out), (expected.into(), 0));
+    }
+
+    #[test]
+    fn a_vlan_that_is_written_down_is_known() {
+        let (written, _) = table(&[on_eth0(5)], 8);
+        assert_eq!(known(&written, 5, 2), Some(on_eth0(5)));
+        // Another one, and the same number above another interface.
+        assert_eq!(known(&written, 6, 2), None);
+        assert_eq!(known(&written, 5, 3), None);
+        assert_eq!(known(&BTreeMap::new(), 5, 2), None);
+    }
+
+    #[test]
+    fn a_number_that_does_not_fit_the_mark_is_left_out() {
+        // The low half of 65541 is that of another VLAN.
+        let (with, left_out) = table(&[on_eth0(5), on_eth0(65541)], 8);
+        assert_eq!((with, left_out), (table(&[on_eth0(5)], 8).0, 1));
+        assert_eq!(table(&[on_eth0(65535)], 8).1, 0);
+        assert_eq!(table(&[on_eth0(65536)], 8), (BTreeMap::new(), 1));
+    }
+
+    #[test]
+    fn a_full_map_leaves_vlans_out_and_keeps_those_it_has() {
+        let before = table(&[on_eth0(5), on_eth0(7)], 5);
+        assert_eq!((before.0.len(), before.1), (4, 0));
+        let after = table(&[on_eth0(9), on_eth0(7), on_eth0(5)], 5);
+        assert_eq!(after, (before.0, 1));
+    }
 }

@@ -111,7 +111,7 @@ pub use packet::{
     ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
     ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_passes_unfiltered, hides_ip, icmp_reply_probe,
     icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
-    is_vlan_tag, llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
+    is_vlan_tag, llc_passes_unfiltered, lpm_key_addr, raw_ip_framing, vlan_tag,
 };
 pub use parse::{ParseResult, parse_frame};
 pub use policy::{

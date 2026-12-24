@@ -29,6 +29,7 @@ scenario_vlan_egress() {
   done
   vlan_in_vlan
   vlan_without_zone
+  vlan_beside
   vlan_new
   vlan_dead
   vlan_bridged
@@ -91,6 +92,11 @@ vlan_config() { # masquerade, interface, those above it that have a zone
 	id = 1
 	default_action = "drop"
 	stateful = true
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 9200
+	direction = "out"
+	action = "drop"
 	[[policy]]
 	id = 2
 	default_action = "drop"
@@ -199,8 +205,40 @@ vlan_without_zone() {
   vlan_gone
 }
 
-vlan_blocked() { # by the zone below the VLAN
-  sed -i '/^id = 1$/a blocklist = ["10.73.2.2/32"]' "$WORKDIR/vlan.toml"
+vlan_blocked() { # by the zone below the VLAN: address
+  sed -i "/^id = 1$/a blocklist = [\"${1:-10.73.2.2}/32\"]" "$WORKDIR/vlan.toml"
+}
+
+# The kernel keeps the mark of a hook when a packet is received and routed, so a
+# neighbour can bring along that of the VLAN with a zone.
+vlan_beside() {
+  local mark
+  section "A VLAN without a zone beside one with a zone"
+  vlan_topology vp0 off
+  vlan_add vp0 vs0 30 4
+  nse vup ip addr add 10.73.4.3/24 dev vs0.30
+  vlan_config true vp0 vp0.20
+  vlan_blocked 10.73.4.3
+  if vlan_agent vp0 vp0.20 vi0; then
+    for mark in "" ", with the mark of the other VLAN's hook"; do
+      [ -z "$mark" ] || vlan_mark vh0
+      bond_tcp "the zone below masquerades it$mark" 10.73.1.1 vin vup 10.73.4.2 9100
+      bond_udp "its blocklist holds$mark" "0 0" vin vup 10.73.4.3 9100
+      bond_udp "its rule for what leaves holds$mark" "0 0" vin vup 10.73.4.2 9200
+      bond_tcp "the VLAN with a zone is not affected$mark" 10.73.3.3 vin vup 10.73.2.2 9100
+    done
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+vlan_mark() { # interface inside whose packets get the mark of the hook of vp0.20
+  local index
+  index=$(nse vfw cat /sys/class/net/vp0.20/ifindex)
+  nse vin tc qdisc add dev "$1" clsact
+  nse vin tc filter add dev "$1" egress matchall classid "1:$(printf %x "$index")" action ok
 }
 
 # The same VLAN made anew has another index, and gets its hook a little later.
@@ -281,7 +319,6 @@ vlan_guest() { # interface it shares a bridge with
 
 # A neighbour on a bridge names the VLAN and claims that its hook has run.
 vlan_forged() {
-  local index
   section "A tagged frame that does not come from the VLAN with that tag"
   vlan_topology vp0 off
   vlan_guest vp0
@@ -296,9 +333,7 @@ vlan_forged() {
   vlan_blocked
   if vlan_agent vp0 vp0.20 vi0; then
     bond_udp "the zone below the VLAN judges it" "0 0" vin vup 10.73.2.2 9100
-    index=$(nse vfw cat /sys/class/net/vp0.20/ifindex)
-    nse vin tc qdisc add dev vg1 clsact
-    nse vin tc filter add dev vg1 egress matchall classid "1:$(printf %x "$index")" action ok
+    vlan_mark vg1
     bond_udp "also if it carries the mark of the VLAN's hook" "0 0" vin vup 10.73.2.2 9100
     bond_tcp "what does come from the VLAN passes" 10.73.2.1 vfw vup 10.73.2.2 9100
     agent_stop
