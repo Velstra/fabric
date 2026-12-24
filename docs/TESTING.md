@@ -45,6 +45,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Interfaces that are hooked later | `late_ingress`, `running_connections` |
 | Bonds and their VLANs | `bond` |
 | Interfaces hooked below others | `hook_order` |
+| What leaves over a VLAN | `vlan_egress` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 | EVPN multihoming | `evpn_multihoming`, `evpn_aliasing` |
 

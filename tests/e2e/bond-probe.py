@@ -80,8 +80,10 @@ def take(sock, size):
     left = size
     while left:
         data = sock.recv(min(left, 1 << 20))
-        if not data or data.strip(b"x"):
-            raise OSError("the stream is broken")
+        if not data:
+            raise OSError(f"closed {left} bytes too early")
+        if data.strip(b"x"):
+            raise OSError("not what was sent")
         left -= len(data)
 
 
@@ -112,7 +114,8 @@ def tcp(there, here, address, port):
         thread.join()
         print("ok", result[0])
     except OSError as error:
-        print("failed:", error)
+        thread.join()
+        print("failed:", error, *result)
 
 
 def stream(there, here, address, seconds, *ports):

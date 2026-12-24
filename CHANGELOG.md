@@ -198,6 +198,12 @@
   attaches in the order of the interfaces and puts the programs above back
   afterwards. Meanwhile these interfaces drop what they receive. See
   [An interface that gets its policy later](docs/agent.md#an-interface-that-gets-its-policy-later).
+- **TCP over a VLAN works if the interface below has a policy as well.** What
+  leaves over a VLAN passes the egress hook of the VLAN and then that of the
+  interface below. The second one judged and tracked it once more, dropped
+  segments it knew no connection for, and masqueraded the packet if that was
+  configured for the interface. It now leaves alone what the hook of the VLAN
+  has judged. A VLAN without a policy of its own is judged below as before.
 - **The hooks of a VLAN persist across an agent restart.** With
   `[state] persist = true` the agent could not pin the hooks of an interface with
   a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
