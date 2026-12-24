@@ -137,8 +137,10 @@ impl XdpDevices {
         self.write()
     }
 
+    /// What fails does not keep the rest from being written.
     fn write(&mut self) -> Result<()> {
         let wanted = table(&self.hooked);
+        let mut result = Ok(());
         // What no longer holds goes first: a device can move to another bond.
         for (&device, _) in self
             .written
@@ -148,23 +150,27 @@ impl XdpDevices {
         {
             match self.map.remove(&device) {
                 Ok(()) | Err(MapError::KeyNotFound) => {}
-                Err(error) => return Err(error).context("removing a receiving device"),
+                Err(error) => {
+                    result = Err(error).context("removing a receiving device");
+                    continue;
+                }
             }
             self.written.remove(&device);
         }
         for (&device, &interface) in &wanted {
-            if self.written.contains_key(&device) {
+            if self.written.get(&device) == Some(&interface) {
                 continue;
             }
-            self.map
-                .insert(device, interface, 0)
-                .context("writing a receiving device")?;
+            if let Err(error) = self.map.insert(device, interface, 0) {
+                result = Err(error).context("writing a receiving device");
+                continue;
+            }
             self.written.insert(device, interface);
             if device != interface {
                 info!("device {device} receives for interface {interface}");
             }
         }
-        Ok(())
+        result
     }
 
     /// The program tells the frames of a VLAN from those of the interface below

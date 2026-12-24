@@ -696,7 +696,7 @@ impl<L> InterfaceLink<L> {
         self.pin.as_ref().map(|pin| pin.path.as_path())
     }
 
-    fn is_current(&self, iface: &str) -> bool {
+    pub(crate) fn is_current(&self, iface: &str) -> bool {
         match if_nametoindex(iface) {
             Ok(index) => index == self.ifindex,
             Err(error)
@@ -1197,7 +1197,7 @@ impl Firewall {
         let mut hook_order = crate::hook_order::HookOrder::default();
         // What is pinned is taken over in place, in any order.
         let mut in_order = present.clone();
-        crate::hook_order::sort(&mut in_order);
+        crate::hook_order::sort(&mut in_order, |name| name);
         in_order.sort_by_key(|name| {
             !persist
                 .as_ref()
@@ -1291,7 +1291,7 @@ impl Firewall {
             .into_iter()
             .filter(|name| !fw.xdp_links.contains_key(name))
             .collect();
-        crate::hook_order::open_after_start(&unhooked)?;
+        fw.hook_order.open_after_start(&unhooked)?;
         Ok(fw)
     }
 
@@ -1878,7 +1878,7 @@ impl Firewall {
         }
 
         // Attach config interfaces that are present but not yet attached.
-        let todo: Vec<(String, PolicyId, u32)> = self
+        let mut todo: Vec<(String, PolicyId, u32)> = self
             .applied
             .interfaces
             .iter()
@@ -1886,6 +1886,7 @@ impl Firewall {
             .filter(|i| !self.attached.iter().any(|(n, _)| n == &i.name))
             .map(|i| (i.name.clone(), i.policy, i.vni))
             .collect();
+        crate::hook_order::sort(&mut todo, |(name, ..)| name);
         attachments_unchanged &= todo.is_empty();
         for (name, policy, vni) in todo {
             match self.attach_config_iface(&name, mode, policy, vni) {
@@ -1902,8 +1903,10 @@ impl Firewall {
             }
         }
 
-        self.hook_order
-            .open_unused(&configured_interfaces(&self.applied, &self.primary));
+        self.hook_order.open_settled(
+            &configured_interfaces(&self.applied, &self.primary),
+            &|name| self.xdp_links.contains_key(name),
+        );
 
         if changed {
             if self

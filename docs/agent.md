@@ -22,7 +22,7 @@ The agent reports its attachment and counters. Ctrl-C detaches it. Use `--iface`
 
 ## Bonds and VLANs
 
-Name the bond with `--iface`, not its members. In native mode the kernel runs the program on the members, and the agent assigns what a member receives to its bond. It follows members that join and leave. A frame from a device the agent has not assigned is dropped and counted as `dropped_default`.
+Name the bond with `--iface`, not its members. In native mode the kernel runs the program on the members, and the agent assigns what a member receives to its bond. It follows members that join and leave; what a member receives that joined while no agent ran is dropped until the agent runs again. A frame from a device the agent has not assigned is dropped and counted as `dropped_default`.
 
 - **Keep VLAN tags in the frame.** If an interface and a VLAN on it have different policies, turn off tag stripping with `ethtool -K DEVICE rxvlan off`, on a bond for each member. Otherwise the policy of the interface judges the VLAN's frames first. What it refuses does not reach the VLAN, and what it forwards itself, by a route, a load balancer or an overlay, leaves without the policy of the VLAN. The agent warns about it.
 - **Set a member down before you remove it from the bond.**
@@ -30,7 +30,7 @@ Name the bond with `--iface`, not its members. In native mode the kernel runs th
 
 ### An interface that gets its policy later
 
-The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next start removes it.
+The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next agent removes it when the interface has its program.
 
 A member of a natively hooked bond gets no program of its own. The `hooks` query on the agent's query socket says for each interface how the program is attached, or why it is not.
 
