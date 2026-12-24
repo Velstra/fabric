@@ -90,8 +90,9 @@
   twice. See [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
 - **A guest's port that cannot be filtered or closed is taken down** until it
   can be. One that could not be filtered stayed open, with an error in the log.
-  One that could not be closed kept the whole node from its new configuration,
-  and every further try stopped all its guests for seconds.
+  One that could not be closed, or lacked the hook for what others send to it,
+  kept the whole node from its new configuration, and every further try stopped
+  all its guests for seconds. The next agent brings such a port up again.
 - **A start that fails no longer leaves guests open.** Without persistence, they
   stayed so until a controller answered.
 - **`--auto-policy` applies to a port again after a configuration stops naming

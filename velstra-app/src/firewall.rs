@@ -794,11 +794,13 @@ pub struct Unfiltered {
     pub open: BTreeSet<String>,
     /// They are closed, or a hook of the previous agent filters them.
     pub held: BTreeSet<String>,
+    /// Guests' ports that this agent or the one before took down for that.
+    pub down: BTreeSet<String>,
 }
 
 impl Unfiltered {
     pub fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.held.is_empty()
+        self.open.is_empty() && self.held.is_empty() && self.down.is_empty()
     }
 }
 
@@ -827,7 +829,10 @@ pub struct Firewall {
     /// Ports without a policy that could not be closed. A hook that one still has
     /// is no reason to bring it up.
     unclosed: BTreeSet<String>,
-    /// Those of them that were taken down, for the guard to keep, with the index.
+    /// Interfaces that need an egress hook and could not get one. They get no
+    /// ingress hook either, which would say that all their rules apply.
+    unhooked: BTreeSet<String>,
+    /// Those of both that were taken down, for the guard to keep, with the index.
     taken_down: BTreeMap<String, u32>,
     /// A device with a hook has another name since the last reconcile.
     renamed: bool,
@@ -1337,14 +1342,17 @@ impl Firewall {
         // tested without loading an eBPF object.
         let egress_ifaces = present_egress_interfaces(cfg, ifaces, egress);
         let mut egress_attached = BTreeMap::new();
+        let mut unhooked = BTreeSet::new();
         if !egress_ifaces.is_empty() {
-            attach_egress(
+            let failed = attach_egress(
                 &mut ebpf,
                 &egress_ifaces,
                 persist.as_ref(),
                 &mut closed_egress,
                 &mut egress_attached,
             )?;
+            // `reconcile_links` tries again and decides what follows.
+            unhooked.extend(failed.into_iter().map(|(name, _)| name));
         }
 
         let config_attached = cfg
@@ -1370,6 +1378,7 @@ impl Firewall {
             closed_ingress,
             closed_egress,
             unclosed: BTreeSet::new(),
+            unhooked,
             taken_down: BTreeMap::new(),
             renamed: false,
             applied: cfg.clone(),
@@ -1538,7 +1547,9 @@ impl Firewall {
     /// there are none.
     pub fn unfiltered_interfaces(&mut self) -> Unfiltered {
         self.with_hooks(|_| ());
-        let missing = self.missing_hooks();
+        let down = lock(&self.guard).taken_down();
+        let mut missing = self.missing_hooks();
+        missing.retain(|(_, name)| !down.contains(name));
         let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
             .filter_map(|persist| persist.link_pins().ok())
             .flatten()
@@ -1554,6 +1565,7 @@ impl Firewall {
         Unfiltered {
             open: names(open).collect(),
             held: names(held).collect(),
+            down,
         }
     }
 
@@ -1837,6 +1849,10 @@ impl Firewall {
         Ok(())
     }
 
+    /// Attach the egress hooks that `cfg` needs, each on its own. A guest's port
+    /// that cannot get its hook is taken down, so that it does not keep the others
+    /// from theirs. Fails if another interface, or a port that cannot be taken
+    /// down either, stays without one.
     fn sync_egress_attachments(&mut self, cfg: &RuntimeConfig) -> Result<()> {
         // A tap can disappear and return under the same name between two
         // config updates. Its old classifier vanished with the old ifindex.
@@ -1851,18 +1867,41 @@ impl Firewall {
             .filter(|name| !self.egress_attached.contains_key(name))
             .filter_map(|name| if_nametoindex(&name).ok().map(|index| (name, index)))
             .collect();
-        if !wanted.is_empty() {
-            attach_egress(
-                &mut self.ebpf,
-                &wanted
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>(),
-                self.persist.as_ref(),
-                &mut self.closed_egress,
-                &mut self.egress_attached,
-            )?;
+        let known = std::mem::take(&mut self.unhooked);
+        if wanted.is_empty() {
+            return Ok(());
         }
+        let wanted: Vec<String> = wanted.into_iter().map(|(name, _)| name).collect();
+        self.unhooked.extend(wanted.iter().cloned());
+        let failed = attach_egress(
+            &mut self.ebpf,
+            &wanted,
+            self.persist.as_ref(),
+            &mut self.closed_egress,
+            &mut self.egress_attached,
+        )?;
+        self.unhooked.clear();
+        let mut open = Vec::new();
+        for (name, error) in failed {
+            if if_nametoindex(&name).is_err() {
+                continue;
+            }
+            self.unhooked.insert(name.clone());
+            if !self.is_a_guests_port(cfg, &name) {
+                open.push(format!("{error:#}"));
+                continue;
+            }
+            match closed::take_down(&name, self.persist.as_ref()) {
+                Ok(index) => {
+                    if !known.contains(&name) {
+                        warn!("{name} gets no rules yet: {error:#}");
+                    }
+                    self.taken_down.extend(index.map(|index| (name, index)));
+                }
+                Err(down) => open.push(format!("{error:#}; {down:#}")),
+            }
+        }
+        anyhow::ensure!(open.is_empty(), "{}", open.join("; "));
         Ok(())
     }
 
@@ -1958,16 +1997,22 @@ impl Firewall {
             .collect();
         // The XDP hook is the last one, here as well.
         (self.auto_attached).extend(candidates.iter().map(|(name, _)| name.clone()));
-        let is_ready = (candidates.iter())
-            .try_for_each(|(name, policy)| self.assign_policy(name, *policy))
-            .and_then(|()| self.sync_egress_attachments(&applied));
-        if let Err(error) = &is_ready {
+        let mut without_policy = BTreeSet::new();
+        for (name, policy) in &candidates {
+            if let Err(error) = self.assign_policy(name, *policy) {
+                warn!("{error:#}");
+                without_policy.insert(name.clone());
+            }
+        }
+        let is_synced = self.sync_egress_attachments(&applied);
+        if let Err(error) = &is_synced {
             warn!("egress hooks of new interfaces failed: {error:#}");
         }
         let found = !candidates.is_empty();
         for (name, policy) in candidates {
             // Closed is better than half a policy, and that better than none.
-            if is_ready.is_err() && self.closed_ingress.contains_key(&name) {
+            let is_ready = !without_policy.contains(&name) && !self.unhooked.contains(&name);
+            if !is_ready && self.closed_ingress.contains_key(&name) {
                 continue;
             }
             match self.attach_iface(&name, self.attach_mode, policy) {
@@ -1975,7 +2020,7 @@ impl Firewall {
                 Err(e) => warn!("auto-attach {name} failed: {e:#}"),
             }
         }
-        if found && is_ready.is_ok() {
+        if found && is_synced.is_ok() {
             self.retire_egress_attachments(&applied);
         }
 
@@ -1991,7 +2036,9 @@ impl Firewall {
         for name in gone {
             self.auto_attached.remove(&name);
             self.attached.retain(|(n, _)| n != &name);
-            log::info!("auto-detached {name} (interface gone)");
+            if if_nametoindex(&name).is_err() {
+                log::info!("auto-detached {name} (interface gone)");
+            }
         }
     }
 
@@ -2028,6 +2075,7 @@ impl Firewall {
     fn attach_configured_ports(&mut self, mode: AttachMode) {
         let missing: Vec<ResolvedInterface> = (self.applied.interfaces.iter())
             .filter(|i| !self.xdp_links.contains_key(&i.name) && self.has_rules(&i.name))
+            .filter(|i| !self.unhooked.contains(&i.name))
             .cloned()
             .collect();
         for port in missing {
@@ -2145,7 +2193,7 @@ impl Firewall {
             .filter(|i| present_set.contains(i.name.as_str()))
             .filter(|i| !self.xdp_links.contains_key(&i.name))
             .peekable();
-        attachments_unchanged &= missing.peek().is_none();
+        attachments_unchanged &= missing.peek().is_none() && self.unhooked.is_empty();
         changed |= missing.any(|i| !self.has_rules(&i.name));
 
         if changed {
@@ -2184,7 +2232,6 @@ impl Firewall {
             self.with_hooks(|fw| {
                 if let Err(error) = fw.sync_egress_attachments(&applied) {
                     warn!("egress hooks of new interfaces failed: {error:#}");
-                    return;
                 }
                 fw.attach_configured_ports(mode);
                 fw.retire_egress_attachments(&applied);
@@ -7139,20 +7186,21 @@ fn load_egress(ebpf: &mut Ebpf) -> Result<()> {
 
 /// Load the `velstra_egress` TC classifier and attach it at **egress** on each
 /// interface. Requires a `clsact` qdisc, which we create first (ignoring the
-/// "already exists" case so a restart is idempotent). What is in place goes to
-/// `attached` at once, so a failure further on does not take it away again.
+/// "already exists" case so a restart is idempotent). Returns the interfaces
+/// that did not get one.
 fn attach_egress(
     ebpf: &mut Ebpf,
     ifaces: &[String],
     persist: Option<&crate::persist::Persist>,
     closed: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
     attached: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
-) -> Result<()> {
+) -> Result<Vec<(String, anyhow::Error)>> {
     load_egress(ebpf)?;
     let program: &mut SchedClassifier = ebpf
         .program_mut("velstra_egress")
         .ok_or_else(|| anyhow!("eBPF object has no `velstra_egress` program"))?
         .try_into()?;
+    let mut failed = Vec::new();
     for iface in ifaces {
         let role = crate::persist::LinkRole::Egress;
         let held = closed.remove(iface);
@@ -7161,11 +7209,16 @@ fn attach_egress(
                 .attach(iface, TcAttachType::Egress)
                 .with_context(|| format!("attaching TC egress program to {iface}"))?;
             program.take_link(id).context("owning TC egress attachment")
-        })?;
-        attached.insert(iface.clone(), link);
-        log::info!("attached egress firewall to {iface}");
+        });
+        match link {
+            Ok(link) => {
+                attached.insert(iface.clone(), link);
+                log::info!("attached egress firewall to {iface}");
+            }
+            Err(error) => failed.push((iface.clone(), error)),
+        }
     }
-    Ok(())
+    Ok(failed)
 }
 
 /// One TC hook: switch over the one `held`, adopt the previous agent's pinned

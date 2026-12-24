@@ -83,7 +83,9 @@ With a controller, the agent closes a guest's port as soon as the kernel reports
 
 Between the creation of the device and the hook a few milliseconds pass, and if no agent runs, more. So create the device first, and start the guest when `ip -details link show dev <port>` names an XDP program other than `velstra_closed`. The agent puts that one on last, so both directions are filtered then. The CNI plugin waits for it. If your `ip` prints only the number of the program, `bpftool prog show id <number>` has the name.
 
-If a guest's port cannot be filtered, for example because another program has the place of the hook, the agent takes the port down and logs an error. It brings the port up again once the hooks are on. The same happens to a port that has to be closed and cannot be. The other ports get their configuration meanwhile. Only if taking it down fails as well, the whole node stays closed until one of the two works. If the agent ends in between, the port stays down: `ip link set <port> up`.
+If a guest's port cannot be filtered, for example because another program has the place of the hook, the agent takes the port down and logs an error. It brings the port up again once the hooks are on. The same happens to a port that has to be closed and cannot be. The other ports get their configuration meanwhile, and the status names the port. Only if taking it down fails as well, or if an interface of the host lacks its hook, the whole node stays closed until that works.
+
+The next agent on the node knows which ports were taken down, and brings them up once it can filter them. It does not know that after a reboot, with `--persist false` or without a bpffs. If a port stays down for that reason, or if you do not start an agent any more, run `ip link set <port> up`. The agent cannot tell whether somebody else wants the port down in the meantime: it brings it up all the same.
 
 ### While no agent runs
 

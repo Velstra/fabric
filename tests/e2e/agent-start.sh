@@ -418,10 +418,13 @@ crowded() {
   wait_for 10 grep -q 'applied controller update v5' "$LAST_LOG" || bad "it stays closed"
   nse node ip -br link show tap-refused | grep -q 'UP' || bad "it stays down"
 }
-without_refused() {
+
+without_refused() { # [another policy]
   cat >"$WORKDIR/nodes/.n1" <<TOML
 [[policy]]
 id = 8
+[[policy]]
+id = ${1:-9}
 [[interface]]
 name = "tap-routed"
 policy = 8
@@ -475,7 +478,7 @@ failed() {
   agent_begin --iface eth0
   wait_for 20 live || start_failed
   node_file $'[[interface]]\nname = "taken"\npolicy = 8'
-  wait_for 10 grep -q 'Nothing filters taken' "$LAST_LOG" || bad "nobody hears about it"
+  wait_for 10 grep -q 'cannot be filtered: taken' "$LAST_LOG" || bad "nobody hears about it"
   agent_end KILL
   python3 ./probe.py notified "$WORKDIR/notify" true >"$WORKDIR/ready.txt" &
   _AGENTS+=("$!")
@@ -483,7 +486,7 @@ failed() {
   NOTIFY="$WORKDIR/notify"
   agent_begin --iface eth0
   NOTIFY=
-  wait_for 20 grep -q 'Nothing filters taken' "$WORKDIR/ready.txt" \
+  wait_for 20 grep -q 'cannot be filtered: taken' "$WORKDIR/ready.txt" \
     || bad "the status does not name the interface"
   if grep -q READY "$WORKDIR/ready.txt"; then
     bad "the agent is ready at once"

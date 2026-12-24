@@ -6,8 +6,8 @@
 #
 #   sudo ./tests/e2e/new-port.sh
 #
-# Needs root (loads eBPF), iproute2, python3, a kernel with TCX (6.6), and the
-# release binaries:
+# Needs root (loads eBPF), iproute2, bpftool, python3, a kernel with TCX (6.6), and
+# the release binaries:
 #   cargo build --release
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit
@@ -24,10 +24,17 @@ PORT=7001
 # Milliseconds from the first packet of a guest that arrives to the last one. The
 # poll that used to find a new port takes up to 2000.
 SOON=250
+# The first thing an agent does at its start is to close the guests' ports. On an
+# idle machine that takes less than SOON as well, on one that is busy with a dozen
+# of these tests about 500. An agent that closes them only with its configuration
+# needs its programs first, and more than this.
+STARTED=1000
 RULES=3000 # replaced by as many others, they keep the agent busy
+STATEFUL=true # one stateful policy is enough to give every port an egress hook
 
 declare -A NUMBER=()
 declare -A FLOOD=()
+declare -A CROWD=()
 
 # Its device exists only once the guest is sending already.
 guest() { # name
@@ -73,19 +80,21 @@ longest() { printf '%s\n' "$@" | sort -n | tail -1; }
 configure() { # interfaces [rules second-octet]
   local entry i
   {
-    printf '[[policy]]\nid = 7\ndefault_action = "drop"\ndrop_icmp = true\nstateful = true\n'
+    printf '[[policy]]\nid = 7\ndefault_action = "drop"\ndrop_icmp = true\nstateful = %s\n' "$STATEFUL"
     printf '[[policy]]\nid = 8\nblocklist = [\n'
     for i in $(seq 1 "${2:-0}"); do printf '"10.%d.%d.0/24",\n' $((${3:-0} + i / 250)) $((i % 250)); done
     printf ']\n'
+    printf '[[policy]]\nid = 9\negress_default_drop = true\n' # needs both hooks
     for entry in $1; do
       printf '[[interface]]\nname = "tap-%s"\npolicy = %s\n' "${entry%:*}" "${entry#*:}"
     done
   } >"$WORKDIR/nodes/.n1"
   mv "$WORKDIR/nodes/.n1" "$WORKDIR/nodes/n1.toml"
 }
-report() { # what ms
-  if [ "$2" -le "$SOON" ]; then
+report() { # what ms [limit]
+  if [ "$2" -le "${3:-$SOON}" ]; then
     ok "$1: closed after $2 ms"
+    [ "$2" -le "$SOON" ] || echo "       more than $SOON ms, which an idle machine needs at most"
   else
     bad "$1: open for $2 ms"
     grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
@@ -214,9 +223,9 @@ restarted() {
   if [ "$(open_for d1)" -lt 400 ]; then
     bad "a guest without an agent was not heard, so nothing here proves anything"
   fi
-  report "the port of a guest that started without an agent" "$(open_for d1 "$since")"
+  report "the port of a guest that started without an agent" "$(open_for d1 "$since")" "$STARTED"
   for name in d2 d3 d4 d5 d6 d7 d8 d9; do open+=("$(open_for "$name" "$since")"); done
-  report "ports that appear during the start" "$(longest "${open[@]}")"
+  report "ports that appear during the start" "$(longest "${open[@]}")" "$STARTED"
 }
 
 # `--auto-policy` is for every port with the prefix that has no policy of its own,
@@ -282,6 +291,135 @@ occupied() {
   quiet g1
 }
 
+# No program can be attached to the egress of its port any more.
+crowd() { # name
+  nse node tc qdisc add dev "tap-$1" clsact 2>/dev/null
+  nse node tc filter add dev "tap-$1" egress prio 1 protocol ip matchall action pass
+  ip netns exec node python3 ./probe.py crowd "tap-$1" >"$WORKDIR/crowd-$1.txt" &
+  CROWD[$1]=$!
+  _AGENTS+=("$!")
+  wait_for 5 test -s "$WORKDIR/crowd-$1.txt" || bad "cannot take the places at tap-$1"
+}
+uncrowd() { # name
+  kill "${CROWD[$1]}"
+  wait "${CROWD[$1]}" 2>/dev/null
+  nse node tc filter del dev "tap-$1" egress prio 1
+}
+# Whoever starts a guest waits for another program than this one.
+runs_closed() { nse node ip -details link show "tap-$1" | grep -q 'name velstra_closed'; }
+is_up() { nse node ip -br link show "tap-$1" | grep -q '[<,]UP[,>]'; }
+is_down() { ! is_up "$1"; }
+sends() { # name: whether it is heard now
+  local since
+  listen
+  sleep 1
+  since=$(now)
+  sleep 1
+  listened
+  [ "$(open_for "$1" "$since")" -gt 500 ]
+}
+
+# Each port gets what it can get, whatever the others lack. First in an update,
+# then when the agent looks again, then under another agent.
+one_by_one() {
+  section "new port — another one lacks a hook"
+  local before
+  agent_again TERM 0 --iface eth0
+  wait_for 20 live || { start_failed; return; }
+  guest h1; guest h2; guest h3
+  crowd h1; crowd h2
+  configure "h1:9 h2:9 h3:9"
+  if wait_for 10 grep -q 'attached config interface tap-h3' "$LAST_LOG" && sends h3; then
+    ok "an update reaches the others"
+  else
+    bad "an update does not reach the others"
+  fi
+  if is_down h1 && is_down h2 && runs_closed h1 && ! runs_closed h3 \
+    && ! grep -q 'failed to apply' "$LAST_LOG"; then
+    ok "the ports without a hook are down, and do not look ready"
+  else
+    bad "the ports without a hook are up or look ready, or nothing was applied"
+    nse node ip -details link show tap-h1 | sed 's/^/       /'
+  fi
+  sleep 3
+  before=$(grep 'tap-h1' "$LAST_LOG" | grep 'velstra\] ' | tail -1)
+  if [[ $before == *"Taken down"*tap-h1*tap-h2* && $before != *"Nothing filters"* && $before != *Closed*tap-h* ]]; then
+    ok "the status says so once"
+  else
+    bad "the status says: $before"
+  fi
+  uncrowd h2
+  if wait_for 10 is_up h2 && sends h2 && is_down h1; then
+    ok "one that gets its hook works, while another one still waits"
+  else
+    bad "one that could get its hook waits for the other"
+  fi
+
+  # It has worked so far, and only now needs the hook.
+  STATEFUL=false
+  guest h4
+  configure "h1:9 h2:9 h3:9 h4:8"
+  wait_for 10 grep -q 'attached config interface tap-h4' "$LAST_LOG" && sends h4 || bad "h4 gets no rules"
+  nse node bpftool net show dev tap-h4 | grep -q velstra_egress \
+    && bad "h4 has the hook already, so nothing here proves anything"
+  crowd h4
+  configure "h1:9 h2:9 h3:9 h4:9"
+  if wait_for 10 is_down h4 && sleep 3 && is_down h4 && sends h3; then
+    ok "one that worked without the hook goes down once it needs it, and stays down"
+  else
+    bad "one that worked without the hook stays up although it needs it"
+  fi
+  uncrowd h4
+  if wait_for 10 is_up h4 && sends h4; then
+    ok "it works again with the hook"
+  else
+    bad "it stays down although it can get its hook"
+  fi
+
+  agent_end KILL
+  uncrowd h1
+  # An earlier device with this name was taken down. This one is down for another
+  # reason.
+  nse node ip link set tap-h2 down
+  on_node mkdir "/sys/fs/bpf/velstra/down/99999-$(printf tap-h2 | od -An -tx1 | tr -d ' \n')" \
+    || bad "cannot leave a note about an earlier device"
+  agent_begin --iface eth0
+  wait_for 20 live || { start_failed; return; }
+  if wait_for 10 is_up h1 && sends h1; then
+    ok "the next agent brings up what this one took down"
+  else
+    bad "a port that an agent took down stays down under the next one"
+  fi
+  if is_down h2 && [ -z "$(on_node ls /sys/fs/bpf/velstra/down)" ]; then
+    ok "it leaves a new device with an old name as it is"
+  else
+    bad "it brings up a device that nobody took down, or keeps the note"
+  fi
+  quiet h1 h2 h3 h4
+  STATEFUL=true
+}
+
+# A port that only its prefix names does not wait for another one either.
+one_by_one_automatic() {
+  section "new port — another one with the prefix lacks a hook"
+  agent_end TERM
+  guest i1
+  crowd i1
+  guest i2
+  configure "let:8"
+  agent_begin --iface eth0 --auto-attach 'tap-*' --auto-policy 9
+  wait_for 20 live || { start_failed; return; }
+  if wait_for 10 grep -q 'auto-attached tap-i2' "$LAST_LOG" && sends i2; then
+    ok "the others get theirs"
+  else
+    bad "the others get none"
+  fi
+  if is_down i1; then ok "it is down"; else bad "it is up"; fi
+  uncrowd i1
+  if wait_for 10 is_up i1 && sends i1; then ok "it works once it can be filtered"; else bad "it stays down"; fi
+  quiet i1 i2
+}
+
 # The last configuration was applied, and then the start fails: the pins of the
 # agent before cannot be removed. No hook is left, and no controller answers.
 failed() {
@@ -313,6 +451,7 @@ main() {
   require_root
   require_bin
   [ -x "$CTL" ] || { echo "error: missing $CTL — build first" >&2; exit 1; }
+  command -v bpftool >/dev/null 2>&1 || { echo "error: bpftool not found" >&2; exit 1; }
   ns_add sw
   nse sw ip link add br0 type bridge
   nse sw ip link set br0 up
@@ -325,6 +464,8 @@ main() {
   configured_later
   configured_before
   occupied
+  one_by_one
+  one_by_one_automatic
   reserved
   busy
   automatic

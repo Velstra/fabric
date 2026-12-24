@@ -53,6 +53,9 @@ pub const ROOT: &str = "/sys/fs/bpf/velstra";
 const LINKS: &str = "links";
 const STATE_PREFIX: &str = "state-";
 const PROGS_PREFIX: &str = "progs-";
+/// Holds a directory for each device that an agent took down (see
+/// [`Persist::remember_down`]). Like an ifindex, it does not outlive a boot.
+const DOWN: &str = "down";
 
 /// The tail-call program arrays. The kernel empties a program array once no
 /// user-space reference to it remains (to break reference cycles), so a dead
@@ -258,6 +261,22 @@ pub fn renamed_pin(path: &Path, iface: &str) -> PathBuf {
     }
 }
 
+/// The name of a device and its index as one file name. bpffs takes no dots.
+fn down_file(name: &str, ifindex: u32) -> String {
+    let name: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("{ifindex}-{name}")
+}
+
+fn parse_down_file(file: &str) -> Option<(String, u32)> {
+    let (ifindex, name) = file.split_once('-')?;
+    let bytes: Option<Vec<u8>> = (0..name.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(name.get(at..at + 2)?, 16).ok())
+        .collect();
+    let name = String::from_utf8(bytes?).ok()?;
+    valid_iface(&name).then_some((name, ifindex.parse().ok()?))
+}
+
 fn valid_iface(name: &str) -> bool {
     !name.is_empty() && name.len() < 16 && !name.contains(['/', '\0'])
 }
@@ -417,6 +436,31 @@ impl Persist {
             }
         }
         Ok(pins)
+    }
+
+    /// This agent is about to take the device down. Whichever agent can filter it
+    /// again brings it up.
+    pub fn remember_down(&self, name: &str, ifindex: u32) -> Result<()> {
+        let path = self.root.join(DOWN).join(down_file(name, ifindex));
+        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))
+    }
+
+    pub fn forget_down(&self, name: &str, ifindex: u32) -> Result<()> {
+        let path = self.root.join(DOWN).join(down_file(name, ifindex));
+        match std::fs::remove_dir(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The devices that were taken down, by name and index.
+    pub fn taken_down(&self) -> Result<Vec<(String, u32)>> {
+        Ok(read_dir(&self.root.join(DOWN))?
+            .iter()
+            .filter_map(|entry| parse_down_file(&entry.file_name().to_string_lossy()))
+            .collect())
     }
 
     /// Pin this agent's tail-call program arrays (see [`PROGRAM_ARRAYS`]) and its
@@ -649,6 +693,18 @@ mod tests {
             "HA_OWNER",
         ] {
             assert_eq!(parse_link_file(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_was_taken_down_is_known_by_name_and_index() {
+        for (name, ifindex) in [("tap-a", 7), ("eth0.100", 4_000_000_000), ("ü-1", 1)] {
+            let file = down_file(name, ifindex);
+            assert!(!file.contains('.'), "bpffs refuses {file}");
+            assert_eq!(parse_down_file(&file), Some((name.into(), ifindex)));
+        }
+        for file in ["", "7", "7-", "7-7", "7-zz", "x-61", "7-612f62", "-61"] {
+            assert_eq!(parse_down_file(file), None, "{file}");
         }
     }
 

@@ -1006,6 +1006,7 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             let mut firewall = firewall.lock().await;
             let unfiltered = firewall.unfiltered_interfaces();
             let closed = firewall.closed_ports().cloned().collect::<BTreeSet<_>>();
+            let closed = closed.difference(&unfiltered.down).cloned().collect();
             (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
@@ -1056,6 +1057,10 @@ fn status_line(unfiltered: &Unfiltered, closed: &BTreeSet<String>, lasting: bool
         .collect::<BTreeSet<_>>();
     if !held.is_empty() {
         parts.push(format!("An earlier filter stays on {}", list(&held)));
+    }
+    if !unfiltered.down.is_empty() {
+        let down = list(&unfiltered.down);
+        parts.push(format!("Taken down, because it cannot be filtered: {down}"));
     }
     if parts.is_empty() {
         parts.push("The data plane is in place".into());

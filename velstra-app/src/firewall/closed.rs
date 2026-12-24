@@ -165,8 +165,9 @@ struct Hooks {
 }
 
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
-/// passes in between. After an error `hooks` still has what is on the port: the
-/// policy before is better than none.
+/// passes in between. After an error `hooks` has what is still on the port. That
+/// is all of them if the programs could not be loaded, but a hook that could not
+/// be switched over is gone.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
@@ -222,14 +223,23 @@ fn attach_first(
 
 /// Without a hook nothing else keeps a guest from sending. Returns the index of
 /// the device, unless it is gone or was down before.
-fn take_down(name: &str) -> Result<Option<u32>> {
+pub(super) fn take_down(name: &str, persist: Option<&Persist>) -> Result<Option<u32>> {
     let Ok(ifindex) = if_nametoindex(name) else {
         return Ok(None);
     };
     if link_is_down(name) {
         return Ok(None);
     }
-    set_link(name, "down").context("taking it down failed")?;
+    // First, so that an agent that dies in between leaves no port down for ever.
+    if let Some(Err(error)) = persist.map(|persist| persist.remember_down(name, ifindex)) {
+        warn!("{name}: another agent will not know why it is down: {error:#}");
+    }
+    if let Err(error) = set_link(name, "down").context("taking it down failed") {
+        if let Some(Err(note)) = persist.map(|persist| persist.forget_down(name, ifindex)) {
+            warn!("{note:#}");
+        }
+        return Err(error);
+    }
     error!("{name} cannot be filtered and was taken down. It comes up again once it can be");
     Ok(Some(ifindex))
 }
@@ -259,7 +269,9 @@ impl Firewall {
     pub(super) fn tell(&mut self, guard: &mut Guard) {
         guard.down.append(&mut self.taken_down);
         guard.bring_up(|name| {
-            (self.xdp_links.contains_key(name) && !self.unclosed.contains(name))
+            (self.xdp_links.contains_key(name)
+                && !self.unclosed.contains(name)
+                && !self.unhooked.contains(name))
                 || (self.closed_ingress.contains_key(name) && self.closed_egress.contains_key(name))
         });
         guard.hooked = (self.xdp_links.values())
@@ -296,7 +308,7 @@ impl Firewall {
             return Ok(());
         }
         let present = kernel_interfaces()?;
-        self.unclosed.clear();
+        let known = std::mem::take(&mut self.unclosed);
         let mut failed = Vec::new();
         for name in self.ports_to_close(cfg, &present) {
             let filtered = self.xdp_links.contains_key(&name);
@@ -324,9 +336,11 @@ impl Firewall {
                 Err(_) if if_nametoindex(&name).is_err() => {}
                 Err(error) => {
                     self.unclosed.insert(name.clone());
-                    match take_down(&name) {
+                    match take_down(&name, self.persist.as_ref()) {
                         Ok(index) => {
-                            warn!("closing {name} failed: {error:#}");
+                            if !known.contains(&name) {
+                                warn!("closing {name} failed: {error:#}");
+                            }
                             self.taken_down.extend(index.map(|index| (name, index)));
                         }
                         Err(down) if filtered => {
@@ -465,6 +479,13 @@ impl Firewall {
         self.guests.remember(guests);
     }
 
+    /// Whether `name` may be taken down: never an interface that the host needs.
+    pub(super) fn is_a_guests_port(&self, cfg: &RuntimeConfig, name: &str) -> bool {
+        self.guests.close
+            && !host_interfaces(cfg, &self.primary).contains(name)
+            && (self.guests.contains(name) || self.guests_of(cfg).iter().any(|port| port == name))
+    }
+
     fn guests_of(&self, cfg: &RuntimeConfig) -> Vec<String> {
         let of_the_host = host_interfaces(cfg, &self.primary);
         (cfg.interfaces.iter())
@@ -561,6 +582,14 @@ impl Guard {
         persist.follow_devices()?;
         if !self.guests.close {
             return persist.sweep_unused_generations();
+        }
+        // One that is up, or a new device with the name, is no business of ours.
+        for (name, ifindex) in persist.taken_down()? {
+            if if_nametoindex(&name).is_ok_and(|now| now == ifindex) && link_is_down(&name) {
+                self.down.insert(name, ifindex);
+            } else {
+                persist.forget_down(&name, ifindex)?;
+            }
         }
         for hook in persist.cut_off_hooks(RECOVERY_PROGRAM)? {
             if self.is_a_guests(&hook.iface) {
@@ -700,7 +729,7 @@ impl Guard {
                 .ebpf()
                 .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), &mut hooks));
             if hooks.ingress.is_none() {
-                match take_down(&name) {
+                match take_down(&name, self.persist.as_ref()) {
                     Ok(index) => self.down.extend(index.map(|index| (name.clone(), index))),
                     Err(error) => error!("{name} is open: {error:#}"),
                 }
@@ -725,10 +754,30 @@ impl Guard {
         Ok(())
     }
 
+    /// The ports that are down because nothing can filter them.
+    pub(super) fn taken_down(&self) -> BTreeSet<String> {
+        self.down.keys().cloned().collect()
+    }
+
+    fn forget_down(&self, name: &str, ifindex: u32) {
+        if let Some(Err(error)) = (self.persist.as_ref()).map(|p| p.forget_down(name, ifindex)) {
+            warn!("{error:#}");
+        }
+    }
+
     /// Bring the ports up again that have their hooks now.
     fn bring_up(&mut self, is_filtered: impl Fn(&str) -> bool) {
-        self.down
-            .retain(|name, index| if_nametoindex(name).is_ok_and(|now| now == *index));
+        let is_current =
+            |name: &str, index: u32| if_nametoindex(name).is_ok_and(|now| now == index);
+        let gone: Vec<String> = (self.down.iter())
+            .filter(|(name, index)| !is_current(name, **index))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            if let Some(index) = self.down.remove(&name) {
+                self.forget_down(&name, index);
+            }
+        }
         let ready: Vec<String> = (self.down.keys())
             .filter(|name| is_filtered(name))
             .cloned()
@@ -737,7 +786,9 @@ impl Guard {
             match set_link_up(&name) {
                 Ok(()) => {
                     info!("{name} is filtered and up again");
-                    self.down.remove(&name);
+                    if let Some(index) = self.down.remove(&name) {
+                        self.forget_down(&name, index);
+                    }
                 }
                 Err(error) => error!("{name} stays down: {error:#}"),
             }
