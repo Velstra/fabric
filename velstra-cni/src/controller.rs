@@ -274,6 +274,7 @@ fn create_port_within(
 ) -> Result<AllocatedPort, RpcFailure> {
     block_on(on_first_leader(endpoints, tls, limits, |mut client| {
         let req = CreatePortRequest {
+            router: false,
             network: vni,
             host: host.to_string(),
             tap: tap.to_string(),
@@ -285,6 +286,7 @@ fn create_port_within(
             // A pod's veth gets whatever address this orchestrator derives: the
             // CNI has no opinion, and nothing above it has already chosen one.
             mac: None,
+            security_group: None,
         };
         async move {
             let info: PortInfo = client.create_port(req).await?.into_inner();

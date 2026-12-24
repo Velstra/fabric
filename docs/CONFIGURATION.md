@@ -40,12 +40,94 @@ flowchart LR
 | Block | What to set | Important relationship |
 |---|---|---|
 | `[[host]]` | Host ID, underlay interface, IPv4 VTEP and MAC | For a UDP overlay choose VXLAN or Geneve. An SRv6 locator drives service-SID derivation for a configured SRv6 host. |
-| `[[network]]` | VNI, name, optional IPv4 allocation subnet and default action | On a port without a separate policy, the VNI supplies the default policy ID. |
+| `[[network]]` | VNI, name, optional IPv4 allocation subnet, default action and `strict_link_local` | On a port without a separate policy, the VNI supplies the default policy ID. |
 | `[[subnet]]` | ID, VNI, CIDR and optional gateway/pool bounds | Supports IPv4 and IPv6. Gateway and bounds must lie inside the prefix. |
-| `[[port]]` | Network, host, tap, optional IP, security group and ESI | Omitting the IP requests allocation; migrating a port preserves its assigned identity. Ports of several hosts with the same `esi` form one [EVPN Ethernet Segment](overlay.md#evpn-multihoming). |
-| `[[security_group]]` | Name, default action, optional statefulness and rules | Bind by name from the port. Rules can match a source prefix as well as protocol and port. |
+| `[[port]]` | Network, host, tap, optional IP, security group, ESI and `router` | Omitting the IP requests allocation; migrating a port preserves its assigned identity. Ports of several hosts with the same `esi` form one [EVPN Ethernet Segment](overlay.md#evpn-multihoming). |
+| `[[security_group]]` | Name, default action, optional statefulness and rules | Bind by name from the port. Rules can match a source prefix as well as protocol and port. See [which direction a default covers](#default-actions-of-a-tenant-port). |
 | `[[ip_vrf]]` | L3 VNI, anycast gateway MAC and member network VNIs | A network belongs to at most one VRF. Learned EVPN routes feed its routed context. |
 | `[[load_balancer]]` | VNI, VIP, TCP/UDP port and member ports | Refer to members by host/tap in TOML and port ID in the API. The VIP and members must belong to the intended network. |
+
+### Default actions of a tenant port
+
+A security group, or the network's own policy for a port without a group, decides traffic in both directions: what the guest sends and what is sent to it.
+
+| `default_action` | `inbound_default` | Unmatched traffic from the guest | Unmatched traffic into the guest |
+|---|---|---|---|
+| `pass` | not set | passes | passes |
+| `pass` | `drop` | passes | dropped |
+| `drop` or `reject` | not set | refused | dropped |
+| `drop` or `reject` | `allow` | refused | passes |
+
+`inbound_default` is a setting of `[[security_group]]` and `[[network]]`, of the API and of `orch add-security-group` and `orch add-network`. The older `egress_default_drop = true` means the same as `inbound_default = "drop"`. `egress_default_drop = false` states nothing.
+
+Where unmatched traffic into the guest is dropped, the port tracks connections even if `stateful` is not set. The guest then still gets:
+
+- packets on connections it has sent on, and answers to its DHCP requests;
+- ICMP errors about packets it sent, which path MTU discovery needs. `drop_icmp = true` refuses other ICMP in both directions and leaves these errors alone;
+- neighbour discovery and ARP.
+
+A rule without a `direction` applies both ways. A default drop also drops every fragment of a packet but the first, even if a rule or a connection admits the first: later fragments carry no port numbers. Keep the guests' MTU at or below that of the path.
+
+The result does not depend on where the packet comes from: another port of the same host, a routed subnet, a load-balanced service or another host over VXLAN or Geneve. Two ports in one group that drops unmatched inbound traffic need a rule to reach each other, on one host as on two. A port whose policy is not programmed yet receives nothing over the redirect paths. When a port is bound to another group, its connections are judged again by the new one. Name the group when you create the port (`orch create-port --group`), and there is no moment without it.
+
+Give networks that can use the same addresses, and above all those of different customers, groups of their own, even if the rules are equal. Ports in one group share connection state on a node, and an entry holds the addresses and ports of a connection but not the network. If the same connection exists in two networks of one group, only the guest that sent last on it gets what comes in. Packets never reach a guest in the other network this way.
+
+On a port whose policy can refuse something, frames the policy cannot judge are dropped in both directions: IP behind a VLAN tag, other non-IP protocols, and IPv6 with an extension header chain that cannot be followed to its end. ARP, LLDP, 802.1X, LACP and the other slow protocols, spanning tree and IS-IS pass. ARP behind a tag does not.
+
+A port may send only from its own addresses: the one it was created with, its floating addresses and those its subnets gave it. It may claim no others in ARP or neighbour discovery, and in ARP only with its own MAC. The link-layer address inside a neighbour discovery message is not compared: a guest can send its neighbours to another MAC for its own addresses, not for those of others. Frames in which that cannot be checked do not leave the guest, whatever its policy: IP or ARP behind a VLAN tag, VLAN 0 included, or behind an LLC header, more than two tags, and IPv6 with an extension header chain that cannot be followed.
+
+IPv6 link-local addresses are chosen by the guest, and many systems choose one at random (RFC 7217). A guest may therefore use any, except
+
+- one formed from a MAC other than its own (RFC 4291 appendix A), whoever has that MAC. One random address in 65536 has that form as well; a guest that picked it has to pick another;
+- one the controller knows to belong to somebody else, such as a gateway's.
+
+A random link-local address of a neighbour is not known to the controller. Guests of one network can claim it, and so can they the link-local address of a router outside the fabric. Where that matters, set `strict_link_local = true` on the network, in the API or with `orch add-network --strict-link-local`. Its guests are then held to the address formed from their MAC. In a guest that chooses one at random, IPv6 does not work until it is told to use that address (on Linux `addr_gen_mode` 0, in NetworkManager `ipv6.addr-gen-mode eui64`).
+
+Router advertisements, ICMP and ICMPv6 redirects and everything sent to the port of a DHCP client (UDP 68, over IPv6 546) do not leave a guest, because its neighbours would act on them. If a guest is the router or the DHCP server of its network, create its port with `router = true` in the topology file or the API, or with `orch create-port --router`. On an existing port the same call sets it; to take it away, create the port again.
+
+In a node's own `[[policy]]`, `default_action` covers only what an interface receives, because a firewall zone's default is about what the box accepts. There, `egress_default_drop` and `egress_drop_icmp` state the other direction. The rules of this section about guests hold for interfaces with `guest = true`, which the controller sets on every port, and not for a router's zones.
+
+#### Before upgrading from 0.5.0 or 0.6.0
+
+**Guests that are a router or DHCP server for their network stop serving it unless their ports are marked.** Set `router = true` on those ports once the controller is upgraded, and before the agents are.
+
+**Guests that send tagged frames lose them.** IP and ARP behind a VLAN tag no longer leave a port, VLAN trunks into a guest included. There is no setting that allows them. Do not upgrade the agent of a host with such guests; give them a port per network instead.
+
+**A VLAN trunk or QinQ over EVPN loses its IP frames at a port that can refuse something.** IP behind a VLAN tag that arrives in a tunnel is dropped there and counted as `egress_tagged_dropped`. This holds for ports that are not a guest's as well, such as a router's zone: there it applies where the node's `[[policy]]` can refuse what leaves the port, which is the case with `egress_default_drop` or `egress_drop_icmp`, a blocklist, or a rule other than `pass` that is not limited to `direction = "in"`. Such a policy with only `default_action = "drop"` or only `in` rules does not refuse what leaves the port, tagged or not. One block at run time, for any address, makes it apply to all ports of the host until it ends. To carry a trunk to a port that is not a guest's, give it a policy that refuses nothing that leaves the port. A guest's port needs a policy that refuses nothing at all, in either direction: with `default_action = "drop"`, `drop_icmp` or a single `in` rule that refuses something, it loses tagged IP as well. Neither works while a block at run time is in force on the host.
+
+Those versions let unmatched traffic into guests of a group or network whose `default_action` is `drop`, unless `egress_default_drop` was set. The upgrade closes them. List them on the running controller, with its REST listener enabled and the credentials it asks for:
+
+```sh
+curl -fsS http://127.0.0.1:9500/v1/security-groups |
+  jq -r '.[] | select(.default_action != "pass" and .egress_default_drop == false) | .name'
+curl -fsS http://127.0.0.1:9500/v1/networks |
+  jq -r '.[] | select(.default_action != "pass") | .name'
+```
+
+Add rules for what those guests serve before you upgrade. To leave a group open, set `inbound_default = "allow"` afterwards. The upgraded controller names each of them in its log once, at its start or when it is created.
+
+Check these as well:
+
+- Groups with `drop_icmp = true`: ICMP into their guests is refused now, pings from a monitoring system included. ICMP errors about a guest's own packets and neighbour discovery pass, unlike before 0.5.0.
+
+  ```sh
+  curl -fsS http://127.0.0.1:9500/v1/security-groups | jq -r '.[] | select(.drop_icmp) | .name'
+  curl -fsS http://127.0.0.1:9500/v1/networks | jq -r '.[] | select(.drop_icmp) | .name'
+  ```
+
+
+Upgrade all controllers of a cluster before you set `inbound_default`, `strict_link_local` or `router`, because an older one drops the setting, and then the agents. In between:
+
+| Controller | Agent | Effect |
+|---|---|---|
+| new | old | Default drops apply into the guest for traffic the agent judged before. The gaps in the agent stay: IPv6 from other hosts, ports of one group on one host, the inbound part of `drop_icmp`. |
+| old | new | The gaps in the agent are closed for groups with `egress_default_drop`. Groups with `default_action = "drop"` alone stay open inbound. Ports of other groups are not known to be guests until the new controller says so: a blocklist or a deny rule without a direction may stay without effect on what enters the tap, and tagged frames and claimed addresses are not checked. |
+
+Connections that exist when a group closes: if the group was stateful, those the guest opened continue. Those opened by others need a rule. If it was not stateful, no connection is known, and open TCP connections have to be made again.
+
+Connections that exist when an agent is replaced, on a port that drops unmatched inbound traffic: without `[state] persist = true` every agent restart ends them, as before. With it, the new agent takes the state over, but state of an older agent does not say which port sent. Until the guest sends its next packet on a connection, what comes in on it is dropped, unless a rule allows it. For most connections that is not noticeable. **A connection on which the guest only receives, such as a running download, stalls** until the guest sends something, or its application gives up and connects again. If the application in the guest has turned TCP keepalive on, that ends the stall after its idle time, which is two hours on Linux unless set otherwise. Replace the agent when no such transfer is running, or repeat the transfer. Restarts of the new agent keep these connections. Replication to another node does not, see [HA state replication](ha-state-replication.md#connections-of-guests).
+
+Going back to an older version opens what the upgrade closed: unmatched traffic into guests of groups with `default_action = "drop"`, and everything the older agent did not check. An older controller does not start with a topology file that has `inbound_default`, `strict_link_local` or `router` in it. Stop the upgraded controller first and then remove these keys, or it writes them again. The upgraded controller writes one only where it was set, so a file without them needs no change. From a Raft snapshot the older controller drops the settings instead.
 
 ## Northbound API
 

@@ -29,8 +29,8 @@ use tokio::sync::{Mutex, watch};
 use velstra_common::{parse_cidr_v4, parse_cidr_v6, parse_mac};
 use velstra_config::{ActionName, EncapName, PortRule, ProtoName};
 use velstra_orchestrator::{
-    AllocRange, FloatingIp, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet,
-    SubnetCidr, Topology,
+    AllocRange, FloatingIp, Host, InboundDefault, IpVrf, LbMember, LoadBalancer, Network,
+    SecurityGroup, Subnet, SubnetCidr, Topology,
 };
 
 pub use crate::settings::Settings;
@@ -75,7 +75,11 @@ pub struct NetworkSpec {
     pub name: String,
     pub subnet: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
+    #[serde(default)]
+    pub strict_link_local: bool,
 }
 
 /// A serializable security-group description carried in
@@ -85,6 +89,8 @@ pub struct NetworkSpec {
 pub struct SecurityGroupSpec {
     pub name: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     #[serde(default)]
     pub egress_default_drop: bool,
     pub drop_icmp: bool,
@@ -218,6 +224,9 @@ pub enum TopoRequest {
         /// that cannot restart.
         #[serde(default)]
         mac: Option<String>,
+        /// Mark the port as its network's router; `false` states nothing.
+        #[serde(default)]
+        router: bool,
     },
     RemovePort {
         id: String,
@@ -337,6 +346,8 @@ pub struct PortRecord {
     /// as it was before the decision it just made.
     #[serde(default)]
     pub rate_limit_mbit: Option<u32>,
+    #[serde(default)]
+    pub router: bool,
 }
 
 /// The result of applying a [`TopoRequest`].
@@ -441,7 +452,9 @@ fn network_from_spec(s: &NetworkSpec) -> Result<Network> {
         name: s.name.clone(),
         subnet: parse_cidr_v4(&s.subnet).map_err(|e| anyhow!("invalid subnet: {e}"))?,
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         drop_icmp: s.drop_icmp,
+        strict_link_local: s.strict_link_local,
     })
 }
 
@@ -449,6 +462,7 @@ fn sg_from_spec(s: &SecurityGroupSpec) -> SecurityGroup {
     SecurityGroup {
         name: s.name.clone(),
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         egress_default_drop: s.egress_default_drop,
         drop_icmp: s.drop_icmp,
         stateful: s.stateful,
@@ -543,6 +557,7 @@ fn port_record(p: &velstra_orchestrator::Port) -> PortRecord {
         mac: fmt_mac(p.mac),
         tap: p.tap.clone(),
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -577,6 +592,7 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
             ip,
             policy,
             mac,
+            router,
         } => {
             let ip = match ip {
                 Some(s) => Some(s.parse().map_err(|_| anyhow!("invalid ip {s:?}"))?),
@@ -586,7 +602,10 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
                 Some(s) => Some(parse_mac(s)?),
                 None => None,
             };
-            let p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            let mut p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            if *router {
+                p = topo.mark_router(&p.id)?;
+            }
             Ok(TopoResponse::ok_port(port_record(&p)))
         }
         TopoRequest::RemovePort { id } => {
@@ -1259,10 +1278,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1271,6 +1292,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1325,10 +1347,12 @@ mod tests {
                 apply(
                     &mut t,
                     &TopoRequest::AddNetwork(NetworkSpec {
+                        strict_link_local: false,
                         vni,
                         name: name.into(),
                         subnet: format!("192.168.{}.0/24", vni - 4900),
                         default_action: ActionName::Pass,
+                        inbound_default: None,
                         drop_icmp: false,
                     })
                 )
@@ -1388,10 +1412,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1400,6 +1426,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1410,6 +1437,23 @@ mod tests {
         )
         .port
         .expect("create returns a port");
+        // Asked again with the mark, the same port is a router; asked again
+        // without it, it stays one.
+        for (mark, router) in [(false, false), (true, true), (false, true)] {
+            let again = apply(
+                &mut t,
+                &TopoRequest::CreatePort {
+                    router: mark,
+                    vni: 5000,
+                    host: "h1".into(),
+                    tap: "tapA".into(),
+                    ip: None,
+                    policy: None,
+                    mac: None,
+                },
+            );
+            assert_eq!(again.port.expect("the port").router, router);
+        }
         // A port is created without one: creating and deciding what it may send
         // are two decisions, and a create that carried both would make the
         // second unaskable on its own.
@@ -1497,10 +1541,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1509,6 +1555,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1527,6 +1574,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -1561,6 +1609,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: false,
@@ -1632,10 +1681,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1723,6 +1774,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1823,6 +1875,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),

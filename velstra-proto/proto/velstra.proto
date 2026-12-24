@@ -197,6 +197,9 @@ message NetworkSpec {
   string subnet = 3;          // CIDR for IPAM
   Action default_action = 4;
   bool drop_icmp = 5;
+  InboundDefault inbound_default = 6;
+  // Hold the network's guests to the IPv6 link-local address their MAC gives.
+  bool strict_link_local = 7;
 }
 
 message CreatePortRequest {
@@ -219,6 +222,15 @@ message CreatePortRequest {
   // MAC, so a guest using one address while the data plane expects another has
   // every frame dropped, silently, and looks like a network that does not work.
   optional string mac = 6;
+  // The security group to create the port in, by name: the port then never
+  // exists without it, as it does between CreatePort and BindPortSecurityGroup.
+  // Refused together with a different `policy`, and for an existing port that is
+  // in another group. A controller up to 0.6.0 ignores this field.
+  optional string security_group = 7;
+  // The guest routes or hands out addresses for its network: it may send router
+  // advertisements, redirects and DHCP answers. Sent for an existing port it
+  // marks that one; false leaves the port as it is.
+  bool router = 8;
 }
 
 message PortInfo {
@@ -232,6 +244,7 @@ message PortInfo {
   // ceiling that cannot be read back is a ceiling nobody can check is on — and
   // it was set through an RPC that did not exist until it was needed here.
   optional uint32 rate_limit_mbit = 7;
+  bool router = 8;
 }
 
 message RemovePortRequest {
@@ -285,9 +298,9 @@ message SecurityGroupSpec {
   bool stateful = 4;
   repeated string blocklist = 5;
   repeated PortRule rules = 6;
-  // Tenant taps may allow outbound guest traffic (XDP ingress) while denying
-  // unsolicited traffic entering the guest (TC egress).
+  // The older way to state INBOUND_DEFAULT_DROP. False states nothing.
   bool egress_default_drop = 7;
+  InboundDefault inbound_default = 8;
 }
 
 message RemoveSecurityGroupRequest {
@@ -371,10 +384,15 @@ message SecurityGroupInfo {
   uint32 policy_id = 2;
   Action default_action = 3;
   bool drop_icmp = 4;
+  // As enforced: also true where a closed inbound side requires it.
   bool stateful = 5;
   repeated string blocklist = 6;
   repeated PortRule rules = 7;
+  // As enforced: whether unmatched traffic into the guest is refused, whichever
+  // setting says so.
   bool egress_default_drop = 8;
+  // As stated.
+  InboundDefault inbound_default = 9;
 }
 
 message ListSecurityGroupsResponse {
@@ -534,6 +552,14 @@ message Ack {
 }
 
 // Firewall verdict.
+// What a guest gets that no rule matches, in a security group or a network. The
+// default_action alone covers what the guest sends, and this too unless stated.
+enum InboundDefault {
+  INBOUND_DEFAULT_UNSPECIFIED = 0; // follow default_action
+  INBOUND_DEFAULT_ALLOW = 1;
+  INBOUND_DEFAULT_DROP = 2;
+}
+
 enum Action {
   ACTION_PASS = 0;
   ACTION_DROP = 1;
@@ -850,6 +876,9 @@ message Policy {
   bool stateful = 8;
   SourceValidation source_validation = 9;
   bool egress_default_drop = 10;
+  // Apply drop_icmp to traffic leaving the interface as well. On a tenant tap
+  // that is traffic entering the guest.
+  bool egress_drop_icmp = 11;
 }
 
 // Maps an interface to a policy id and (optionally) an overlay segment (VNI).
@@ -897,6 +926,13 @@ message InterfaceAssignment {
   // The EVPN Ethernet Segment this interface attaches to (an ESI naming one of
   // `NodeConfig.ethernet_segments`). Absent = single-homed.
   optional string esi = 13;
+  // A guest is behind this interface. An agent up to 0.6.0 ignores it, and the
+  // two below.
+  bool guest = 14;
+  // The guest may send router advertisements, redirects and DHCP answers.
+  bool router = 15;
+  // The guest may use no IPv6 link-local address but the one its MAC gives.
+  bool strict_link_local = 16;
 }
 
 message PortRule {

@@ -9,6 +9,9 @@ Choose the check that answers your question. Use a disposable Linux host for pri
 | Will the object load as Velstra Sentinel builds it? | `./tests/appliance-verifier.sh 6-12` | Sentinel's own verifier check accepts this tree, compiled with Sentinel's toolchain, in a 6.12 VM (Nix with flakes and `/dev/kvm`; `6-18` builds the appliance kernel). |
 | Does a policy affect traffic? | `sudo ./tests/e2e/run.sh fw_pass fw_icmp` | The namespace cases compare allowed traffic and the expected ICMP drop. |
 | Did both overlay endpoints process a frame? | `sudo ./tests/e2e/run.sh srv6_roundtrip` | Sender encapsulation and receiver decapsulation counters advance. |
+| Does connection state count only for the guest it belongs to? | `sudo ./tests/e2e/port-state.sh` | Answers reach a guest that has sent, and no port with the same addresses, a reused interface index or a replaced interface. |
+| What happens to connections when an older agent is replaced? | `sudo ./tests/e2e/upgrade-from.sh v0.6.0` | The same suite, plus TCP connections that stay open while the agent built from that tag is replaced. |
+| Does a port's policy hold whatever way a packet takes? | `sudo ./tests/e2e/port-policy.sh` | The same probes arrive or are refused from the same host (bridged, routed, load-balanced, redirected), from another host over VXLAN and Geneve, and from the guest itself. |
 | Does the CNI create a controller-managed port? | `sudo ./tests/e2e/cni-controller.sh` | CNI, the controller and the node agent agree on the allocated port and interface. |
 
 ## Run a focused dataplane check
@@ -38,7 +41,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 |---|---|
 | Ingress policy | `fw_pass`, `fw_default_drop`, `fw_icmp`, `fw_port`, `fw_blocklist_v4`, `fw_blocklist_v6` |
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `routing_egress`, `lb` |
-| Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `local_mac_learn` |
+| Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `overlay_port_rules`, `block_without_room`, `local_mac_learn` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 | EVPN multihoming | `evpn_multihoming`, `evpn_aliasing` |
 
@@ -52,6 +55,7 @@ Other integration fixtures target different layers:
 - [Upgrade](https://github.com/Velstra/fabric/blob/main/tests/e2e/upgrade.sh) follows the steps of [Upgrade from 0.6](agent.md#upgrade-from-06), and prints how long a guest that keeps running is open. It needs the binaries of that version and does not run in CI.
 - [Agent start](https://github.com/Velstra/fabric/blob/main/tests/e2e/agent-start.sh) starts the agent after a kill during an update, a reboot, renamed devices and failed starts, and checks that the host stays reachable and no guest is without a filter.
 - [New ports](https://github.com/Velstra/fabric/blob/main/tests/e2e/new-port.sh) creates guests that send all the time while the agent is idle, busy or starting, and measures how long they get anything through before their rules are in force.
+- [Port policy by path](https://github.com/Velstra/fabric/blob/main/tests/e2e/port-policy.sh) sends IPv4 and IPv6 probes along the paths into and out of a tenant port, in generic and native XDP, and judges a refusal only where the same path delivers under an open policy. It also covers tagged frames, extension headers, fragments, ICMP errors, DHCP answers, and the addresses a guest may use or claim. Delivery from another host over SRv6 is not covered. `MODES`, `ENCAPS` and `POLICIES` narrow it.
 - [Controller-driven SRv6](https://github.com/Velstra/fabric/blob/main/tests/e2e/srv6-controller.sh) starts from self-registration and follows generated state through to the node agent.
 
 For the original multi-terminal IPv4 NAT lab, see the [versioned walkthrough](https://github.com/Velstra/fabric/blob/a3c27e2ff45e08b0789c7f23459118081f724c13/docs/TESTING.md#4-load-balancer--nat-phase-3). It describes checksum offload, host forwarding and return-path assumptions specific to that topology.

@@ -49,6 +49,8 @@ cargo test --workspace --exclude velstra --exclude velstra-ebpf --locked
 
 These tests cover host logic. The release binary and a Linux host with root/XDP/TC support are required for [packet tests](TESTING.md). See [CI](https://github.com/Velstra/fabric/blob/main/.github/workflows/ci.yml) for clippy, BPF build and release gates.
 
+`tests/appliance-verifier.sh` builds this tree with the flake of Velstra Sentinel's `main` unless `SENTINEL_REF` names another revision; test the object of a release with the flake of that release.
+
 ## Build this handbook
 
 Use mdBook 0.4.52:

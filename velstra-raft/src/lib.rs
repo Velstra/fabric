@@ -521,10 +521,12 @@ mod tests {
         assert!(
             leader
                 .propose(TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 }))
                 .await
@@ -533,6 +535,7 @@ mod tests {
         );
         let port = leader
             .propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -565,6 +568,7 @@ mod tests {
                 .propose(TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -633,15 +637,18 @@ mod tests {
             .await
             .unwrap();
             node.propose(TopoRequest::AddNetwork(NetworkSpec {
+                strict_link_local: false,
                 vni: 5000,
                 name: "blue".into(),
                 subnet: "192.168.100.0/24".into(),
                 default_action: ActionName::Pass,
+                inbound_default: None,
                 drop_icmp: false,
             }))
             .await
             .unwrap();
             node.propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),

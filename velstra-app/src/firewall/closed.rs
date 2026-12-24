@@ -181,7 +181,7 @@ fn close(
         .program_mut(CLOSED_PROGRAM)
         .ok_or_else(|| anyhow!("missing {CLOSED_PROGRAM}"))?
         .try_into()?;
-    let ingress = attach_with_fallback(program, iface, mode, persist, hooks.ingress.take())?;
+    let ingress = attach_with_fallback(program, iface, mode, persist, hooks.ingress.take(), None)?;
     hooks.ingress = Some(ingress);
     hooks.is_ingress_closed = true;
     let program: &mut SchedClassifier = ebpf
@@ -648,7 +648,7 @@ impl Guard {
                     .program_mut(RECOVERY_PROGRAM)
                     .ok_or_else(|| anyhow!("missing {RECOVERY_PROGRAM}"))?
                     .try_into()?;
-                swap_pinned::<XdpLink>(&hook.path, hook.facts.ifindex, |link| {
+                swap_pinned::<XdpLink>(&hook.path, hook.facts.ifindex, |link, _| {
                     let id = program.attach_to_link(link)?;
                     Ok(program.take_link(id)?)
                 })?;

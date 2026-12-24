@@ -41,6 +41,23 @@
   removes it. If it cannot be saved, the older one is removed as well and the
   status says so. A configuration with settings that this version does not know
   is not used.
+- **`inbound_default` for security groups and networks**: `allow` or `drop` for
+  traffic into the guest that no rule matches, in the API, the topology file and
+  the `orch` command line. Without it, that direction follows `default_action`.
+- `orch create-port --group`, and `security_group` in `CreatePort` and
+  `POST /v1/ports`, create a port in its security group. `orch add-network`
+  takes `--default-action`.
+- `guest = true` on an agent's `[[interface]]`: a guest is behind it. The
+  controller sets it on every port.
+- `router` on a port lets its guest send router advertisements, redirects and
+  DHCP answers. `strict_link_local` on a network holds its guests to the IPv6
+  link-local address formed from their MAC. Both in the API, the topology file
+  and the `orch` command line.
+- `tests/e2e/port-policy.sh` checks a port's policy on the paths into it: from
+  the same host (redirected, bridged, routed, load-balanced) and from another
+  host over VXLAN and Geneve. It and `tests/e2e/srv6-controller.sh` now run in
+  CI on every pull request, and so does `tests/e2e/port-state.sh`, which checks
+  whose connection state counts at which port.
 
 ### Changed
 
@@ -146,8 +163,64 @@
   instead of waiting for ever.
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
-  only grow, so a host that had started enough guests could no longer apply
-  its configuration, and its agent could not start.
+  only grow, so on a host that had started enough guests the agent could no
+  longer apply its configuration. It blocked all traffic, and did not start
+  again after a restart.
+
+- **A tenant port's policy covers traffic into the guest again.**
+  - A security group or network with `default_action = drop` refused only what
+    the guest sent. The default for what the guest receives was a separate
+    setting, `egress_default_drop`, which the command line could not set and
+    networks never set. It now follows `default_action` unless
+    `inbound_default` states it. `drop_icmp` covers both directions again.
+  - IPv6 frames arriving from another host over VXLAN or Geneve were delivered
+    without evaluating the port's IPv6 rules, blocklist or connection state. An
+    explicit deny rule had no effect, and an inbound default drop refused all
+    IPv6, including what a rule allowed.
+  - Ports of one host in the same stateful group with an inbound default drop
+    could reach each other on every port, because connection state is shared by
+    the ports of a policy. State now admits a packet only to a guest that has
+    sent on the connection.
+  - A rule without a direction and the blocklist had no effect on traffic into
+    the guest where nothing else attached the tap's egress hook.
+  - Frames the policy cannot judge (IP behind a VLAN tag, other non-IP
+    protocols, unresolvable IPv6 extension headers) are dropped on a port whose
+    policy can refuse something, except link control.
+  - A port is held to its IPv6 addresses like to its IPv4 address, and may not
+    claim others in ARP or neighbour discovery. Frames in which that cannot be
+    checked, such as ARP in VLAN 0, do not leave it. It may use any link-local
+    address that is not known to be somebody else's.
+  - Router advertisements, ICMP and ICMPv6 redirects and everything sent to the
+    port of a DHCP client no longer leave a guest, unless its port is marked
+    `router`.
+  - A port whose policy is not programmed receives nothing over the redirect
+    paths, instead of being treated as open.
+  - The blocklist is asked about the source inside a VXLAN, Geneve or SRv6
+    tunnel as well, when the data plane delivers the frame to a port itself.
+    Under `blocklist_ingress_only` a listed source may still answer.
+  - IP behind a VLAN tag that arrived in a tunnel is refused by every port whose
+    policy, blocklist or run-time blocks can refuse something, not only by
+    guests' ports, and counted as `egress_tagged_dropped`.
+  - Under `blocklist_ingress_only`, answers of a listed source that arrive in a
+    tunnel reach a guest over IPv6 as they do over IPv4.
+
+  Affected: 0.5.0 and 0.6.0. **Before upgrading, read
+  [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:
+  groups and networks with `default_action = drop` close to unmatched inbound
+  traffic, those with `drop_icmp` to ICMP, members of such a group on one host
+  need a rule to reach each other, and a guest that is a router or DHCP server
+  has to be marked. A transfer on which a guest only receives while its agent is
+  replaced can stall. A VLAN trunk or QinQ carried over the overlay loses its IP
+  frames at a port that can refuse something. Controllers and agents both need
+  the upgrade.
+
+- ICMP errors about a guest's own packets, and answers to its DHCP requests,
+  pass an inbound default drop, so path MTU discovery and address renewal work
+  without a rule.
+
+- A block at run time that the blocklist table has no room for leaves nothing
+  behind. Policies written before the table was full kept the entry, and nothing
+  lifted it.
 
 ## [0.6.0] — 2026-12-17
 

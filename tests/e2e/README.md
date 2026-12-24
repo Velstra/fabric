@@ -31,6 +31,12 @@ its rules are in force. Each takes one to four minutes.
 `upgrade.sh` replaces an earlier version, whose binaries it takes from
 `VELSTRA_OLD_BIN` and `VELSTRA_OLD_CTL`.
 
+`sudo ./tests/e2e/port-policy.sh` checks a tenant port's policy on the paths
+into and out of the port, `sudo ./tests/e2e/port-state.sh` whose connection state counts at
+which port, and `sudo ./tests/e2e/srv6-controller.sh` drives an SRv6 fabric from
+the controller, security groups included. All three run in CI on every pull
+request. They also need `ethtool` and Python 3.
+
 Shortest Path Bridging has its own script, which also needs a wren with SPB:
 `sudo WREN_BIN=/path/to/wren ./tests/e2e/spb.sh` (see [the handbook page](../../docs/spb.md)).
 

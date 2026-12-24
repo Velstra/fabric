@@ -343,6 +343,12 @@ scenario_overlay_nd() {
   # The VM solicits a peer that lives "on another host"; the agent answers. A
   # real solicited NS carries the SLLA option (≥ 32-byte ICMPv6 body), which is
   # what the in-place NA write requires.
+  # Not before duplicate address detection has released the VM's own address.
+  local _
+  for _ in $(seq 50); do
+    [ -z "$(nse onc ip -6 addr show dev tap0c tentative)" ] && break
+    sleep 0.1
+  done
   nse onc ndisc6 -1 -w 2000 fd00:100::2 tap0c >/dev/null 2>&1 || true
   settle
   assert_ge "$LAST_LOG" nd_suppressed 1 "NS answered locally from the ND table"
@@ -506,6 +512,208 @@ scenario_overlay_mac_fdb() {
   nse omc ping -c2 -W1 192.168.100.2 >/dev/null 2>&1 || true
   settle
   assert_ge "$LAST_LOG" overlay_encap 1 "tenant frame encapsulated via MAC-FDB (no L3 FDB entry)"
+  agent_stop
+}
+
+# Whether a connection attempt gets an answer, a reset counting as one: no
+# listener is needed to tell a packet that arrived from one that was dropped.
+tcp_answered() { # ns host port
+  nse "$1" timeout 2 bash -c "exec 3<>/dev/tcp/$2/$3" 2>/dev/null
+  [ $? -ne 124 ]
+}
+
+# Whether a host answers a ping within ten attempts.
+ping_answered() { # ns host
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    nse "$1" ping -c1 -W1 "$2" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# Send the named frames through the tunnel of `overlay_port_rules`; leaves what
+# reached the tenant's port in SEEN.
+through_tunnel() { # name,name
+  local listener _
+  nse orc python3 -B tunnel-probe.py listen tap0c 2 >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
+  listener=$!
+  for _ in $(seq 100); do grep -q ready "$WORKDIR/seen.err" && break; sleep 0.05; done
+  nse oru python3 -B tunnel-probe.py send vx0 "$peer_mac" "$vmac" "$1"
+  wait "$listener"
+  SEEN=" $(cat "$WORKDIR/seen") "
+}
+
+# Every named frame arrives, or none does.
+assert_frames() { # label arrive|refused name,name
+  local name wrong=""
+  through_tunnel "$3"
+  for name in ${3//,/ }; do
+    case "$SEEN" in
+      *" $name "*) [ "$2" = arrive ] || wrong="$wrong $name" ;;
+      *) [ "$2" = refused ] || wrong="$wrong $name" ;;
+    esac
+  done
+  if [ -z "$wrong" ]; then ok "$1"; else bad "$1, not so:$wrong"; fi
+}
+
+query() { # words for the agent's query socket
+  python3 - "$WORKDIR/query.sock" "$*" <<-'EOF'
+	import socket, sys
+	s = socket.socket(socket.AF_UNIX)
+	s.connect(sys.argv[1])
+	s.sendall(sys.argv[2].encode() + b"\n")
+	s.shutdown(socket.SHUT_WR)
+	print(s.recv(65536).decode().strip())
+	EOF
+}
+
+# A frame that arrives in a tunnel is redirected into the tenant port, past the
+# port's TC egress hook. The rules for what leaves through the port have to hold
+# all the same, over IPv6 as over IPv4. The kernel's own VXLAN device is the far
+# end. The same goes for the blocklist and the source inside the tunnel, which
+# no port has looked at before: a listed address may only answer the tenant. IP
+# behind a VLAN tag cannot be judged, so a port that can refuse something does
+# not get it.
+scenario_overlay_port_rules() {
+  section "Port rules for frames that arrive in a tunnel"
+  ns_add orh  # host (VTEP)
+  ns_add orc  # tenant VM
+  ns_add oru  # remote VTEP, and the tenant VM behind it
+  veth_pair orh tap0 - orc tap0c 192.168.100.1/24
+  veth_pair orh uplink0 10.20.0.1/24 oru under0 10.20.0.2/24
+  add6 orc tap0c fd00:100::1/64
+  local umac vmac peer_mac="02:00:00:00:0b:02" scope addr drops
+  local tagged="ctag4,ctag6,stag4,stag6,stacked4,stacked6,prio4,prio6,deep4"
+  umac="$(nse oru cat /sys/class/net/under0/address)"
+  vmac="$(nse orc cat /sys/class/net/tap0c/address)"
+  nse oru ip link add vx0 address "$peer_mac" mtu 1400 type vxlan id 5000 \
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0
+  nse oru ip addr add 192.168.100.2/24 dev vx0
+  add6 oru vx0 fd00:100::2/64
+  nse oru ip link set vx0 up
+  _no_offload oru vx0
+  # A native XDP redirect into a veth needs NAPI on its far end.
+  have ethtool && nse orc ethtool -K tap0c gro on >/dev/null 2>&1
+  for addr in 192.168.100. fd00:100::; do
+    nse orc ip neigh replace "${addr}2" lladdr "$peer_mac" dev tap0c
+    nse oru ip neigh replace "${addr}1" lladdr "$vmac" dev vx0
+  done
+  # The far MAC stays unknown, so that the answers are flooded: IPv6 leaves the
+  # host no other way.
+  for scope in none in out both listed listed-guest closed; do
+    cat >"$WORKDIR/rules.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	[[policy]]
+	id = 7
+	name = "tenant"
+	default_action = "pass"
+	stateful = true
+	[[interface]]
+	name = "tap0"
+	policy = 7
+	vni = 5000
+	[[flood_vtep]]
+	vni = 5000
+	remote_vtep = "10.20.0.2"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+    if [ "${scope%-guest}" = listed ]; then
+      echo 'blocklist = ["192.168.100.2/32", "fd00:100::2/128"]' >"$WORKDIR/rule"
+      echo 'blocklist_ingress_only = true' >>"$WORKDIR/rule"
+      sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+      [ "$scope" = listed ] || sed -i 's/^policy = 7$/&\nguest = true/' "$WORKDIR/rules.toml"
+    elif [ "$scope" = closed ]; then
+      echo 'egress_default_drop = true' >"$WORKDIR/rule"
+      sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+    elif [ "$scope" != none ]; then
+      cat >"$WORKDIR/rule" <<-EOF
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 22
+	action = "drop"
+	EOF
+      [ "$scope" = both ] || echo "direction = \"$scope\"" >>"$WORKDIR/rule"
+      sed -i "/^stateful = true/r $WORKDIR/rule" "$WORKDIR/rules.toml"
+    fi
+    agent_start orh -- --iface tap0 --iface uplink0 --config "$WORKDIR/rules.toml" \
+      --query-socket "$WORKDIR/query.sock" \
+      || { bad "agent start"; return; }
+    # The host learns which port the tenant's MAC is behind from what it sends.
+    # Until then nothing arrives, and "refused" below would mean nothing.
+    assert_cmd "$scope: the tenant's MAC is learnt" -- \
+      ping_answered orc 192.168.100.2
+    for addr in 192.168.100.1 fd00:100::1; do
+      if [ "$scope" = none ] || [ "$scope" = in ]; then
+        assert_cmd "$scope: tcp/22 to $addr arrives" -- tcp_answered oru "$addr" 22
+      elif [ "$scope" = closed ]; then
+        assert_fail "default drop: tcp/80 to $addr refused" -- tcp_answered oru "$addr" 80
+        assert_cmd "default drop: the answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
+      elif [ "${scope%-guest}" = listed ]; then
+        assert_fail "$scope inner source: refused to $addr" -- tcp_answered oru "$addr" 80
+        assert_cmd "$scope inner source: its answer to $addr arrives" -- tcp_answered orc "${addr%1}2" 80
+      else
+        assert_fail "drop tcp/22, direction $scope: refused to $addr" -- tcp_answered oru "$addr" 22
+        assert_cmd "drop tcp/22, direction $scope: tcp/80 to $addr arrives" -- tcp_answered oru "$addr" 80
+      fi
+    done
+    case $scope in
+      none | in) assert_frames "$scope: IP behind VLAN tags arrives" arrive "$tagged" ;;
+      *)
+        assert_frames "$scope: IP behind VLAN tags is refused" refused "$tagged"
+        settle
+        drops="$(counter "$LAST_LOG" egress_tagged_dropped)"
+        if [ "$drops" = 9 ]; then ok "$scope: each is counted"; else bad "$scope: counted $drops of 9"; fi
+        ;;
+    esac
+    assert_frames "$scope: link control behind a VLAN tag arrives" arrive ctag-lldp
+    if [ "$scope" = none ]; then
+      query block 198.51.100.7 60 >/dev/null
+      assert_frames "a block at run time: IP behind VLAN tags is refused" refused "$tagged"
+      query unblock 198.51.100.7 >/dev/null
+      assert_frames "the block lifted: it arrives again" arrive "$tagged"
+    elif [ "$scope" = closed ]; then
+      nse orc ip neigh del fd00:100::2 dev tap0c
+      assert_cmd "default drop: neighbour discovery works" -- ping_answered orc fd00:100::2
+      nse orc ip neigh replace fd00:100::2 lladdr "$peer_mac" dev tap0c
+      nse orc python3 -c 'import socket; s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
+      assert_frames "default drop: packet too big about a connection arrives" arrive too-big
+      assert_frames "default drop: about none it is refused" refused too-big-stray
+    fi
+    agent_stop
+  done
+}
+
+# A block at run time goes into every policy. If the table has no room for all
+# of them it is refused, and then nothing of it may stay behind: nobody would
+# lift it. Policy 0 comes first and takes the one free entry.
+scenario_block_without_room() {
+  section "A run-time block the table has no room for"
+  ns_add bfh
+  ns_add bfc
+  veth_pair bfh tap0 192.168.100.254/24 bfc tap0c 192.168.100.1/24
+  {
+    echo 'default_action = "pass"'
+    echo '[[interface]]'
+    echo 'name = "tap0"'
+    echo 'policy = 0'
+    echo '[[policy]]'
+    echo 'id = 5'
+    python3 -c 'import ipaddress
+print("blocklist = [%s]" % ",".join("\"%s/32\"" % (ipaddress.ip_address("10.0.0.0") + n) for n in range(262143)))'
+  } >"$WORKDIR/full.toml"
+  agent_start bfh -- --iface tap0 --config "$WORKDIR/full.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  assert_cmd "the neighbour is reached" -- ping_answered bfc 192.168.100.254
+  case "$(query block 192.168.100.1 600)" in
+    *"no space"* | *"No space"* | *error*) ok "the block is refused" ;;
+    *) bad "the block is refused" ;;
+  esac
+  assert_cmd "the neighbour is still reached" -- ping_answered bfc 192.168.100.254
   agent_stop
 }
 
@@ -1383,7 +1591,7 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing
 )
 

@@ -295,6 +295,7 @@ fn request(ctx: &TcContext) -> Result<i32, ()> {
     if ct_record(
         &key,
         ct_control(ctx.data(), ctx.data_end(), ICMP, ip_proto::ICMP),
+        0,
     )
     .failed()
     {

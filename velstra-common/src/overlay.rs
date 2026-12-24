@@ -821,6 +821,10 @@ pub const fn plan_arp_reply(
 
 /// ICMPv6 type for a Neighbor Solicitation (RFC 4861 §4.3).
 pub const ICMPV6_NEIGHBOR_SOLICIT: u8 = 135;
+/// ICMPv6 type of a Router Advertisement (RFC 4861 §4.2).
+pub const ICMPV6_ROUTER_ADVERT: u8 = 134;
+/// ICMPv6 type of a Redirect (RFC 4861 §4.5).
+pub const ICMPV6_REDIRECT: u8 = 137;
 /// ICMPv6 type for a Neighbor Advertisement (RFC 4861 §4.4).
 pub const ICMPV6_NEIGHBOR_ADVERT: u8 = 136;
 

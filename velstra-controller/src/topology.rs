@@ -41,8 +41,8 @@ use velstra_config::{
     Srv6RouteCfg, TunnelCfg, file_config_to_proto,
 };
 use velstra_orchestrator::{
-    AllocRange, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet, SubnetCidr,
-    Topology, srv6_disc, srv6_service_sid,
+    AllocRange, Host, InboundDefault, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup,
+    Subnet, SubnetCidr, Topology, srv6_disc, srv6_service_sid,
 };
 use velstra_proto::NodeConfig;
 
@@ -181,8 +181,12 @@ struct NetworkFile {
     subnet: String,
     #[serde(default)]
     default_action: ActionName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbound_default: Option<InboundDefault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     drop_icmp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strict_link_local: bool,
 }
 
 /// A first-class subnet (D2). The CIDR may be IPv4 or IPv6; a network can hold
@@ -211,6 +215,8 @@ struct SecurityGroupFile {
     name: String,
     #[serde(default)]
     default_action: ActionName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbound_default: Option<InboundDefault>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     egress_default_drop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -250,6 +256,9 @@ struct PortFile {
     /// ESI on ports of several hosts makes them one multihomed attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     esi: Option<String>,
+    /// The guest routes or hands out addresses for its network.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    router: bool,
 }
 
 /// Resolve a `[[load_balancer]]` block against the ports already built.
@@ -333,7 +342,9 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
             name: n.name.clone(),
             subnet,
             default_action: n.default_action,
+            inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
+            strict_link_local: n.strict_link_local,
         })?;
     }
     // Subnets (D2) reference a network by VNI, so add them after networks.
@@ -345,6 +356,7 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
         topo.add_security_group(SecurityGroup {
             name: g.name.clone(),
             default_action: g.default_action,
+            inbound_default: g.inbound_default,
             egress_default_drop: g.egress_default_drop,
             drop_icmp: g.drop_icmp,
             stateful: g.stateful,
@@ -400,6 +412,9 @@ fn build(tf: &TopologyFile) -> Result<Topology> {
         let created = topo.create_port(p.network, &p.host, &p.tap, ip, policy, mac)?;
         if let Some(group) = &p.security_group {
             topo.set_port_security_group(&created.id, Some(group))?;
+        }
+        if p.router {
+            topo.mark_router(&created.id)?;
         }
         if let Some(esi) = &p.esi {
             let esi = velstra_config::parse_esi(esi)
@@ -1217,7 +1232,9 @@ fn to_file(topo: &Topology) -> TopologyFile {
             name: n.name.clone(),
             subnet: n.subnet.to_string(),
             default_action: n.default_action,
+            inbound_default: n.inbound_default,
             drop_icmp: n.drop_icmp,
+            strict_link_local: n.strict_link_local,
         })
         .collect();
     networks.sort_by_key(|n| n.vni);
@@ -1230,6 +1247,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
         .map(|g| SecurityGroupFile {
             name: g.name.clone(),
             default_action: g.default_action,
+            inbound_default: g.inbound_default,
             egress_default_drop: g.egress_default_drop,
             drop_icmp: g.drop_icmp,
             stateful: g.stateful,
@@ -1269,6 +1287,7 @@ fn to_file(topo: &Topology) -> TopologyFile {
                 },
                 security_group,
                 esi: p.esi.map(|e| velstra_config::fmt_esi(&e)),
+                router: p.router,
             }
         })
         .collect();
@@ -1489,6 +1508,64 @@ mod tests {
         host = "h1"
         tap = "tapA"
     "#;
+
+    #[test]
+    fn a_router_port_and_a_strict_network_round_trip_through_the_file() {
+        let text = r#"
+            [[host]]
+            id = "h1"
+            vtep = "10.10.0.1"
+            underlay_iface = "eth0"
+            underlay_mac = "02:00:00:00:00:01"
+            [[network]]
+            vni = 5000
+            name = "blue"
+            subnet = "192.168.100.0/24"
+            strict_link_local = true
+            [[port]]
+            network = 5000
+            host = "h1"
+            tap = "tap0"
+            router = true
+        "#;
+        let topo = build(&toml::from_str(text).unwrap()).unwrap();
+        let saved = toml::to_string(&to_file(&topo)).unwrap();
+        for topo in [&topo, &build(&toml::from_str(&saved).unwrap()).unwrap()] {
+            let cfg = derive_configs(topo, None).unwrap();
+            let port = &cfg["h1"].interfaces[0];
+            assert!(port.router && port.strict_link_local, "{saved}");
+        }
+    }
+
+    /// A controller of an older release refuses a file with keys it does not
+    /// know, so a fabric that uses none of them must be able to go back.
+    #[test]
+    fn a_setting_nobody_made_is_not_written_to_the_file() {
+        let text = r#"
+            [[host]]
+            id = "h1"
+            vtep = "10.10.0.1"
+            underlay_iface = "eth0"
+            underlay_mac = "02:00:00:00:00:01"
+            [[network]]
+            vni = 5000
+            name = "blue"
+            subnet = "192.168.100.0/24"
+            [[security_group]]
+            name = "web"
+            default_action = "drop"
+            [[port]]
+            network = 5000
+            host = "h1"
+            tap = "tap0"
+            security_group = "web"
+        "#;
+        let topo = build(&toml::from_str(text).unwrap()).unwrap();
+        let saved = toml::to_string(&to_file(&topo)).unwrap();
+        for key in ["inbound_default", "strict_link_local", "router"] {
+            assert!(!saved.contains(key), "{key} in {saved}");
+        }
+    }
 
     fn segment_of(cfg: &NodeConfig) -> &velstra_proto::EthernetSegment {
         assert_eq!(cfg.ethernet_segments.len(), 1, "one segment per host");

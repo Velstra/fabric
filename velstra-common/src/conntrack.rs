@@ -2,7 +2,7 @@
 //! Times are monotonic nanoseconds local to a node; replication carries age,
 //! never an absolute timestamp from another machine.
 
-use crate::{FlowKey, ip_proto, tcp_flags};
+use crate::{FlowKey, PortNumber, ip_proto, tcp_flags};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +175,13 @@ impl FirewallState {
     /// from the responder turns that into a new connection; any other answer
     /// (a challenge ACK from a live endpoint) cancels it.
     pub const TRACK_REOPEN: u32 = 16;
+    /// The bits above the TCP ones hold the number of the port the packet's
+    /// receiver sits behind (see [`Self::wanted_by`]). Zero: no packet the other
+    /// way is known to have entered at a guest's port, which includes entries an
+    /// older data plane wrote, a peer's sync brought or NAT seeded.
+    const RECEIVER_SHIFT: u32 = 5;
+    /// The TCP progress bits below the receiver's number.
+    const TRACK_TCP: u32 = (1 << Self::RECEIVER_SHIFT) - 1;
 
     /// Base value for struct-update syntax: no tracking evidence at all.
     pub const UNTRACKED: Self = Self {
@@ -364,6 +371,41 @@ impl FirewallState {
         self.reply == 1 && self.classify(proto, control, now, timeouts) == 1
     }
 
+    /// Whether a live packet of this connection, travelling in this entry's
+    /// direction, may enter the guest at the port numbered `port` although
+    /// nothing else admits it: only if a packet the other way entered the host
+    /// at that port.
+    ///
+    /// The port is the one thing about a packet its sender cannot choose. The
+    /// key of an entry is made of addresses the sender wrote, and two ports can
+    /// share the policy in it, so neither says who takes part. The number is a
+    /// [`PortNumber`], so a later port with the same interface index, and one
+    /// with the same addresses in another network, are other ports.
+    #[inline(always)]
+    pub const fn wanted_by(&self, port: u32) -> bool {
+        port != 0 && self.receiver() == port
+    }
+
+    /// The number of the port the packet's receiver has sent from, or zero.
+    #[inline(always)]
+    pub const fn receiver(&self) -> u32 {
+        self.track >> Self::RECEIVER_SHIFT
+    }
+
+    /// The `track` bits for "the receiver sits behind `port`"; zero for "not
+    /// known to have sent anything", and for a number that does not fit, which
+    /// the agent never hands out.
+    #[inline(always)]
+    pub const fn receiver_track(port: u32) -> u32 {
+        ((port <= PortNumber::MAX) as u32 * port) << Self::RECEIVER_SHIFT
+    }
+
+    /// `tcp`'s TCP progress with `receiver`'s port.
+    #[inline(always)]
+    pub const fn join_track(tcp: u32, receiver: u32) -> u32 {
+        (tcp & Self::TRACK_TCP) | (receiver & !Self::TRACK_TCP)
+    }
+
     /// Validate a protocol transition without materializing a second full
     /// state. eBPF uses this scalar result with map-backed working state.
     #[inline(always)]
@@ -491,7 +533,7 @@ impl FirewallState {
         let has_ack = control & tcp_flags::ACK != 0;
         if old_phase == Self::ESTABLISHED && self.phase == Self::SYN_RECV {
             // The responder accepted a reopening SYN: a new sequence space.
-            self.track = 0;
+            self.track &= !Self::TRACK_TCP;
         }
         let initiator = self.reply & 1 == 0;
         if initiator {
@@ -735,6 +777,51 @@ mod tests {
             assert!(state.expired(proto, end, custom));
             assert!(!state.expired(proto, 99, custom));
         }
+    }
+
+    #[test]
+    fn only_the_port_the_other_side_sent_from_is_named() {
+        let answered = |port| FirewallState {
+            track: FirewallState::receiver_track(port),
+            ..FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 1)
+        };
+        for port in [1, 7, 4096, PortNumber::MAX - 1, PortNumber::MAX] {
+            assert!(answered(port).wanted_by(port));
+            assert!(!answered(port).wanted_by(port - 1));
+            assert!(!answered(port).wanted_by(port + 1));
+            // Nobody has sent: neither direction nor phase vouches for it.
+            assert!(!answered(0).wanted_by(port));
+        }
+        // A port without a number is nobody's receiver, and a number that does
+        // not fit is not shortened to one that belongs to another port.
+        assert!(!answered(0).wanted_by(0));
+        assert_eq!(FirewallState::receiver_track(PortNumber::MAX + 1), 0);
+        assert_eq!(FirewallState::receiver_track(u32::MAX), 0);
+    }
+
+    #[test]
+    fn tcp_progress_and_the_port_do_not_touch_each_other() {
+        let track = FirewallState::receiver_track(9);
+        let mut state = FirewallState {
+            track,
+            ..FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 1)
+        };
+        state.track_segment(
+            FirewallState::ESTABLISHED,
+            tcp_flags::ACK | tcp_flags::FIN,
+            5,
+            5,
+        );
+        assert_ne!(state.track, track);
+        assert!(state.wanted_by(9));
+        // A reopened connection keeps the port and forgets the sequence space.
+        state.phase = FirewallState::SYN_RECV;
+        state.track_segment(FirewallState::ESTABLISHED, tcp_flags::SYN, 0, 5);
+        assert_eq!(state.track, track);
+        assert_eq!(
+            FirewallState::join_track(FirewallState::TRACK_FIN0 | track, 0),
+            FirewallState::TRACK_FIN0
+        );
     }
 
     #[test]
