@@ -419,6 +419,66 @@ crowded() {
   nse node ip -br link show tap-refused | grep -q 'UP' || bad "it stays down"
 }
 
+# `ip` fails as well, so the node may not go on without this port. Not at the
+# second try either, when its hook is gone already. That one follows at once only
+# if the closed gate does not keep the agent from its controller, so this one runs
+# on the node.
+crowded_and_up() {
+  section "agent start — a port that can neither be closed nor taken down"
+  local crowd before=$STATE
+  node_file
+  agent_end TERM
+  ip netns exec node "$CTL" serve --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052 \
+    --state-dir "$WORKDIR/local-state" --config-dir "$WORKDIR/nodes" --poll-interval 1 \
+    >"$WORKDIR/local.log" 2>&1 &
+  local controller=$!
+  _AGENTS+=("$controller")
+  STATE="$WORKDIR/state-local"
+  CONTROLLER=http://127.0.0.1:50051
+  export VELSTRA_IP_BIN=/bin/false
+  agent_begin --iface eth0
+  wait_for 20 live && wait_for 10 routed && wait_for 10 refused || bad "start"
+  nse node tc qdisc add dev tap-refused clsact 2>/dev/null
+  nse node tc filter add dev tap-refused egress prio 1 protocol ip matchall action pass
+  ip netns exec node python3 ./probe.py crowd tap-refused >"$WORKDIR/crowd.txt" &
+  crowd=$!
+  _AGENTS+=("$crowd")
+  wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
+  local lines
+  lines=$(wc -l <"$LAST_LOG")
+  hold_closed "a port that can neither be closed nor taken down" 1 many_without_refused
+  if [ "$(grep -c 'taking it down failed' "$LAST_LOG")" -lt 3 ]; then
+    bad "there were no further tries, so nothing here proves anything"
+  elif tail -n "+$lines" "$LAST_LOG" | grep -q 'applied controller update'; then
+    bad "a later try puts the configuration in force although the port is open"
+    grep '^\[' "$LAST_LOG" | grep -v ha_timing | tail -30 | cut -c1-200 | sed 's/^/       /'
+  else
+    ok "the node stays closed at every try"
+  fi
+  kill "$crowd"
+  nse node tc filter del dev tap-refused egress prio 1
+  if wait_for 20 routed && refused; then
+    ok "it goes on once the port can be closed"
+  else
+    bad "it does not go on"
+  fi
+  unset VELSTRA_IP_BIN
+  agent_end TERM
+  kill "$controller"
+  STATE=$before
+  CONTROLLER=
+  node_file
+  agent_begin --iface eth0
+  wait_for 20 live && wait_for 10 routed || bad "start"
+}
+# Each one is new, so that the agent tries before it has put its hooks back.
+many_without_refused() {
+  local id
+  for id in 21 22 23 24 25 26 27; do
+    without_refused "$id"
+    sleep 1.3
+  done
+}
 without_refused() { # [another policy]
   cat >"$WORKDIR/nodes/.n1" <<TOML
 [[policy]]
@@ -552,6 +612,7 @@ main() {
   rebooted
   devices
   crowded
+  crowded_and_up
   stuck
   unsaved
   failed

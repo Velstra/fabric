@@ -309,9 +309,11 @@ impl Firewall {
         }
         let present = kernel_interfaces()?;
         let known = std::mem::take(&mut self.unclosed);
+        (self.left_open).retain(|name| present.contains(name));
         let mut failed = Vec::new();
         for name in self.ports_to_close(cfg, &present) {
-            let filtered = self.xdp_links.contains_key(&name);
+            let was_left_open = self.left_open.remove(&name);
+            let filtered = was_left_open || self.xdp_links.contains_key(&name);
             let mode = (self.attached.iter())
                 .find(|(attached, _)| *attached == name)
                 .map_or(XdpMode::Skb, |(_, mode)| *mode);
@@ -345,6 +347,7 @@ impl Firewall {
                         }
                         Err(down) if filtered => {
                             failed.push(format!("{name}: {error:#}; {down:#}"));
+                            self.left_open.insert(name);
                         }
                         Err(down) => error!("{name} is open: {error:#}; {down:#}"),
                     }

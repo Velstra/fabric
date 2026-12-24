@@ -829,6 +829,10 @@ pub struct Firewall {
     /// Ports without a policy that could not be closed. A hook that one still has
     /// is no reason to bring it up.
     unclosed: BTreeSet<String>,
+    /// Those that a hook had filtered and that could not be taken down either.
+    /// Until one of the two works, no configuration without them is in force. The
+    /// hook may be gone by the next try, so it does not tell.
+    left_open: BTreeSet<String>,
     /// Interfaces that need an egress hook and could not get one. They get no
     /// ingress hook either, which would say that all their rules apply.
     unhooked: BTreeSet<String>,
@@ -1378,6 +1382,7 @@ impl Firewall {
             closed_ingress,
             closed_egress,
             unclosed: BTreeSet::new(),
+            left_open: BTreeSet::new(),
             unhooked,
             taken_down: BTreeMap::new(),
             renamed: false,
