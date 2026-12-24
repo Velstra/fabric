@@ -9,6 +9,15 @@
   only grow until the next boot, also when a tunnel or a dial-up link is set up
   again. With the first such interface the agent could no longer apply its
   configuration, blocked all traffic, and did not start again after a restart.
+- **The policy of a bond holds in native XDP mode.** The kernel runs the program
+  on the members of a bond and names the member as the incoming interface. What
+  is configured for the bond (policy, source validation, address translation,
+  the fence of a high-availability standby) was looked up under the member and
+  not found, and the global policy applied. The agent now assigns the members to
+  their bond before it attaches and follows members that join and leave. A frame
+  from a device that is not assigned is dropped. The agent warns if a device
+  strips the VLAN tags its VLANs are told apart by. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
 - **Rules for what leaves through an overlay port hold for IPv6.** A frame that
   arrives over VXLAN or Geneve is delivered past the port's TC egress hook, and
   the stage that does so looked only at IPv4 rules. It now evaluates IPv6 rules

@@ -729,6 +729,8 @@ pub struct Firewall {
     /// bidirectional NAT work: requests ingress one NIC, replies another.
     pub attached: Vec<(String, XdpMode)>,
     xdp_links: BTreeMap<String, InterfaceLink<XdpLink>>,
+    /// Which device the program runs on for which interface.
+    xdp_devices: crate::xdp_devices::Shared,
     primary: Vec<String>,
     attach_mode: AttachMode,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
@@ -1181,6 +1183,8 @@ impl Firewall {
         )?
         .set(0, CONFIG_READY, 0)
         .context("opening the datapath gate before attaching")?;
+        let xdp_devices = crate::xdp_devices::XdpDevices::open(&ebpf)?;
+        crate::xdp_devices::follow(&xdp_devices)?;
         let program: &mut Xdp = ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
@@ -1193,7 +1197,8 @@ impl Firewall {
             if xdp_links.contains_key(iface) {
                 continue;
             }
-            let (chosen, link) = attach_with_fallback(program, iface, mode, persist.as_ref())?;
+            let (chosen, link) =
+                attach_with_fallback(program, iface, mode, persist.as_ref(), &xdp_devices)?;
             xdp_links.insert(iface.clone(), link);
             attached.push((iface.clone(), chosen));
         }
@@ -1224,6 +1229,7 @@ impl Firewall {
             ebpf,
             attached,
             xdp_links,
+            xdp_devices,
             primary: ifaces.to_vec(),
             attach_mode: mode,
             applied: cfg.clone(),
@@ -1392,6 +1398,43 @@ impl Firewall {
             }
         }
         Ok(())
+    }
+
+    /// How the program is attached to each interface of the configuration and
+    /// each `--iface` that exists, or why it is not. Served as `hooks`.
+    pub fn hooks(&self) -> serde_json::Value {
+        let devices = crate::xdp_devices::lock(&self.xdp_devices);
+        let configured = self.applied.interfaces.iter().map(|i| &i.name);
+        let mut hooks = serde_json::Map::new();
+        for name in configured.chain(&self.primary) {
+            if if_nametoindex(name).is_err() {
+                continue;
+            }
+            let hooked = self.xdp_links.get(name).is_some_and(|l| l.is_current(name));
+            let mode = self.attached.iter().find(|(attached, _)| attached == name);
+            let mut hook = serde_json::Map::new();
+            match mode.filter(|_| hooked) {
+                Some((_, mode)) => {
+                    let mode = if matches!(mode, XdpMode::Skb) {
+                        "generic"
+                    } else {
+                        "native"
+                    };
+                    hook.insert("xdp".into(), mode.into());
+                    if let Some(warning) = devices.warning(name) {
+                        hook.insert("warning".into(), warning.into());
+                    }
+                }
+                None => {
+                    hook.insert("xdp".into(), "none".into());
+                    if let Some(error) = devices.error(name) {
+                        hook.insert("error".into(), error.into());
+                    }
+                }
+            }
+            hooks.insert(name.clone(), hook.into());
+        }
+        hooks.into()
     }
 
     /// The primary (`--iface`) interfaces that carry no XDP hook: absent when
@@ -1604,7 +1647,13 @@ impl Firewall {
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let (chosen, link) = attach_with_fallback(
+            program,
+            iface,
+            mode,
+            self.persist.as_ref(),
+            &self.xdp_devices,
+        )?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
@@ -1726,7 +1775,13 @@ impl Firewall {
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
+        let (chosen, link) = attach_with_fallback(
+            program,
+            iface,
+            mode,
+            self.persist.as_ref(),
+            &self.xdp_devices,
+        )?;
         self.xdp_links.insert(iface.to_owned(), link);
         self.attached.push((iface.to_string(), chosen));
         Ok(chosen)
@@ -6172,7 +6227,7 @@ fn synchronize_packet_readers() -> Result<()> {
 /// Query the kernel directly so an unavailable observation cannot be mistaken
 /// for a removed interface. Some libc `if_nametoindex` implementations replace
 /// socket creation failures (including EMFILE) with ENOENT.
-fn if_nametoindex(iface: &str) -> Result<u32> {
+pub(crate) fn if_nametoindex(iface: &str) -> Result<u32> {
     if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
         bail!("invalid interface name {iface:?}");
     }
@@ -6215,7 +6270,7 @@ fn if_nametoindex(iface: &str) -> Result<u32> {
     }
 }
 
-fn interface_missing(error: &std::io::Error) -> bool {
+pub(crate) fn interface_missing(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO))
 }
 
@@ -6602,10 +6657,33 @@ fn attach_bum_ingress(
     Ok(links)
 }
 
+/// [`attach_or_adopt`], with the devices the program then runs on written down
+/// before the first packet reaches it.
+fn attach_with_fallback(
+    program: &mut Xdp,
+    iface: &str,
+    mode: AttachMode,
+    persist: Option<&crate::persist::Persist>,
+    devices: &crate::xdp_devices::Shared,
+) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
+    use crate::xdp_devices::lock;
+    lock(devices).attaching(iface)?;
+    match attach_or_adopt(program, iface, mode, persist) {
+        Ok((chosen, link)) => {
+            lock(devices).attached(iface, !matches!(chosen, XdpMode::Skb))?;
+            Ok((chosen, link))
+        }
+        Err(error) => {
+            lock(devices).failed(iface, &error)?;
+            Err(error)
+        }
+    }
+}
+
 /// Attach `program` to `iface`: adopt the previous agent's pinned attachment
 /// when persisting, else walk the candidate modes for `mode` until one
 /// succeeds (and pin the result when persisting).
-fn attach_with_fallback(
+fn attach_or_adopt(
     program: &mut Xdp,
     iface: &str,
     mode: AttachMode,

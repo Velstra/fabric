@@ -295,7 +295,7 @@ pub(super) fn record_xdp(ctx: &XdpContext, epoch: u64, related: bool) -> bool {
     record::<false>(
         ctx.ctx.cast(),
         epoch,
-        ((ctx.ingress_ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        ((crate::ingress::ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
         CLASSIFIED,
         related,
     )
@@ -306,7 +306,7 @@ pub(super) fn take_xdp(ctx: &XdpContext, epoch: u64) -> bool {
     take::<false>(
         ctx.ctx.cast(),
         epoch,
-        ((ctx.ingress_ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        ((crate::ingress::ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
         CLASSIFIED,
     )
 }
