@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# What leaves over a VLAN, sourced by run.sh. It passes the egress hook of the
+# VLAN and then, with a tag, that of the interface below. Only the zone of the
+# VLAN is to judge it, and only if it has one.
+#
+#   vin (inside) ---- vi0  vfw  vp0, vp0.20 (or a bond on vp0) ---- vs0  vup
+
+scenario_vlan_egress() {
+  local link masquerade tag
+  if ! have python3 || ! have ethtool; then
+    section "Zones of a VLAN and of what is below it"
+    skip "python3 or ethtool missing; skipping"
+    return
+  fi
+  for link in vp0 vbond; do
+    if [ "$link" = vbond ]; then
+      ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0 || {
+        skip "no bonding driver; skipping the bond"
+        continue
+      }
+    fi
+    for masquerade in true false; do
+      # The tag is in the frame, or beside it for the hardware to insert.
+      for tag in off on; do
+        section "A VLAN with a zone above $link: masquerade $masquerade, tag offload $tag"
+        vlan_case "$link" "$masquerade" "$tag"
+      done
+    done
+  done
+  vlan_in_vlan
+  vlan_without_zone
+  vlan_new
+  vlan_dead
+  vlan_bridged
+  vlan_forged
+}
+
+vlan_topology() { # link, tag offload
+  local i
+  ns_add vfw; ns_add vup; ns_add vin
+  nse vfw sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  ip link add vp0 netns vfw type veth peer name vs0 netns vup
+  nse vfw ethtool -K vp0 rxvlan off txvlan "$2" >/dev/null
+  nse vup ethtool -K vs0 rxvlan off txvlan off >/dev/null
+  if [ "$1" = vbond ]; then
+    nse vfw ip link add vbond type bond mode active-backup miimon 50
+    nse vfw ip link set vp0 master vbond
+    nse vfw ip link set vp0 up
+    nse vfw ethtool -K vbond txvlan "$2" >/dev/null
+  fi
+  vlan_link vfw "$1" 1 1; vlan_link vup vs0 1 2
+  vlan_add "$1" vs0 20 2
+  ip link add vi0 netns vfw type veth peer name vh0 netns vin
+  vlan_link vfw vi0 3 1; vlan_link vin vh0 3 2
+  # The peer reaches one address inside directly and the other over the VLAN.
+  nse vin ip addr add 10.73.3.3/24 dev vh0
+  nse vin ip route add default via 10.73.3.1
+  nse vin ip route add 10.73.2.0/24 via 10.73.3.1 src 10.73.3.3
+  nse vin ip -6 route add default via fd73:3::1
+  nse vup ip route add 10.73.3.2/32 via 10.73.1.1
+  nse vup ip route add 10.73.3.3/32 via 10.73.2.1
+  nse vup ip -6 route add fd73:3::/64 via fd73:2::1
+  for i in $(seq 50); do
+    nse vup ping -c1 -W1 10.73.2.1 >/dev/null 2>&1 && return
+    sleep 0.1
+  done
+  bad "the VLAN carries traffic before the agent starts"
+}
+
+vlan_link() { # namespace interface network host
+  nse "$1" ip addr add "10.73.$3.$4/24" dev "$2"
+  nse "$1" ip addr add "fd73:$3::$4/64" dev "$2" nodad
+  nse "$1" ip link set "$2" up
+}
+
+vlan_add() { # interface, that of the peer, tag, network
+  nse vfw ip link add link "$1" name "$1.$3" type vlan id "$3"
+  nse vup ip link add link "$2" name "$2.$3" type vlan id "$3"
+  vlan_link vfw "$1.$3" "$4" 1; vlan_link vup "$2.$3" "$4" 2
+}
+
+vlan_gone() { local n; for n in vfw vup vin; do ip netns del "$n"; done; }
+
+vlan_config() { # masquerade, interface, those above it that have a zone
+  local masquerade=$1 link=$2 name
+  shift 2
+  cat >"$WORKDIR/vlan.toml" <<-EOF
+	default_action = "pass"
+	stateful = true
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	[[policy]]
+	id = 2
+	default_action = "drop"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 9002
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 9002
+	action = "pass"
+	[[policy]]
+	id = 3
+	default_action = "pass"
+	stateful = true
+	[[interface]]
+	name = "vi0"
+	policy = 3
+	[[interface]]
+	name = "$link"
+	policy = 1
+	masquerade = $masquerade
+	EOF
+  for name in "$@"; do
+    printf '[[interface]]\nname = "%s"\npolicy = 2\n' "$name" >>"$WORKDIR/vlan.toml"
+  done
+}
+
+vlan_agent() { # interfaces
+  local name args=()
+  # shellcheck disable=SC2034
+  local VELSTRA_E2E_XDP_MODE=auto
+  for name in "$@"; do args+=(--iface "$name"); done
+  agent_start vfw -- "${args[@]}" --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/vlan.sock"
+}
+
+vlan_case() { # link, masquerade, tag offload
+  vlan_topology "$1" "$3"
+  vlan_config "$2" "$1" "$1.20"
+  if vlan_agent "$1" "$1.20" vi0; then
+    vlan_traffic 2
+    if [ "$2" = true ]; then
+      bond_tcp "what leaves below it is still masqueraded" 10.73.1.1 vin vup 10.73.1.2 9100
+    else
+      bond_tcp "what leaves below it" 10.73.3.2 vin vup 10.73.1.2 9100
+    fi
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+vlan_traffic() { # network of the VLAN
+  local n=$1
+  bond_udp "UDP from the host" "10 10" vfw vup "10.73.$n.2" 9100
+  bond_tcp "TCP from the host" "10.73.$n.1" vfw vup "10.73.$n.2" 9100
+  bond_udp "UDP to the host" "10 10" vup vfw "10.73.$n.1" 9002
+  bond_tcp "TCP to the host" "10.73.$n.2" vup vfw "10.73.$n.1" 9002
+  bond_udp "the zone of the VLAN drops the rest" "0 0" vup vfw "10.73.$n.1" 9001
+  bond_tcp "IPv6: TCP from the host" "fd73:$n::1" vfw vup "fd73:$n::2" 9100
+  bond_tcp "IPv6: TCP to the host" "fd73:$n::2" vup vfw "fd73:$n::1" 9002
+  [ "$n" = 2 ] || return 0
+  bond_udp "UDP from inside" "10 10" vin vup 10.73.2.2 9100
+  bond_tcp "TCP from inside" 10.73.3.3 vin vup 10.73.2.2 9100
+  bond_udp "UDP to the inside" "10 10" vup vin 10.73.3.3 9002
+  bond_tcp "TCP to the inside" 10.73.2.2 vup vin 10.73.3.3 9002
+  bond_tcp "IPv6: TCP from inside" fd73:3::2 vin vup fd73:2::2 9100
+}
+
+vlan_in_vlan() {
+  local zones
+  for zones in "vp0.20 vp0.20.30" vp0.20.30; do
+    section "A VLAN in a VLAN, with a zone on $zones"
+    vlan_topology vp0 off
+    vlan_add vp0.20 vs0.20 30 4
+    # A veth makes room for one tag only.
+    nse vfw ip link set vp0.20.30 mtu 1400; nse vup ip link set vs0.20.30 mtu 1400
+    # shellcheck disable=SC2086
+    vlan_config true vp0 $zones
+    # shellcheck disable=SC2086
+    if vlan_agent vp0 $zones vi0; then
+      vlan_traffic 4
+      agent_stop
+    else
+      bad "agent start"
+    fi
+    vlan_gone
+  done
+}
+
+# Nothing else judges it, so the zone below the VLAN does.
+vlan_without_zone() {
+  section "A VLAN without a zone, above an interface with one"
+  vlan_topology vp0 on
+  vlan_config false vp0
+  vlan_blocked
+  if vlan_agent vp0 vi0; then
+    bond_udp "from the host" "0 0" vfw vup 10.73.2.2 9100
+    bond_udp "from inside" "0 0" vin vup 10.73.2.2 9100
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+vlan_blocked() { # by the zone below the VLAN
+  sed -i '/^id = 1$/a blocklist = ["10.73.2.2/32"]' "$WORKDIR/vlan.toml"
+}
+
+# The same VLAN made anew has another index, and gets its hook a little later.
+vlan_new() {
+  section "A VLAN with a zone is made anew"
+  vlan_topology vp0 off
+  vlan_config true vp0 vp0.20
+  if vlan_agent vp0 vi0; then
+    nse vfw ip link del vp0.20
+    nse vfw ip link add link vp0 name vp0.20 type vlan id 20
+    vlan_link vfw vp0.20 2 1
+    sleep 5
+    vlan_traffic 2
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+# Pinned hooks go on without the agent.
+vlan_dead() {
+  local BIN=$BIN
+  section "A VLAN with a zone whose agent has died"
+  vlan_topology vp0 off
+  vlan_config true vp0 vp0.20
+  printf '[state]\npersist = true\n' >>"$WORKDIR/vlan.toml"
+  mkdir -p "$WORKDIR/vlan-bpf"
+  mount -t bpf bpf "$WORKDIR/vlan-bpf" || { bad "a bpffs to pin state in"; return; }
+  printf '#!/bin/sh\nmount --bind "%s" /sys/fs/bpf && exec "%s" "$@"\n' \
+    "$WORKDIR/vlan-bpf" "$BIN" >"$WORKDIR/vlan-agent"
+  chmod +x "$WORKDIR/vlan-agent"
+  BIN="$WORKDIR/vlan-agent"
+  if vlan_agent vp0 vp0.20 vi0; then
+    kill -KILL "$LAST_PID"; wait "$LAST_PID" 2>/dev/null
+    vlan_traffic 2
+    if vlan_agent vp0 vp0.20 vi0; then
+      vlan_traffic 2
+      agent_stop
+    else
+      bad "the next agent starts"
+    fi
+  else
+    bad "agent start"
+  fi
+  umount "$WORKDIR/vlan-bpf"
+  vlan_gone
+}
+
+# A guest on a bridge with the VLAN.
+vlan_bridged() {
+  section "What a bridge passes on over a VLAN with a zone"
+  vlan_topology vp0 off
+  nse vfw ip addr flush dev vp0.20
+  vlan_guest vp0.20
+  nse vin ip addr add 10.73.2.9/24 dev vg1
+  nse vin ip route del 10.73.2.0/24 via 10.73.3.1
+  vlan_config true vp0 vp0.20
+  if vlan_agent vp0 vp0.20 vi0; then
+    bond_udp "UDP from the guest" "10 10" vin vup 10.73.2.2 9100
+    bond_tcp "TCP from the guest" 10.73.2.9 vin vup 10.73.2.2 9100
+    bond_tcp "TCP to the guest" 10.73.2.2 vup vin 10.73.2.9 9002
+    bond_udp "the zone of the VLAN drops the rest" "0 0" vup vin 10.73.2.9 9001
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+vlan_guest() { # interface it shares a bridge with
+  nse vfw ip link add vbr type bridge
+  ip link add vg0 netns vfw type veth peer name vg1 netns vin
+  nse vfw ethtool -K vg0 rxvlan off txvlan off >/dev/null
+  nse vfw ip link set "$1" master vbr; nse vfw ip link set vg0 master vbr
+  nse vfw ip link set vbr up; nse vfw ip link set vg0 up; nse vin ip link set vg1 up
+}
+
+# A neighbour on a bridge names the VLAN and claims that its hook has run.
+vlan_forged() {
+  local index
+  section "A tagged frame that does not come from the VLAN with that tag"
+  vlan_topology vp0 off
+  vlan_guest vp0
+  nse vin ip link add link vg1 name vg1.20 type vlan id 20
+  nse vin ip addr add 10.73.2.9/24 dev vg1.20; nse vin ip link set vg1.20 up
+  nse vin ip route del 10.73.2.0/24 via 10.73.3.1
+  nse vin ip neigh replace 10.73.2.2 dev vg1.20 lladdr "$(nse vup cat /sys/class/net/vs0.20/address)"
+  nse vup ip neigh replace 10.73.2.9 dev vs0.20 lladdr "$(nse vin cat /sys/class/net/vg1.20/address)"
+  # The answer goes to the VLAN of the host.
+  bond_udp "without an agent it gets through" "10 0" vin vup 10.73.2.2 9100
+  vlan_config false vp0 vp0.20
+  vlan_blocked
+  if vlan_agent vp0 vp0.20 vi0; then
+    bond_udp "the zone below the VLAN judges it" "0 0" vin vup 10.73.2.2 9100
+    index=$(nse vfw cat /sys/class/net/vp0.20/ifindex)
+    nse vin tc qdisc add dev vg1 clsact
+    nse vin tc filter add dev vg1 egress matchall classid "1:$(printf %x "$index")" action ok
+    bond_udp "also if it carries the mark of the VLAN's hook" "0 0" vin vup 10.73.2.2 9100
+    bond_tcp "what does come from the VLAN passes" 10.73.2.1 vfw vup 10.73.2.2 9100
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}

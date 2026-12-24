@@ -66,6 +66,7 @@ use aya_ebpf::{
 };
 mod conntrack;
 mod deferred_nat;
+mod egress_vlan;
 mod epoch;
 mod frag_nat;
 mod generic_nat;
@@ -1999,6 +2000,9 @@ pub fn velstra_egress(ctx: TcContext) -> i32 {
     }
     if !epoch::enter_egress() {
         return TC_ACT_SHOT as i32;
+    }
+    if egress_vlan::judged(&ctx) {
+        return TC_ACT_OK as i32;
     }
     if !link_layer::enter_tc(&ctx) {
         return TC_ACT_SHOT as i32;

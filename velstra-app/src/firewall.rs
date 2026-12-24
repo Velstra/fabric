@@ -1227,6 +1227,7 @@ impl Firewall {
         let egress_attached = if egress_ifaces.is_empty() {
             BTreeMap::new()
         } else {
+            crate::egress_vlans::write(&mut ebpf, &egress_ifaces)?;
             attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?
         };
 
@@ -1622,6 +1623,7 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
+        crate::egress_vlans::write(&mut self.ebpf, &desired)?;
         let wanted: Vec<(String, u32)> = desired
             .into_iter()
             .filter(|name| !self.egress_attached.contains_key(name))

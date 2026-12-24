@@ -25,6 +25,7 @@ The agent reports its attachment and counters. Ctrl-C detaches it. Use `--iface`
 Name the bond with `--iface`, not its members. In native mode the kernel runs the program on the members, and the agent assigns what a member receives to its bond. It follows members that join and leave; what a member receives that joined while no agent ran is dropped until the agent runs again. A frame from a device the agent has not assigned is dropped and counted as `dropped_default`.
 
 - **Keep VLAN tags in the frame.** If an interface and a VLAN on it have different policies, turn off tag stripping with `ethtool -K DEVICE rxvlan off`, on a bond for each member. Otherwise the policy of the interface judges the VLAN's frames first. What it refuses does not reach the VLAN, and what it forwards itself, by a route, a load balancer or an overlay, leaves without the policy of the VLAN. The agent warns about it.
+- **A VLAN with a policy is judged by that one only**, also for what leaves. The policy, the MSS and the masquerading of the interface below apply to what leaves over a VLAN that has none.
 - **Set a member down before you remove it from the bond.**
 - **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
 
