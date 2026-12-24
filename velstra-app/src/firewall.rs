@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+    os::fd::AsFd,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,6 +42,8 @@ use velstra_config::{
     ResolvedRoute, ResolvedService, ResolvedSrv6, ResolvedSrv6Flood, ResolvedSrv6IrbRoute,
     ResolvedSrv6LocalSid, ResolvedSrv6Route, ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
 };
+
+pub(crate) use crate::link_index::{if_nametoindex, interface_missing};
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -5405,7 +5407,7 @@ fn read_ipv4_inventory_ip(interfaces: &[ResolvedInterface]) -> Result<Ipv4Invent
 #[cfg(test)]
 fn read_inventory_output(mut command: std::process::Command) -> Result<Vec<u8>> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
-    use std::{io::Read, process::Stdio};
+    use std::{io::Read, os::fd::AsRawFd, process::Stdio};
     const LIMIT: usize = 8 * 1024 * 1024;
     let mut child = command
         .stdin(Stdio::null())
@@ -6242,56 +6244,6 @@ fn synchronize_packet_readers() -> Result<()> {
             return Err(error).context("draining packet readers");
         }
     }
-}
-
-/// Query the kernel directly so an unavailable observation cannot be mistaken
-/// for a removed interface. Some libc `if_nametoindex` implementations replace
-/// socket creation failures (including EMFILE) with ENOENT.
-pub(crate) fn if_nametoindex(iface: &str) -> Result<u32> {
-    if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
-        bail!("invalid interface name {iface:?}");
-    }
-    let socket = loop {
-        // SAFETY: socket has no pointer arguments; a successful descriptor is
-        // owned below and closed on every return path.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if fd >= 0 {
-            // SAFETY: fd is a newly created, exclusively owned descriptor.
-            break unsafe { OwnedFd::from_raw_fd(fd) };
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error).context("opening interface lookup socket");
-        }
-    };
-    // SAFETY: an all-zero ifreq is valid; its name is filled and terminated
-    // below before the kernel receives it.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (destination, source) in request.ifr_name.iter_mut().zip(iface.bytes()) {
-        *destination = source as libc::c_char;
-    }
-    loop {
-        // SAFETY: request is a valid writable ifreq and socket stays open.
-        let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFINDEX, &mut request) };
-        if result == 0 {
-            // SAFETY: SIOCGIFINDEX initialized this union member on success.
-            return Ok(unsafe { request.ifr_ifru.ifru_ifindex } as u32);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        let context = if interface_missing(&error) {
-            format!("interface {iface:?} not found")
-        } else {
-            format!("looking up interface {iface:?}")
-        };
-        return Err(error).context(context);
-    }
-}
-
-pub(crate) fn interface_missing(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO))
 }
 
 /// Read an interface's MAC address from `/sys/class/net/<iface>/address`.
@@ -8171,31 +8123,6 @@ mod tests {
                 .iter()
                 .all(|t| kinds.iter().any(|k| k.1 == *t && k.2))
         );
-    }
-
-    #[test]
-    fn interface_lookup_reports_the_kernel_index() {
-        let expected: u32 = std::fs::read_to_string("/sys/class/net/lo/ifindex")
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(if_nametoindex("lo").unwrap(), expected);
-    }
-
-    #[test]
-    fn interface_lookup_preserves_a_missing_device_error() {
-        let error = if_nametoindex("vs-no-such-if").unwrap_err();
-        assert!(interface_missing(
-            error.downcast_ref::<std::io::Error>().unwrap()
-        ));
-    }
-
-    #[test]
-    fn interface_lookup_rejects_truncated_or_nul_names() {
-        for name in ["", "lo\0other", "0123456789abcdef"] {
-            assert!(if_nametoindex(name).is_err(), "accepted {name:?}");
-        }
     }
 
     /// `LOCAL_VNIS` is a tenant-isolation boundary — a VNI left in it lets any

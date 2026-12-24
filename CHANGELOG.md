@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **Configured interfaces that do not exist no longer slow each update down.** The
+  kernel started `modprobe` whenever the agent asked for such a name, and the agent
+  waited for it while no packet passed. With a hundred names that took seconds.
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
   only grow until the next boot, also when a tunnel or a dial-up link is set up

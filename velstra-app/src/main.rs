@@ -25,6 +25,7 @@ mod ha;
 mod hook_order;
 mod host_inventory;
 mod ipfix;
+mod link_index;
 mod local_destination;
 mod logwriter;
 mod mapping;
