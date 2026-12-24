@@ -312,6 +312,65 @@ many_missing() {
     bad "it has its rules only after $since ms"
   fi
 }
+# The agent gives a port its egress hook and then finds that the host has changed.
+# Until it tries again, the port is closed. No packet shows whether its egress
+# hook enforces the rules after that: some never meet it.
+during_an_update() {
+  section "new port — its device comes while the agent writes its maps"
+  local n names="u0:9" follower closed=()
+  for n in $(seq 1 40); do names+=" u$n:9"; ns_add "u$n"; done
+  guest u0
+  configure "$names"
+  wait_for 20 rules_for u0 || { bad "the port never gets its rules"; quiet u0; return; }
+  sleep 3
+  # The moment that counts is short: `ip` runs already and waits for a line, and
+  # `tail` would look only once a second on some file systems.
+  (
+    tail -n 0 -f -s 0.002 "$LAST_LOG" | {
+      n=0
+      while read -r line; do
+        [[ $line == *"gate closed for a full rewrite (configuration changed)"* ]] || continue
+        n=$((n + 1))
+        sleep "0.0$((n % 6))"
+        echo "link add tap-u$n type veth peer name eth0 netns u$n"
+        echo "link set tap-u$n up"
+      done
+    } | nse node ip -force -batch -
+  ) &
+  follower=$!
+  _AGENTS+=("$follower")
+  for n in $(seq 1 40); do
+    configure "$names" "$RULES" $((n % 2 * 20))
+    sleep 3
+    [ "$(updates_hit)" -lt 2 ] || break
+  done
+  sleep 2
+  pkill -P "$follower"
+  kill "$follower" 2>/dev/null
+  for n in $(seq 1 40); do
+    nse node test -e "/sys/class/net/tap-u$n" || continue
+    if ! wait_for 5 filters_egress "u$n"; then
+      closed+=("u$n")
+      hooks_of "u$n" | sed "s/^/       /"
+    fi
+    nse node ip link del "tap-u$n"
+  done
+  if [ "${#closed[@]}" -gt 0 ]; then
+    bad "the egress of ${closed[*]} does not run the rules"
+  elif [ "$(updates_hit)" -lt 1 ]; then
+    bad "no update was hit, so nothing here proves anything"
+  else
+    ok "the ports run the rules at their egress, $(updates_hit) updates were hit"
+  fi
+  quiet u0
+}
+updates_hit() {
+  awk '/attached egress firewall to tap-u/ { hooked[$NF] = 1 }
+    /tap-u[0-9]*: closed until/ { sub(/.* tap-/, "tap-"); sub(/:.*/, ""); n += hooked[$0] }
+    END { print n + 0 }' "$LAST_LOG"
+}
+hooks_of() { nse node bpftool net show dev "tap-$1" | grep "tap-$1("; }
+filters_egress() { [[ $(hooks_of "$1") == *"egress velstra_egress "* ]]; }
 rules_for() { nse node ip -details link show "tap-$1" | grep -q 'name velstra '; }
 
 # No program can be attached to the egress of its port any more.
@@ -487,6 +546,7 @@ main() {
   configured_later
   configured_before
   many_missing
+  during_an_update
   occupied
   one_by_one
   one_by_one_automatic
