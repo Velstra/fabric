@@ -18,6 +18,10 @@
   from a device that is not assigned is dropped. The agent warns if a device
   strips the VLAN tags its VLANs are told apart by. See
   [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **The hooks of a VLAN persist across an agent restart.** With
+  `[state] persist = true` the agent could not pin the hooks of an interface with
+  a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
+  not hold until the next agent had attached.
 - **Rules for what leaves through an overlay port hold for IPv6.** A frame that
   arrives over VXLAN or Geneve is delivered past the port's TC egress hook, and
   the stage that does so looked only at IPv4 rules. It now evaluates IPv6 rules
