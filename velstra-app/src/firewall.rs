@@ -49,7 +49,7 @@ use velstra_config::{
 };
 
 use crate::{
-    link_index::{if_nametoindex, interface_missing},
+    link_index::{if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
 };
 
@@ -1547,7 +1547,7 @@ impl Firewall {
 
     /// The firewall hooks that present interfaces need and do not have.
     fn missing_hooks(&self) -> HashSet<(HookKind, String)> {
-        let present = |name: &String| if_nametoindex(name).is_ok();
+        let present = |name: &String| !is_gone(name);
         let interfaces = kernel_interfaces().unwrap_or_else(|error| {
             warn!("{error:#}");
             Vec::new()
@@ -1911,7 +1911,7 @@ impl Firewall {
         self.unhooked.clear();
         let mut open = Vec::new();
         for (name, error) in failed {
-            if if_nametoindex(&name).is_err() {
+            if is_gone(&name) {
                 continue;
             }
             self.unhooked.insert(name.clone());
@@ -2066,7 +2066,7 @@ impl Firewall {
         for name in gone {
             self.auto_attached.remove(&name);
             self.attached.retain(|(n, _)| n != &name);
-            if if_nametoindex(&name).is_err() {
+            if is_gone(&name) {
                 log::info!("auto-detached {name} (interface gone)");
             }
         }

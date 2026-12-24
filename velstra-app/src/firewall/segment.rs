@@ -22,8 +22,11 @@ use aya::{
 use log::{info, warn};
 use velstra_config::RuntimeConfig;
 
-use super::{InterfaceLink, attach_tc, if_nametoindex};
-use crate::persist::{LinkRole, Persist};
+use super::{InterfaceLink, attach_tc};
+use crate::{
+    link_index::is_gone,
+    persist::{LinkRole, Persist},
+};
 
 /// Copies a decapsulated frame's source VTEP from XDP metadata to `skb->mark`.
 pub(super) const MARK_PROGRAM: &str = "velstra_es_mark";
@@ -69,7 +72,7 @@ impl EsHooks {
             );
         }
         for port in &cfg.es_ports {
-            if self.egress.contains_key(&port.iface) || if_nametoindex(&port.iface).is_err() {
+            if self.egress.contains_key(&port.iface) || is_gone(&port.iface) {
                 // Attached, or not there yet: the apply that follows its
                 // creation attaches it.
                 continue;

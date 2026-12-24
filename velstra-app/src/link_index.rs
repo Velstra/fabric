@@ -35,8 +35,7 @@ const ERRNO: usize = HEADER;
 /// `eth0:1` was the name of a second address of `eth0`. Only the ioctl still takes it
 /// for `eth0`.
 ///
-/// If netlink gives no answer, `SIOCGIFINDEX` does: some callers take every error for
-/// an interface that is gone.
+/// If netlink gives no answer, `SIOCGIFINDEX` does.
 pub(crate) fn if_nametoindex(name: &str) -> Result<u32> {
     if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
         bail!("invalid interface name {name:?}");
@@ -58,6 +57,16 @@ pub(crate) fn if_nametoindex(name: &str) -> Result<u32> {
         };
         anyhow!(error).context(context)
     })
+}
+
+/// Whether there certainly is no interface `name`. Not if the kernel could not be asked.
+pub(crate) fn is_gone(name: &str) -> bool {
+    if_nametoindex(name).is_err_and(|error| says_gone(&error))
+}
+
+/// No interface can have a name that [`if_nametoindex`] refuses to ask for.
+pub(crate) fn says_gone(error: &anyhow::Error) -> bool {
+    (error.downcast_ref::<io::Error>()).is_none_or(interface_missing)
 }
 
 pub(crate) fn interface_missing(error: &io::Error) -> bool {
@@ -248,6 +257,17 @@ mod tests {
     fn the_name_of_a_second_address_is_that_of_the_interface() {
         assert_eq!(if_nametoindex("lo:1").unwrap(), with_ioctl("lo").unwrap());
         assert!(interface_missing(&with_netlink("lo:1").unwrap_err()));
+    }
+
+    #[test]
+    fn an_interface_that_nobody_could_ask_for_is_not_gone() {
+        assert!(!is_gone("lo"));
+        assert!(is_gone("~~~~~~~~~~~~~~~"));
+        assert!(is_gone("0123456789abcdef"));
+        for code in [libc::EMFILE, libc::ENOBUFS, libc::EPERM] {
+            let error = anyhow!(io::Error::from_raw_os_error(code)).context("looking it up");
+            assert!(!says_gone(&error));
+        }
     }
 
     #[test]

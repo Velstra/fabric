@@ -35,6 +35,7 @@ use super::{
     swap_pinned,
 };
 use crate::{
+    link_index::{is_gone, says_gone},
     persist::{LinkRole, Persist, PinnedHook},
     recovery::{self, Allowed},
 };
@@ -116,7 +117,7 @@ impl GuestPorts {
     fn remember(&mut self, names: impl IntoIterator<Item = String>) {
         self.known.extend(names);
         if self.known.len() > MAX_KNOWN {
-            self.known.retain(|name| if_nametoindex(name).is_ok());
+            self.known.retain(|name| !is_gone(name));
         }
     }
 }
@@ -224,8 +225,10 @@ fn attach_first(
 /// Without a hook nothing else keeps a guest from sending. Returns the index of
 /// the device, unless it is gone or was down before.
 pub(super) fn take_down(name: &str, persist: Option<&Persist>) -> Result<Option<u32>> {
-    let Ok(ifindex) = if_nametoindex(name) else {
-        return Ok(None);
+    let ifindex = match if_nametoindex(name) {
+        Ok(ifindex) => ifindex,
+        Err(error) if says_gone(&error) => return Ok(None),
+        Err(error) => return Err(error).context("taking it down failed"),
     };
     if link_is_down(name) {
         return Ok(None);
@@ -335,7 +338,7 @@ impl Firewall {
             self.put_back(&name, hooks, closed.is_ok() || is_egress_closed);
             match closed {
                 Ok(()) => warn!("{name} is closed: the configuration does not name this port"),
-                Err(_) if if_nametoindex(&name).is_err() => {}
+                Err(_) if is_gone(&name) => {}
                 Err(error) => {
                     self.unclosed.insert(name.clone());
                     match take_down(&name, self.persist.as_ref()) {
@@ -742,7 +745,7 @@ impl Guard {
             (self.egress).extend(hooks.egress.map(|hook| (name.clone(), hook)));
             match closed {
                 Ok(()) => info!("{name}: closed until there is a configuration"),
-                Err(_) if if_nametoindex(&name).is_err() => {}
+                Err(_) if is_gone(&name) => {}
                 Err(error) => failed.push(format!("{name}: {error:#}")),
             }
         }
