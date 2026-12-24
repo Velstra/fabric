@@ -76,6 +76,9 @@ open_for() { # name [since]
 silence_of() { # name: ms
   awk -v of="10.7.${NUMBER[$1]}.2" '$1 == of { print int($4 * 1000) }' "$WORKDIR/heard.txt"
 }
+updates() {
+  grep 'configuration gate\|starts again\|refreshing\|slow phase' "$LAST_LOG" | tail -60 | sed 's/^/       /'
+}
 last_of() { awk -v of="10.7.${NUMBER[$1]}.2" '$1 == of { print $3 }' "$WORKDIR/heard.txt"; }
 longest() { printf '%s\n' "$@" | sort -n | tail -1; }
 
@@ -343,7 +346,7 @@ in_a_row() {
     ok "a guest that runs is never stopped for more than $silence ms, in $rewrites updates"
   else
     bad "a guest that runs is stopped for ${silence:-ever} ms"
-    grep 'gate\|starts again\|failed' "$LAST_LOG" | tail -12 | sed 's/^/       /'
+    updates
   fi
   for n in "${arriving[@]}"; do open+=("$(open_for "$n")"); done
   report "the ports that appear" "$(longest "${open[@]}")"
@@ -391,7 +394,7 @@ address_meanwhile() {
   silence=$(silence_of q0)
   if [ "${silence:-99999}" -gt 1000 ]; then
     bad "a guest that runs is stopped for ${silence:-ever} ms"
-    grep 'gate\|starts again\|failed' "$LAST_LOG" | tail -12 | sed 's/^/       /'
+    updates
   elif [ "$again" -lt 2 ]; then
     bad "only $again updates were hit, so nothing here proves anything"
   else
