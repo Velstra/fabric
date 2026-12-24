@@ -837,7 +837,9 @@ pub struct Firewall {
     /// hook may be gone by the next try, so it does not tell.
     left_open: BTreeSet<String>,
     /// Interfaces that need an egress hook and could not get one. They get no
-    /// ingress hook either, which would say that all their rules apply.
+    /// ingress hook either, which would say that all their rules apply. One that
+    /// had it before, or that no closed hook protects, has it all the same; a
+    /// guest's port is down then.
     unhooked: BTreeSet<String>,
     /// Those of both that were taken down, for the guard to keep, with the index.
     taken_down: BTreeMap<String, u32>,
