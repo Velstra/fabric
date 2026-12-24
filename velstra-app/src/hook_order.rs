@@ -55,23 +55,25 @@ impl HookOrder {
         self.closed.contains_key(iface)
     }
 
-    /// What is no longer to be hooked and never was is as it was before. One
-    /// that had a hook stays closed.
-    pub fn open_unused(&mut self, configured: &BTreeSet<String>) {
+    /// Open what has its hook, in case that failed before. What is no longer to
+    /// be hooked and never was is as it was before. One that had a hook stays
+    /// closed.
+    pub fn open_settled(&mut self, configured: &BTreeSet<String>, hooked: &dyn Fn(&str) -> bool) {
         self.closed.retain(|iface, had_hook| {
-            *had_hook
-                || configured.contains(iface)
-                || open(iface).inspect_err(|error| warn!("{error:#}")).is_err()
+            !hooked(iface) && (*had_hook || configured.contains(iface)) || !opened(iface)
         });
     }
-}
 
-/// Open what an earlier agent left closed, except what this one has not hooked.
-pub fn open_after_start(unhooked: &BTreeSet<String>) -> Result<()> {
-    interfaces()?
-        .iter()
-        .filter(|iface| !unhooked.contains(*iface))
-        .try_for_each(|iface| open(iface))
+    /// Open what an earlier agent left closed, except what this one has still to
+    /// hook.
+    pub fn open_after_start(&mut self, unhooked: &BTreeSet<String>) -> Result<()> {
+        for iface in interfaces()? {
+            if !unhooked.contains(&iface) && !opened(&iface) {
+                self.closed.insert(iface, false);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct Hooks<'a> {
@@ -101,16 +103,23 @@ impl Hooks<'_> {
     }
 
     fn attach_in_order(&mut self, iface: &str) -> Result<XdpMode> {
+        if self.links.get(iface).is_some_and(|l| l.is_current(iface))
+            && let Some((_, mode)) = self.attached.iter().find(|(name, _)| name == iface)
+        {
+            // It came back together with one below it.
+            return Ok(*mode);
+        }
         if let Some(bond) = self.bond_above(iface) {
+            // An earlier agent may have closed it, and the bond with it.
+            self.open(iface);
             bail!("{iface} is a member of {bond}, whose program runs on its members already");
         }
         self.release_members(iface)?;
         let refused = match self.attach_one(iface) {
             Ok(mode) => {
                 self.order.given_up.remove(iface);
-                if self.order.is_closed(iface) {
-                    self.open(iface)?;
-                }
+                // An earlier agent may have closed it.
+                self.open(iface);
                 return Ok(mode);
             }
             Err(error) => error,
@@ -121,9 +130,7 @@ impl Hooks<'_> {
         }
         if self.order.given_up.get(iface) == Some(&above) {
             // Those above have their hooks again.
-            if self.order.is_closed(iface) {
-                self.open(iface)?;
-            }
+            self.open_all(&[iface.to_owned()]);
             return Err(refused.context("not tried again until the interfaces above change"));
         }
         info!(
@@ -165,21 +172,21 @@ impl Hooks<'_> {
     }
 
     fn attach_below(&mut self, iface: &str, above: &[String]) -> Result<XdpMode> {
-        let mut closed = Vec::new();
-        for name in above.iter().map(String::as_str).chain([iface]) {
-            if self.order.is_closed(name) {
-                continue;
-            }
-            if let Err(error) = self.close(name) {
-                self.open_all(&closed)?;
+        let mut all = above.to_vec();
+        all.push(iface.to_owned());
+        for name in &all {
+            if !self.order.is_closed(name)
+                && let Err(error) = self.close(name)
+                && exists(name)
+            {
+                self.open_all(&all);
                 return Err(error);
             }
-            closed.push(name.to_owned());
         }
         // Pins of an earlier agent that this configuration has no use for go too.
         let wanted: Vec<&String> = above
             .iter()
-            .filter(|name| self.links.contains_key(*name))
+            .filter(|name| self.links.contains_key(*name) || self.configured.contains(*name))
             .collect();
         for name in above.iter().rev() {
             self.detach(name)?;
@@ -187,30 +194,34 @@ impl Hooks<'_> {
         let mut result = self.attach_one(iface);
         for name in &wanted {
             if result.is_ok()
-                && let Err(error) = self.attach_one(name)
+                && let Err(error) = self.attach_again(name)
             {
                 result = Err(error);
             }
         }
-        if let Err(error) = result {
-            // Back to what it was. What fails now stays closed.
-            for name in wanted.iter().rev() {
-                self.detach(name)?;
+        if result.is_err() {
+            // Back to what it was.
+            for name in wanted.iter().rev().map(|name| name.as_str()).chain([iface]) {
+                if let Err(error) = self.detach(name) {
+                    warn!("{name}: {error:#}");
+                }
             }
-            self.detach(iface)?;
             for name in &wanted {
-                self.attach_one(name).with_context(|| {
-                    format!(
-                        "{error:#}; {} dropped until the hooks are back",
-                        closed.join(", ")
-                    )
-                })?;
+                if let Err(error) = self.attach_again(name) {
+                    warn!("{name}: dropping what it receives until it has its hook: {error:#}");
+                }
             }
-            self.open_all(&closed)?;
-            return Err(error);
         }
-        self.open_all(&closed)?;
+        self.open_all(&all);
         result
+    }
+
+    /// One that went away meanwhile must not cost the others their hooks.
+    fn attach_again(&mut self, iface: &str) -> Result<()> {
+        match self.attach_one(iface) {
+            Err(error) if exists(iface) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// The natively hooked bond `iface` is a member of.
@@ -305,20 +316,36 @@ impl Hooks<'_> {
                 if error.raw_os_error() == Some(libc::EEXIST) => {}
             Err(error) => return Err(error).with_context(|| format!("closing {iface}")),
         }
-        let had_hook = self.links.contains_key(iface);
+        let had_hook = self.is_hooked(iface);
         self.order.closed.insert(iface.to_owned(), had_hook);
         Ok(())
     }
 
-    fn open(&mut self, iface: &str) -> Result<()> {
-        open(iface)?;
-        self.order.closed.remove(iface);
-        Ok(())
+    fn open(&mut self, iface: &str) {
+        if opened(iface) {
+            self.order.closed.remove(iface);
+        } else {
+            self.order.closed.insert(iface.to_owned(), true);
+        }
     }
 
-    fn open_all(&mut self, ifaces: &[String]) -> Result<()> {
-        ifaces.iter().rev().try_for_each(|iface| self.open(iface))
+    /// Open those that are closed, except what lost a hook it is to have.
+    fn open_all(&mut self, ifaces: &[String]) {
+        for iface in ifaces.iter().rev() {
+            let Some(&had_hook) = self.order.closed.get(iface) else {
+                continue;
+            };
+            if self.is_hooked(iface) || !had_hook || !self.configured.contains(iface) {
+                self.open(iface);
+            }
+        }
     }
+}
+
+fn opened(iface: &str) -> bool {
+    open(iface)
+        .inspect_err(|error| warn!("{error:#}; trying again"))
+        .is_ok()
 }
 
 fn open(iface: &str) -> Result<()> {
@@ -355,16 +382,11 @@ fn interfaces() -> Result<Vec<String>> {
 }
 
 /// Lower interfaces first, so that none has to be attached below another.
-pub fn sort(ifaces: &mut [String]) {
-    ifaces.sort_by_cached_key(|name| depth(name));
+pub fn sort<T>(ifaces: &mut [T], name: impl Fn(&T) -> &str) {
+    ifaces.sort_by_cached_key(|iface| depth(name(iface), 0));
 }
 
-/// How many interfaces there are below `iface`, one below the other.
-pub fn depth(iface: &str) -> usize {
-    depth_from(iface, 0)
-}
-
-fn depth_from(iface: &str, above: usize) -> usize {
+fn depth(iface: &str, above: usize) -> usize {
     // Interfaces are not stacked deeper than this; a loop ends here as well.
     const DEEPEST: usize = 8;
     if above == DEEPEST {
@@ -373,7 +395,7 @@ fn depth_from(iface: &str, above: usize) -> usize {
     linked(iface, "lower_")
         .unwrap_or_default()
         .iter()
-        .map(|lower| depth_from(lower, above + 1))
+        .map(|lower| depth(lower, above + 1))
         .max()
         .unwrap_or(above)
 }

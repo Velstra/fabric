@@ -22,8 +22,12 @@ scenario_hook_order() {
     section "A zone between two interfaces with one ($mode)"
     order_case "$mode" ow0.20.30 ow0 -- ow0.20
   done
-  order_restart
+  order_restart --iface ow0.20.30 --iface ow0.20 --iface ow0
+  order_restart --iface ow0
+  order_sorted
+  order_vanished
   order_occupied
+  order_left_closed
   order_bridge
   ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0 || {
     skip "no bonding driver; skipping the bond"
@@ -160,7 +164,7 @@ order_case() { # mode, interfaces that have a zone, --, the one that gets one
 order_open() {
   local name
   for name in $(nse ofw ls /sys/class/net); do
-    if nse ofw tc filter show dev "$name" ingress 2>/dev/null | grep -q velstra_hold; then
+    if order_is_closed "$name"; then
       bad "$name is no longer closed"
       return
     fi
@@ -169,8 +173,8 @@ order_open() {
 }
 
 # The agent before had hooks on the VLANs only, and pinned them.
-order_restart() {
-  section "A zone below a VLAN with a hook of the agent before"
+order_restart() { # arguments for the next one, which has all in its configuration
+  section "A zone below a VLAN with a hook of the agent before ($*)"
   order_topology
   mkdir -p "$WORKDIR/order-bpf"
   mount -t bpf bpf "$WORKDIR/order-bpf" || { bad "a bpffs to pin state in"; return; }
@@ -189,7 +193,7 @@ persist = true'
     order_stream ow0.20.30
     order_config ow0.20.30 ow0.20 ow0
     echo "$pinned" >>"$WORKDIR/order.toml"
-    if order_agent auto --iface ow0.20.30 --iface ow0.20 --iface ow0; then
+    if order_agent auto "$@"; then
       order_stream_end
       order_zones ow0.20.30 ow0.20 ow0
       order_open
@@ -203,6 +207,116 @@ persist = true'
   umount "$WORKDIR/order-bpf"
   order_gone
 }
+
+order_vlans() { # more VLANs, so that moving their hooks takes a while
+  local id
+  for id in $(seq 21 28); do
+    nse ofw ip link add link ow0 name "ow0.$id" type vlan id "$id"
+    nse ofw ip link set "ow0.$id" up
+    echo "ow0.$id"
+  done
+}
+
+order_moves() { # wait until the agent begins to move hooks
+  for _ in $(seq 2000); do
+    grep -q "attaching below" "$LAST_LOG" && return
+    sleep 0.002
+  done
+}
+
+# The configuration names what is above first, and nothing has a hook yet.
+order_sorted() {
+  section "Zones named from the top down"
+  order_topology
+  nse ofw ip link add odummy type dummy
+  order_config ow0.20.30 ow0.20 ow0
+  if order_agent auto --iface odummy; then
+    order_zones ow0.20.30 ow0.20 ow0
+    assert_fail "no hook has to come off again" -- grep "attaching below" "$LAST_LOG"
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+order_vanished() {
+  local vlans i
+  section "A VLAN goes away while the zone below it is attached"
+  order_topology
+  mapfile -t vlans < <(order_vlans)
+  order_config ow0.20 "${vlans[@]}"
+  nse ofw ip link add odummy type dummy
+  if order_agent auto --iface odummy; then
+    order_config ow0.20 "${vlans[@]}" ow0
+    python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >/dev/null &
+    order_moves
+    # The hook of ow0.20 comes back last.
+    kill -STOP "$LAST_PID"
+    nse ofw ip link del ow0.20
+    kill -CONT "$LAST_PID"
+    assert_cmd "the interface below gets its hook" -- order_reload ow0
+    if [ "$(grep -c "attaching below" "$LAST_LOG")" = 1 ]; then ok "at the first try"; else
+      bad "at the first try [$(grep -c "attaching below" "$LAST_LOG")]"
+    fi
+    for i in "${vlans[@]}"; do
+      case "$(order_hook "$i")" in generic* | native*) ;; *) bad "$i has its hook again" ;; esac
+    done
+    sleep 3 # the agent closes its gate when it sees that an address is gone
+    order_zones ow0
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+# The agent before died while the interface was closed, and the next one cannot
+# hook it at first.
+order_left_closed() {
+  local other vlans i closed=""
+  section "An interface that was left closed gets its hook later"
+  order_topology
+  mapfile -t vlans < <(order_vlans)
+  nse ofw ip link add odummy type dummy
+  printf 'default_action = "pass"\n' >"$WORKDIR/other.toml"
+  agent_start ofw -- --iface ow0 --config "$WORKDIR/other.toml" || { bad "agent start"; order_gone; return; }
+  other=$LAST_PID
+  for _ in $(seq 10); do
+    order_config "${vlans[@]}"
+    order_agent skb --iface odummy || break
+    order_config "${vlans[@]}" ow0
+    python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >/dev/null 2>&1 &
+    # Let it go on in small steps, not to miss the moment.
+    for i in $(seq 400); do
+      kill -STOP "$LAST_PID"
+      order_is_closed ow0 && { closed=yes; break; }
+      kill -CONT "$LAST_PID"
+      sleep 0.001
+    done
+    kill -KILL "$LAST_PID"; wait "$LAST_PID" 2>/dev/null
+    [ -z "$closed" ] || break
+  done
+  order_config ow0
+  if [ -n "$closed" ] && order_agent skb --iface odummy; then
+    if order_is_closed ow0; then ok "it stays closed without a hook"; else
+      bad "it stays closed without a hook"
+    fi
+    kill -TERM "$other"
+    assert_cmd "it gets its hook" -- order_reload ow0
+    order_zones ow0
+    order_open
+    agent_stop
+  else
+    bad "an interface that is left closed"
+  fi
+  LAST_PID=$other
+  agent_stop
+  order_gone
+}
+
+order_is_closed() { nse ofw tc filter show dev "$1" ingress 2>/dev/null | grep -q velstra_hold; }
 
 # Someone else's program is on the interface that gets a zone.
 order_occupied() {

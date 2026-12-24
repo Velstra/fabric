@@ -776,7 +776,7 @@ impl<L> InterfaceLink<L> {
         }
     }
 
-    fn is_current(&self, iface: &str) -> bool {
+    pub(crate) fn is_current(&self, iface: &str) -> bool {
         match if_nametoindex(iface) {
             Ok(index) => index == self.ifindex && self.holds_its_device(),
             Err(error)
@@ -1349,7 +1349,7 @@ impl Firewall {
         let mut hook_order = crate::hook_order::HookOrder::default();
         // What is pinned is taken over in place, in any order.
         let mut in_order = present.clone();
-        crate::hook_order::sort(&mut in_order);
+        crate::hook_order::sort(&mut in_order, |name| name);
         in_order.sort_by_key(|name| {
             !persist
                 .as_ref()
@@ -1492,7 +1492,7 @@ impl Firewall {
             .into_iter()
             .filter(|name| !fw.xdp_links.contains_key(name))
             .collect();
-        crate::hook_order::open_after_start(&unhooked)?;
+        fw.hook_order.open_after_start(&unhooked)?;
         Ok(fw)
     }
 
@@ -2198,7 +2198,7 @@ impl Firewall {
             .cloned()
             .collect();
         // So that none has to be attached below another.
-        missing.sort_by_cached_key(|i| crate::hook_order::depth(&i.name));
+        crate::hook_order::sort(&mut missing, |port| &port.name);
         for port in missing {
             let ResolvedInterface {
                 name, policy, vni, ..
@@ -2317,8 +2317,10 @@ impl Firewall {
         attachments_unchanged &= missing.peek().is_none() && self.unhooked.is_empty();
         changed |= missing.any(|i| !self.has_rules(&i.name));
 
-        self.hook_order
-            .open_unused(&configured_interfaces(&self.applied, &self.primary));
+        self.hook_order.open_settled(
+            &configured_interfaces(&self.applied, &self.primary),
+            &|name| self.xdp_links.contains_key(name),
+        );
 
         if changed {
             if self

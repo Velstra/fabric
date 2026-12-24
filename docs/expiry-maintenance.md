@@ -81,3 +81,6 @@ unchanged. Otherwise it starts with empty tables and logs why.
 `velstra release-datapath` detaches everything a persisting agent left pinned.
 It is refused while that agent runs. Starting an agent with `persist = false`
 does the same.
+
+Older agents do not know the pins of an interface with a dot in its name. Run
+`velstra release-datapath` before you go back to one of them.
