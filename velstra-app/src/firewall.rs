@@ -1390,7 +1390,6 @@ impl Firewall {
         let mut egress_attached = BTreeMap::new();
         let mut unhooked = BTreeSet::new();
         if !egress_ifaces.is_empty() {
-            crate::egress_vlans::write(&mut ebpf, &egress_ifaces)?;
             let failed = attach_egress(
                 &mut ebpf,
                 &egress_ifaces,
@@ -1400,6 +1399,8 @@ impl Firewall {
             )?;
             // `reconcile_links` tries again and decides what follows.
             unhooked.extend(failed.into_iter().map(|(name, _)| name));
+            let hooked: Vec<String> = egress_attached.keys().cloned().collect();
+            crate::egress_vlans::write(&mut ebpf, &hooked)?;
         }
 
         let config_attached = cfg
@@ -1979,12 +1980,23 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
-        crate::egress_vlans::write(&mut self.ebpf, &desired)?;
+        let attached = self.attach_missing_egress(cfg, &desired);
+        // Also if a hook is missing, to forget a VLAN that has gone.
+        let hooked: Vec<String> = desired
+            .into_iter()
+            .filter(|name| self.egress_attached.contains_key(name))
+            .collect();
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked);
+        attached.and(written)
+    }
+
+    fn attach_missing_egress(&mut self, cfg: &RuntimeConfig, desired: &[String]) -> Result<()> {
         // One whose lookup fails for another reason fails below as well, and is
         // reported there.
         let wanted: Vec<String> = desired
-            .into_iter()
-            .filter(|name| !self.egress_attached.contains_key(name) && !is_gone(name))
+            .iter()
+            .filter(|name| !self.egress_attached.contains_key(*name) && !is_gone(name))
+            .cloned()
             .collect();
         let known = std::mem::take(&mut self.unhooked);
         if wanted.is_empty() {

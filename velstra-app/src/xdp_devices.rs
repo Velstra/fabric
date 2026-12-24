@@ -326,17 +326,18 @@ fn carries_vlans(iface: &str) -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
-        entry.file_name().to_string_lossy().starts_with("upper_") && says_vlan(&entry.path())
+        entry.file_name().to_string_lossy().starts_with("upper_")
+            && says_vlan(&entry.path()).unwrap_or(false)
     })
 }
 
-pub fn is_vlan(iface: &str) -> bool {
+pub fn is_vlan(iface: &str) -> io::Result<bool> {
     says_vlan(&std::path::Path::new("/sys/class/net").join(iface))
 }
 
-fn says_vlan(device: &std::path::Path) -> bool {
-    std::fs::read_to_string(device.join("uevent"))
-        .is_ok_and(|uevent| uevent.lines().any(|line| line == "DEVTYPE=vlan"))
+fn says_vlan(device: &std::path::Path) -> io::Result<bool> {
+    let uevent = std::fs::read_to_string(device.join("uevent"))?;
+    Ok(uevent.lines().any(|line| line == "DEVTYPE=vlan"))
 }
 
 /// Whether the device takes the VLAN tag out of what it receives. False if it
