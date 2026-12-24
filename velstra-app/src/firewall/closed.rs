@@ -709,7 +709,8 @@ impl Guard {
         let mut open: Vec<String> = (kernel_interfaces()?.into_iter())
             .filter(|name| self.guests.contains(name) && !self.primary.contains(name))
             .filter(|name| !is_closed(name))
-            .filter(|name| if_nametoindex(name).is_ok_and(|index| !self.hooked.contains(&index)))
+            .filter(|name| !is_gone(name))
+            .filter(|name| !if_nametoindex(name).is_ok_and(|index| self.hooked.contains(&index)))
             .collect();
         if open.is_empty() {
             return Ok(());

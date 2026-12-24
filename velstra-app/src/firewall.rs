@@ -1890,16 +1890,16 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
-        let wanted: Vec<(String, u32)> = desired
+        // One whose lookup fails for another reason fails below as well, and is
+        // reported there.
+        let wanted: Vec<String> = desired
             .into_iter()
-            .filter(|name| !self.egress_attached.contains_key(name))
-            .filter_map(|name| if_nametoindex(&name).ok().map(|index| (name, index)))
+            .filter(|name| !self.egress_attached.contains_key(name) && !is_gone(name))
             .collect();
         let known = std::mem::take(&mut self.unhooked);
         if wanted.is_empty() {
             return Ok(());
         }
-        let wanted: Vec<String> = wanted.into_iter().map(|(name, _)| name).collect();
         self.unhooked.extend(wanted.iter().cloned());
         let failed = attach_egress(
             &mut self.ebpf,
@@ -2091,7 +2091,7 @@ impl Firewall {
             return Ok(());
         };
         for name in self.auto_attached.clone() {
-            if if_nametoindex(&name).is_ok() {
+            if !is_gone(&name) {
                 self.assign_policy(&name, policy)?;
             }
         }
