@@ -20,10 +20,15 @@ use crate::firewall::{SharedGuard, lock};
 /// Reports can get lost, so look again after this long without one.
 const INTERVAL: Duration = Duration::from_secs(1);
 const RECEIVE: usize = 64 * 1024;
+/// Look at the ports after this many reads at the latest, even if there is always
+/// one more report.
+const READS: usize = 32;
 
 const NLMSG_HEADER: usize = 16;
 const RTM_DELLINK: u16 = 17;
-/// Of `ifi_index` in `struct ifinfomsg`, which follows the header.
+/// Of `ifi_family` and `ifi_index` in `struct ifinfomsg`, which follows the
+/// header.
+const FAMILY: usize = NLMSG_HEADER;
 const INDEX: usize = NLMSG_HEADER + 4;
 
 pub fn start(guard: SharedGuard) -> Result<()> {
@@ -128,7 +133,7 @@ impl LinkReports {
     /// Wait for a report, or for [`INTERVAL`], and add the links that are gone.
     fn wait(&self, buffer: &mut [u8], gone: &mut Vec<u32>) {
         let mut flags = 0;
-        loop {
+        for _ in 0..READS {
             // SAFETY: the buffer is writable for its whole length.
             let received = unsafe {
                 libc::recv(
@@ -155,7 +160,8 @@ impl LinkReports {
     }
 }
 
-/// The interfaces that the `RTM_DELLINK` messages in `reports` name.
+/// The interfaces that the `RTM_DELLINK` messages in `reports` name. One of
+/// another family says that a port left its bridge; the device is still there.
 fn gone_links(mut reports: &[u8]) -> Vec<u32> {
     let u32_at = |bytes: &[u8], at: usize| {
         (bytes.get(at..at + 4)).map(|b| u32::from_ne_bytes(b.try_into().expect("four bytes")))
@@ -166,7 +172,9 @@ fn gone_links(mut reports: &[u8]) -> Vec<u32> {
             break;
         }
         let (message, _) = reports.split_at(length);
-        if message[4..6] == RTM_DELLINK.to_ne_bytes() {
+        if message[4..6] == RTM_DELLINK.to_ne_bytes()
+            && message.get(FAMILY) == Some(&(libc::AF_UNSPEC as u8))
+        {
             gone.extend(u32_at(message, INDEX));
         }
         reports = reports
@@ -201,6 +209,13 @@ mod tests {
         ]
         .concat();
         assert_eq!(gone_links(&reports), [5, 6]);
+    }
+
+    #[test]
+    fn a_port_that_leaves_its_bridge_is_not_gone() {
+        let mut report = message(RTM_DELLINK, 5, b"x");
+        report[FAMILY] = libc::AF_BRIDGE as u8;
+        assert!(gone_links(&report).is_empty());
     }
 
     #[test]
