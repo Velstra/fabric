@@ -88,7 +88,12 @@ def take(sock, size):
 
 
 def tcp(there, here, address, port):
+    # A veth whose other end runs native XDP takes 256 packets and drops the rest
+    # of a segment it had to split. The sender then does not know that a part of
+    # it arrived, and the connection hangs. So never have that much on the way.
+    room = (socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
     server = bound(here, address, int(port), socket.SOCK_STREAM)
+    server.setsockopt(*room)
     server.listen()
     server.settimeout(10)
     result = []
@@ -107,6 +112,7 @@ def tcp(there, here, address, port):
     thread.start()
     try:
         sock = client(there, address, socket.SOCK_STREAM)
+        sock.setsockopt(*room)
         sock.settimeout(10)
         sock.connect((address, int(port)))
         sock.sendall(b"x" * SIZE)
