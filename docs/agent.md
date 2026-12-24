@@ -183,6 +183,13 @@ A controller without a cluster keeps these configurations in `overrides.toml` in
 
 A cluster does not use this file. A controller that starts as a member (`--node-id`) renames it to `overrides.toml.old`, and what is still needed has to be set again. It also writes `cluster.toml` next to it. If the controller later runs alone again, it starts with the configurations that it knew in the cluster. If it cannot read them, because its `--raft-dir` is gone or the cluster had none, it does not start. Restore the directory, or remove `cluster.toml` to start without them.
 
+Some of these configurations get lost on the way:
+
+- A member that was behind the others when it left the cluster does not know what was set last. Before you separate it, compare the `entry` in its `admin list` with that of another member.
+- What you set or delete while the controller runs alone is not in the cluster when it returns. Set it again there.
+- There is one `overrides.toml.old`. The next change to a cluster replaces it, so copy it if you still need it.
+- A cluster that ran only with controllers of 0.6 has left no `cluster.toml`. A controller that then runs alone starts without the configurations of the cluster, and does not say so.
+
 The controller uses a file that is new or has changed only after it has read it twice alike, half a second apart. It cannot see that a file was cut off for good at the end of a line, so write files next to the directory and move them into it.
 
 During an upgrade, a controller of this version answers agents once the leader runs this version too. See [Upgrade from 0.6](#upgrade-from-06).
