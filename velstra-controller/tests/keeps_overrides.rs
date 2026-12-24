@@ -1,10 +1,9 @@
 //! What an operator sets on a single controller outlives that controller.
 
-mod support;
-
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -16,13 +15,26 @@ use velstra_proto::{
     velstra_control_client::VelstraControlClient,
 };
 
+const AGENTS: u16 = 50051;
+const ADMIN: u16 = 50052;
+const RAFT: u16 = 50053;
+
 struct Controller {
     dir: PathBuf,
     state: PathBuf,
-    ports: [u16; 3],
+    /// Its own, so that no other controller or connection has its ports.
+    address: String,
     /// Whether it starts as the only member of a cluster.
     in_cluster: bool,
     process: Option<Child>,
+}
+
+/// A loopback address that no other test uses.
+fn own_address() -> String {
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    let [.., high, low] = std::process::id().to_be_bytes();
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("127.{high}.{low}.{next}")
 }
 
 impl Drop for Controller {
@@ -43,14 +55,18 @@ impl Controller {
         Self {
             state: dir.join("state"),
             dir,
-            ports: support::free_ports(),
+            address: own_address(),
             in_cluster: false,
             process: None,
         }
     }
 
+    fn at(&self, port: u16) -> String {
+        format!("{}:{port}", self.address)
+    }
+
     fn start(&mut self) {
-        let [agents, admin, raft] = self.ports.map(|port| format!("127.0.0.1:{port}"));
+        let [agents, admin, raft] = [AGENTS, ADMIN, RAFT].map(|port| self.at(port));
         let mut command = Command::new(env!("CARGO_BIN_EXE_velstra-controller"));
         command
             .args(["serve", "--listen", &agents, "--admin-listen", &admin])
@@ -93,7 +109,7 @@ impl Controller {
     }
 
     async fn channel(&self, port: u16) -> Channel {
-        let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        let endpoint = Channel::from_shared(format!("http://{}", self.at(port))).unwrap();
         for _ in 0..200 {
             if let Ok(channel) = endpoint.connect().await {
                 return channel;
@@ -105,7 +121,7 @@ impl Controller {
 
     /// Whether what it serves for `node` drops ICMP, as the override does.
     async fn quarantined(&self, node: &str) -> bool {
-        let mut client = VelstraControlClient::new(self.channel(self.ports[0]).await);
+        let mut client = VelstraControlClient::new(self.channel(AGENTS).await);
         let node_id = node.to_string();
         let config = client
             .get_config(NodeRequest {
@@ -124,7 +140,7 @@ impl Controller {
                 ..Default::default()
             }),
         };
-        let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
+        let mut client = VelstraAdminClient::new(self.channel(ADMIN).await);
         let answer = client.set_config(request).await;
         answer.map(drop).map_err(|refusal| refusal.code())
     }
@@ -139,7 +155,7 @@ impl Controller {
     }
 
     async fn release(&self, node: &str) {
-        let mut client = VelstraAdminClient::new(self.channel(self.ports[1]).await);
+        let mut client = VelstraAdminClient::new(self.channel(ADMIN).await);
         let node_id = node.to_string();
         client
             .delete_config(NodeRequest {
