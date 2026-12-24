@@ -146,13 +146,17 @@ agent_stop() {
 agent_map() { # name
   local id
   while read -r id; do
-    if bpftool -j map show id "$id" 2>/dev/null | grep -q "\"name\":\"$1\""; then
+    if bpftool -j map show id "$id" 2>/dev/null | found "\"name\":\"$1\""; then
       echo "$id"
       return 0
     fi
   done < <(sed -n 's/^map_id:[[:space:]]*//p' "/proc/$LAST_PID"/fdinfo/* 2>/dev/null | sort -un)
   return 1
 }
+
+# Whether what comes in has a match. `grep -q` stops at the first one, and with
+# pipefail the program that still writes then makes the whole line fail.
+found() { [ -n "$(grep "$@")" ]; }
 
 # --- assertions -------------------------------------------------------------
 # Read the latest value of a named counter from an agent log (0 if absent).

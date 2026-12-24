@@ -371,7 +371,7 @@ updates_hit() {
 }
 hooks_of() { nse node bpftool net show dev "tap-$1" | grep "tap-$1("; }
 filters_egress() { [[ $(hooks_of "$1") == *"egress velstra_egress "* ]]; }
-rules_for() { nse node ip -details link show "tap-$1" | grep -q 'name velstra '; }
+rules_for() { nse node ip -details link show "tap-$1" | found 'name velstra '; }
 
 # No program can be attached to the egress of its port any more.
 crowd() { # name
@@ -388,8 +388,8 @@ uncrowd() { # name
   nse node tc filter del dev "tap-$1" egress prio 1
 }
 # Whoever starts a guest waits for another program than this one.
-runs_closed() { nse node ip -details link show "tap-$1" | grep -q 'name velstra_closed'; }
-is_up() { nse node ip -br link show "tap-$1" | grep -q '[<,]UP[,>]'; }
+runs_closed() { nse node ip -details link show "tap-$1" | found 'name velstra_closed'; }
+is_up() { nse node ip -br link show "tap-$1" | found '[<,]UP[,>]'; }
 is_down() { ! is_up "$1"; }
 sends() { # name: whether it is heard now
   local since
@@ -442,7 +442,7 @@ one_by_one() {
   guest h4
   configure "h1:9 h2:9 h3:9 h4:8"
   wait_for 10 grep -q 'attached config interface tap-h4' "$LAST_LOG" && sends h4 || bad "h4 gets no rules"
-  nse node bpftool net show dev tap-h4 | grep -q velstra_egress \
+  nse node bpftool net show dev tap-h4 | found velstra_egress \
     && bad "h4 has the hook already, so nothing here proves anything"
   crowd h4
   configure "h1:9 h2:9 h3:9 h4:9"

@@ -100,7 +100,7 @@ kinds() {
   ip netns exec refused timeout 1 python3 ./probe.py ask 7000 192.168.100.1 "$BEHIND"
   echo "icmp $BEHIND $(nse refused ping -c5 -i0.1 -W1 "$BEHIND" | grep -c time=)"
 }
-all_kinds_answered() { ! kinds | grep -q ' 0$'; }
+all_kinds_answered() { ! kinds | found ' 0$'; }
 connected() { nse allowed ping -c1 -W1 192.168.101.10 >/dev/null 2>&1; }
 refused() { ! answered; }
 # The seconds are for a fast machine. A slow one gets three times as many: there

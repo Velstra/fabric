@@ -1468,7 +1468,7 @@ PY
       || nse eac ping -c 2 -W1 -I ce1 192.168.60.99 >/dev/null 2>&1 || true
   }
   ea_ce_flood
-  if nse ea2 bridge fdb show br br0 2>/dev/null | grep -qi "^$cemac dev uplink0"; then
+  if nse ea2 bridge fdb show br br0 2>/dev/null | found -i "^$cemac dev uplink0"; then
     ok "PE2's bridge has the CE's MAC on its underlay port"
   else
     bad "PE2's bridge did not learn the CE's MAC on uplink0 [$(nse ea2 bridge fdb show br br0 2>/dev/null | grep -i "$cemac" | tr '\n' ' ')]"

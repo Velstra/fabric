@@ -193,7 +193,7 @@ main() {
   # that regression while the encapsulation-only assertions kept passing.
   nse vm ip neigh flush dev tap0c
   nse vm ping -c3 -W1 192.168.100.11 >/dev/null 2>&1 || true
-  if nse vm ip neigh show 192.168.100.11 dev tap0c | grep -q "lladdr $remote_mac"; then
+  if nse vm ip neigh show 192.168.100.11 dev tap0c | found "lladdr $remote_mac"; then
     ok "SRv6 resolves the remote tenant's MAC without a static neighbor"
   else
     bad "SRv6 failed to answer the tenant's ARP request"

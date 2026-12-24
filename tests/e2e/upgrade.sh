@@ -47,7 +47,7 @@ all_have_one_id() {
 }
 overridden() { # ids...
   local id
-  for id in "$@"; do list "$id" | grep -q '^n1 .* admin ' || return 1; done
+  for id in "$@"; do list "$id" | found '^n1 .* admin ' || return 1; done
 }
 
 # The first controller is the one that is replaced first.
