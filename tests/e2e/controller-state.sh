@@ -186,7 +186,7 @@ overrides() {
   quarantine "1 2 3"
   wait_for 10 refused && connected || { bad "the override is not in force"; return; }
   for id in 1 2 3; do
-    nse ops "$CTL" admin --endpoint "$(admin "$id")" list | grep -q "leader $id," && leader=$id
+    nse ops "$CTL" admin --endpoint "$(admin "$id")" list | found "leader $id," && leader=$id
   done
   wait_for 10 connected || bad "an override with the networks cuts a guest off"
   hold "the controller that took an override dies" 15 controller_kill "$leader"

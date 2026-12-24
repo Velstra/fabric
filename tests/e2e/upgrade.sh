@@ -31,9 +31,12 @@ start_as() { # binary ids...
   CTL=$NEW_CTL
 }
 # As an init system stops it: with a last snapshot.
-upgrade() { # id
+stop() { # id
   kill -TERM "${CTL_PID[$1]}"
   wait "${CTL_PID[$1]}" 2>/dev/null
+}
+upgrade() { # id
+  stop "$1"
   start_as "$NEW_CTL" "$1"
 }
 list() { nse ops "$NEW_CTL" admin --endpoint "$(admin "$1")" list 2>/dev/null; }
@@ -44,7 +47,7 @@ all_have_one_id() {
 }
 overridden() { # ids...
   local id
-  for id in "$@"; do list "$id" | grep -q '^n1 .* admin ' || return 1; done
+  for id in "$@"; do list "$id" | found '^n1 .* admin ' || return 1; done
 }
 
 # The first controller is the one that is replaced first.
@@ -110,12 +113,14 @@ controllers_one_by_one() {
   old_agent_restarts "while one controller is replaced"
   hold_policy "the second controller" 20 upgrade 2
   if all_have_one_id; then bad "the cluster has an ID that one member cannot know"; fi
-  # Whoever leads now may be the old one.
+  # The old one knows no override and may lead now. Not while it is away.
+  stop 3
   if quarantine "1 2" && wait_for 5 overridden 1 2; then
     ok "an override is taken by the members that know of it"
   else
     bad "no override while one controller is of the earlier version"
   fi
+  start_as "$VELSTRA_OLD_CTL" 3
   wait_for 10 connected || bad "the override cuts a guest off"
   hold_policy "the last controller" 20 upgrade 3
   if wait_for 20 all_have_one_id; then

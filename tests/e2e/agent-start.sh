@@ -150,7 +150,7 @@ rebooted() {
   else
     bad "the node waits for a controller"
   fi
-  if grep -B99 'Velstra is live' "$LAST_LOG" | grep -q 'tap-refused: closed until'; then
+  if grep -B99 'Velstra is live' "$LAST_LOG" | found 'tap-refused: closed until'; then
     ok "guests are closed while the data plane loads"
   else
     bad "guests are open while the data plane loads"
@@ -399,7 +399,7 @@ crowded() {
     bad "closing did not fail, so nothing here proves anything"
   elif grep -q 'failed to apply' "$LAST_LOG"; then
     bad "it keeps the whole node from its configuration"
-  elif nse node ip -br link show tap-refused | grep -q 'UP'; then
+  elif nse node ip -br link show tap-refused | found 'UP'; then
     bad "it is up"
   elif [ "$lost" -gt $((ordinary + 10)) ]; then
     bad "the other guest lost $lost packets, and $ordinary if closing works"
@@ -416,7 +416,7 @@ crowded() {
   fi
   node_file
   wait_for 10 grep -q 'applied controller update v5' "$LAST_LOG" || bad "it stays closed"
-  nse node ip -br link show tap-refused | grep -q 'UP' || bad "it stays down"
+  nse node ip -br link show tap-refused | found 'UP' || bad "it stays down"
 }
 
 # `ip` fails as well, so the node may not go on without this port. Not at the
@@ -449,7 +449,7 @@ crowded_and_up() {
   hold_closed "a port that can neither be closed nor taken down" 1 many_without_refused
   if [ "$(grep -c 'taking it down failed' "$LAST_LOG")" -lt 3 ]; then
     bad "there were no further tries, so nothing here proves anything"
-  elif tail -n "+$lines" "$LAST_LOG" | grep -q 'applied controller update'; then
+  elif tail -n "+$lines" "$LAST_LOG" | found 'applied controller update'; then
     bad "a later try puts the configuration in force although the port is open"
     grep '^\[' "$LAST_LOG" | grep -v ha_timing | tail -30 | cut -c1-200 | sed 's/^/       /'
   else

@@ -397,7 +397,7 @@ nse sh3 ping -c2 -i0.5 -W1 192.0.2.1 >/dev/null 2>&1
 settle 2
 assert_rose "${LOG[b]}" "$b_before" transit_flooded 1 "b floods c's broadcast along c's tree"
 assert_rose "${LOG[b]}" "$b_before" ingress_check_drop 0 "b drops none of it at the ingress check" exact
-if nse sh1 ip neigh show 192.0.2.3 | grep -q lladdr; then
+if nse sh1 ip neigh show 192.0.2.3 | found lladdr; then
   ok "h1 heard h3's broadcast"
 else
   bad "h3's broadcast never reached h1"

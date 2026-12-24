@@ -261,6 +261,16 @@ impl Firewall {
         let shared = self.guard.clone();
         let mut guard = lock(&shared);
         let (ingress, egress) = guard.take_closed();
+        // A port can have its egress hook without the one that makes the guard
+        // leave it alone. If that hook is pinned, the guard has switched it over,
+        // and what is kept here is the same link. Kept, it would count as a filter
+        // and nobody would switch it back.
+        for name in egress.keys() {
+            if let Some(ours) = self.egress_attached.remove(name) {
+                // The pin stays: it is the guard's now.
+                drop(ours.into_parts());
+            }
+        }
         self.closed_ingress.extend(ingress);
         self.closed_egress.extend(egress);
         let result = change(self);
@@ -709,7 +719,8 @@ impl Guard {
         let mut open: Vec<String> = (kernel_interfaces()?.into_iter())
             .filter(|name| self.guests.contains(name) && !self.primary.contains(name))
             .filter(|name| !is_closed(name))
-            .filter(|name| if_nametoindex(name).is_ok_and(|index| !self.hooked.contains(&index)))
+            .filter(|name| !is_gone(name))
+            .filter(|name| !if_nametoindex(name).is_ok_and(|index| self.hooked.contains(&index)))
             .collect();
         if open.is_empty() {
             return Ok(());

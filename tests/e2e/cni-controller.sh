@@ -165,7 +165,7 @@ scenario_cni_controller() {
            "$CNI" <<<"$conf" 2>"$WORKDIR/cni-add.err")"
   local filtered
   filtered=$(grep -c 'attached config interface vel' "$LAST_LOG")
-  if printf '%s' "$out" | grep -q '192\.168\.100\.'; then
+  if printf '%s' "$out" | found '192\.168\.100\.'; then
     ok "CNI ADD got a controller-allocated IP [$(printf '%s' "$out" | grep -oE '192\.168\.100\.[0-9]+/[0-9]+' | head -1)]"
   else
     bad "CNI ADD did not return an allocated IP"
@@ -183,7 +183,7 @@ scenario_cni_controller() {
   fi
 
   # The controller knows the port, on node-a.
-  if ctl_orch host list-ports 2>/dev/null | grep -q "node-a"; then
+  if ctl_orch host list-ports 2>/dev/null | found "node-a"; then
     ok "controller list-ports shows the port on node-a"
   else
     bad "port not visible in the controller"
@@ -191,7 +191,7 @@ scenario_cni_controller() {
 
   # The pod got the address inside its sandbox. (`ip netns exec` directly — the
   # `nse` helper is a shell function, unavailable inside a `bash -c` subshell.)
-  if nse pod ip -4 addr show eth0 2>/dev/null | grep -q '192\.168\.100\.'; then
+  if nse pod ip -4 addr show eth0 2>/dev/null | found '192\.168\.100\.'; then
     ok "pod eth0 has a 192.168.100.x address"
   else
     bad "pod eth0 has no tenant address"
@@ -205,7 +205,7 @@ scenario_cni_controller() {
     return
   fi
   for i in $(seq 1 40); do
-    if nse host ip link show "$veth" 2>/dev/null | grep -qi xdp; then attached=1; break; fi
+    if nse host ip link show "$veth" 2>/dev/null | found -i xdp; then attached=1; break; fi
     sleep 0.1
   done
   if [ -n "$attached" ]; then
@@ -221,7 +221,7 @@ scenario_cni_controller() {
   nse host env CNI_COMMAND=DEL CNI_CONTAINERID=pod1 \
     CNI_NETNS=/var/run/netns/pod CNI_IFNAME=eth0 "$CNI" <<<"$conf" >/dev/null 2>&1
   settle 1
-  if ctl_orch host list-ports 2>/dev/null | grep -q "node-a"; then
+  if ctl_orch host list-ports 2>/dev/null | found "node-a"; then
     bad "port still present after CNI DEL"
   else
     ok "CNI DEL removed the port from the controller"
