@@ -797,6 +797,7 @@ async fn config_attach_loop(firewall: Arc<Mutex<Firewall>>, mode: AttachMode) {
         let _hold = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockHold);
         fw.reconcile_config_interfaces(&present, mode);
         fw.attach_waiting_primaries();
+        fw.follow_vlan_tags();
     }
 }
 

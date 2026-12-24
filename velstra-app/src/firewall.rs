@@ -1230,7 +1230,7 @@ impl Firewall {
             BTreeMap::new()
         } else {
             let links = attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?;
-            crate::egress_vlans::write(&mut ebpf, &egress_ifaces)?;
+            crate::egress_vlans::write(&mut ebpf, &egress_ifaces, &xdp_devices)?;
             links
         };
 
@@ -1643,8 +1643,19 @@ impl Firewall {
             .into_iter()
             .filter(|name| self.egress_attached.contains_key(name))
             .collect();
-        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked);
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked, &self.xdp_devices);
         attached.and(written)
+    }
+
+    /// A device can start or stop taking the VLAN tags out of what it receives.
+    pub fn follow_vlan_tags(&mut self) {
+        if !crate::xdp_devices::lock(&self.xdp_devices).tags_changed() {
+            return;
+        }
+        let desired = self.applied.clone();
+        if let Err(error) = self.sync_egress_attachments(&desired) {
+            warn!("egress hooks after a change of the VLAN tags failed: {error:#}");
+        }
     }
 
     /// Retire obsolete hooks only after map application or rollback succeeds.
