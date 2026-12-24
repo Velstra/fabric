@@ -291,6 +291,29 @@ occupied() {
   quiet g1
 }
 
+# The configuration also names ports that have no device. The agent asks the kernel
+# for each of them, several times and with the packet gate closed.
+many_missing() {
+  section "new port — a hundred others have no device"
+  local n names="x0:8" since
+  for n in $(seq 1 100); do names+=" absent$n:8"; done
+  configure "$names"
+  # An agent that takes long is busy with these names first.
+  sleep 25
+  since=${EPOCHREALTIME/[.,]/}
+  guest x0
+  wait_for 20 rules_for x0 || { bad "the port never gets its rules"; quiet x0; return; }
+  since=$(((${EPOCHREALTIME/[.,]/} - since) / 1000))
+  quiet x0
+  # Until the next look at the interfaces 2000 ms can pass.
+  if [ "$since" -le 4000 ]; then
+    ok "it has its rules after $since ms"
+  else
+    bad "it has its rules only after $since ms"
+  fi
+}
+rules_for() { nse node ip -details link show "tap-$1" | grep -q 'name velstra '; }
+
 # No program can be attached to the egress of its port any more.
 crowd() { # name
   nse node tc qdisc add dev "tap-$1" clsact 2>/dev/null
@@ -463,6 +486,7 @@ main() {
   single_controller --config-dir "$WORKDIR/nodes"
   configured_later
   configured_before
+  many_missing
   occupied
   one_by_one
   one_by_one_automatic

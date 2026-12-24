@@ -26,6 +26,7 @@ mod flowspec;
 mod ha;
 mod host_inventory;
 mod ipfix;
+mod link_index;
 mod link_watch;
 mod local_destination;
 mod logwriter;

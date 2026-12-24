@@ -48,7 +48,6 @@ mod size;
 
 use std::{
     collections::BTreeMap,
-    ffi::CString,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -89,13 +88,10 @@ pub const TAIL_PROGRAMS: [(u32, &str); 4] = [
     (3, "velstra_spbv_nni"),
 ];
 
-/// The ifindex of `name`, if it exists. A blocking ioctl: called through
+/// The ifindex of `name`, if it exists. A blocking request: called through
 /// [`program::ifindexes`] once per port and refresh, off the async workers.
 fn ifindex_of(name: &str) -> Option<u32> {
-    let name = CString::new(name).ok()?;
-    // SAFETY: a NUL-terminated string that outlives the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    (index != 0).then_some(index)
+    crate::link_index::if_nametoindex(name).ok()
 }
 
 /// Every `[spb]` port's ifindex, looked up on a blocking thread.

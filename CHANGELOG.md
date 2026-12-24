@@ -85,6 +85,9 @@
 
 ### Fixed
 
+- **Configured interfaces that do not exist no longer slow each update down.** The
+  kernel started `modprobe` whenever the agent asked for such a name, and the agent
+  waited for it while no packet passed. With a hundred names that took seconds.
 - **A restarted controller waits for the routes from Wren** before it answers
   agents, until BGP has converged. They used to lose the learned routes
   meanwhile. If all sessions are up and there is no route, it waits 30 seconds,
