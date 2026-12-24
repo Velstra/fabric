@@ -28,8 +28,9 @@ agent_begin() { # args...
 live() { grep -q 'Velstra is live' "$LAST_LOG" 2>/dev/null; }
 start_failed() {
   bad "agent start"
-  grep '^\[' "$LAST_LOG" | tail -8 | sed 's/^/       /'
-  tail -qn 4 "$WORKDIR"/c*.log 2>/dev/null | sed 's/^/       /'
+  # All but the counters: it is rare, and nobody can ask again.
+  grep -avE '^ +[a-z0-9_]+ +[0-9]+$' "$LAST_LOG" | sed 's/^/       /'
+  tail -n 40 "$WORKDIR"/c*.log 2>/dev/null | sed 's/^/       /'
 }
 agent_end() { # signal
   kill "-$1" "$LAST_PID" 2>/dev/null
