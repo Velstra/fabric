@@ -31,6 +31,7 @@ scenario_vlan_egress() {
   vlan_without_zone
   vlan_beside
   vlan_new
+  vlan_remade
   vlan_dead
   vlan_bridged
   vlan_forged
@@ -257,6 +258,63 @@ vlan_new() {
     bad "agent start"
   fi
   vlan_gone
+}
+
+# What the agent knows about a VLAN must not outlive it: another one can have its
+# name. The agent is told at once.
+vlan_remade() {
+  local below
+  section "A VLAN with a zone is replaced by another one of the same name"
+  vlan_topology vp0 off
+  ip link add vq0 netns vfw type veth peer name vt0 netns vup
+  nse vfw ethtool -K vq0 rxvlan off txvlan off >/dev/null
+  nse vup ethtool -K vt0 rxvlan off txvlan off >/dev/null
+  nse vfw ip link set vq0 up; nse vup ip link set vt0 up
+  vlan_config true vp0 vp0.20
+  printf '[[interface]]\nname = "vq0"\npolicy = 1\nmasquerade = true\n' >>"$WORKDIR/vlan.toml"
+  if vlan_agent vp0 vq0 vi0; then
+    # Another tag, and then another interface below.
+    for below in "vp0 vs0 40" "vq0 vt0 40"; do
+      # shellcheck disable=SC2086
+      vlan_replace $below
+      python3 -B bond-probe.py query "$WORKDIR/vlan.sock" reload >/dev/null
+      vlan_known "$below"
+      sleep 4 # the agent closes its gate when it sees that an address is new
+      vlan_traffic 2
+    done
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
+vlan_replace() { # interface, that of the peer, tag
+  nse vfw ip link del vp0.20; nse vup ip link del vs0.20
+  nse vfw ip link add link "$1" name vp0.20 type vlan id "$3"
+  nse vup ip link add link "$2" name vs0.20 type vlan id "$3"
+  vlan_link vfw vp0.20 2 1; vlan_link vup vs0.20 2 2
+  nse vup ip route add 10.73.3.3/32 via 10.73.2.1
+  nse vup ip -6 route add fd73:3::/64 via fd73:2::1
+}
+
+vlan_known() { # interface, that of the peer, tag
+  local index below want got
+  have bpftool || { skip "bpftool missing; not looking into the map"; return; }
+  # shellcheck disable=SC2086
+  set -- $1
+  index=$(nse vfw cat /sys/class/net/vp0.20/ifindex)
+  below=$(nse vfw cat "/sys/class/net/$1/ifindex")
+  want="$index 0 $3 $below $index $3"
+  got=$(bpftool -j map dump name EGRESS_VLANS | python3 -c '
+import json, sys
+word = lambda bytes: int.from_bytes((int(b, 16) for b in bytes), "little")
+rows = [(word(e["key"][:4]), word(e["key"][4:]), word(e["value"])) for e in json.load(sys.stdin)]
+rows.sort(key=lambda row: row[1])
+print(*(n for a, b, tag in rows for n in (a, b, tag & 0xfff)))')
+  if [ "$got" = "$want" ]; then ok "a reload right after it: the agent knows tag $3 above $1, and no other"; else
+    bad "a reload right after it: the agent knows tag $3 above $1, and no other [$got, expected $want]"
+  fi
 }
 
 # Pinned hooks go on without the agent.
