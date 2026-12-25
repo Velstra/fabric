@@ -5574,7 +5574,8 @@ fn source_is_spoofed_v6(
         //
         // The helper finds no route from a link-local or a multicast address,
         // whatever the other one is. Neighbor Discovery sends to both from a
-        // global address, so the question is asked without a source then.
+        // global address, so the question is asked without a source then. Rules
+        // and routes that depend on our address have no say for these.
         let link_local = hdr[24] == 0xfe && hdr[25] & 0xc0 == 0x80;
         if !link_local && hdr[24] != 0xff {
             (*params).__bindgen_anon_3.ipv6_src = [

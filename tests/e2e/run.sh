@@ -1473,6 +1473,11 @@ sv_case() { # strict|loose interface
     settle
     assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$before" \
       "from $source to a multicast address: $before of 3 refused" exact
+    snap="$(snapshot "$LAST_LOG")"
+    nse sva ping -6 -c3 -i 0.2 -W1 -I "$source" "$(sv_link_local "$2")%va" >/dev/null 2>&1
+    settle
+    assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$before" \
+      "from $source to a link-local address: $before of 3 refused" exact
   done
   agent_stop
 }
@@ -1485,6 +1490,10 @@ sv_probe() { # interface
   nse svb ip -6 neigh replace fd40::1 lladdr "$mac" dev "$1" nud probe
   sleep 4
   nse svb ip -6 neigh show fd40::1 dev "$1" | grep -qE 'REACHABLE|STALE|DELAY'
+}
+
+sv_link_local() { # interface
+  nse svb ip -6 -o addr show dev "$1" scope link | awk '{ sub("/.*", "", $4); print $4; exit }'
 }
 
 sv_transfer() { # address
