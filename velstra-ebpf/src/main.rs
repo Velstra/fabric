@@ -5571,12 +5571,19 @@ fn source_is_spoofed_v6(
         (*params).ifindex = ifindex;
         // Swapped: the lookup's source is the packet's destination (offset 24)
         // and its destination is the packet's source (offset 8).
-        (*params).__bindgen_anon_3.ipv6_src = [
-            u32::from_ne_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
-            u32::from_ne_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]),
-            u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]),
-            u32::from_ne_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]),
-        ];
+        //
+        // The helper finds no route from a link-local or a multicast address,
+        // whatever the other one is. Neighbor Discovery sends to both from a
+        // global address, so the question is asked without a source then.
+        let link_local = hdr[24] == 0xfe && hdr[25] & 0xc0 == 0x80;
+        if !link_local && hdr[24] != 0xff {
+            (*params).__bindgen_anon_3.ipv6_src = [
+                u32::from_ne_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+                u32::from_ne_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]),
+                u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]),
+                u32::from_ne_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]),
+            ];
+        }
         (*params).__bindgen_anon_4.ipv6_dst = src;
     }
 

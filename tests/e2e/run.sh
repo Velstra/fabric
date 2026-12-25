@@ -1433,6 +1433,17 @@ sv_case() { # strict|loose interface
   [ "$1" = strict ] || other=0
   printf 'default_action = "pass"\nsource_validation = "%s"\n' "$1" >"$WORKDIR/sv.toml"
   agent_start svb -- --iface "$2" --config "$WORKDIR/sv.toml" || { bad "agent start"; return; }
+  # Neighbor Discovery speaks from a global address to a multicast or a
+  # link-local one.
+  settle
+  snap="$(snapshot "$LAST_LOG")"
+  nse sva ip -6 neigh flush dev va; nse svb ip -6 neigh flush dev "$2"
+  assert_cmd "the peer finds the address of the box" -- nse sva ping -6 -c1 -W3 -I fd40::1 fd40::2
+  nse svb ip -6 neigh flush dev "$2"
+  assert_cmd "the box finds the address of the peer" -- nse svb ping -6 -c1 -W3 fd40::1
+  assert_cmd "the peer answers a link-local address" -- sv_probe "$2"
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
   for target in 10.10.40.2 fd40::2; do
     settle
     snap="$(snapshot "$LAST_LOG")"
@@ -1455,7 +1466,25 @@ sv_case() { # strict|loose interface
     settle
     assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$before" "from $source: $before of 3 refused" exact
   done
+  for source in "fd41::9 $other" "2001:db8:bad::9 3"; do
+    before="${source#* }" source="${source% *}"
+    snap="$(snapshot "$LAST_LOG")"
+    nse sva ping -6 -c3 -i 0.2 -W1 -I "$source" ff02::1%va >/dev/null 2>&1
+    settle
+    assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$before" \
+      "from $source to a multicast address: $before of 3 refused" exact
+  done
   agent_stop
+}
+
+# The kernel checks a neighbour it knows with a question from its link-local
+# address, and the answer comes from the global one.
+sv_probe() { # interface
+  local mac
+  mac="$(nse sva cat /sys/class/net/va/address)"
+  nse svb ip -6 neigh replace fd40::1 lladdr "$mac" dev "$1" nud probe
+  sleep 4
+  nse svb ip -6 neigh show fd40::1 dev "$1" | grep -qE 'REACHABLE|STALE|DELAY'
 }
 
 sv_transfer() { # address

@@ -31,6 +31,10 @@
   mode.** The kernel hands a generic hook TCP segments it has merged. The route
   lookup for the source was given their length and answered that they exceed the
   MTU, and the agent dropped them as forged (`dropped_spoofed`).
+- **IPv6 Neighbor Discovery works with source validation.** Packets from a
+  global address to a multicast or link-local one were dropped as forged, so a
+  neighbour could not resolve the address of the box. Their source is now
+  checked like that of any other packet.
 - **TCP between Kubernetes pods.** Pods left the checksum of a packet to the
   network card, but on the way through the overlay nothing computes it, so
   transfers ran at a few Mbit/s. In controller mode `velstra-cni` now makes the
