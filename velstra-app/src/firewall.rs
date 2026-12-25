@@ -2290,15 +2290,21 @@ impl Firewall {
                 // became valid. Each atomic insertion is a conservative subset
                 // of the observed target, so existing readers need no drain.
                 // Do not touch epochs, NAT/flow state, or temporary grant timers.
-                let result = self.add_observed_local_addresses(&merged, &prepared, &additions);
-                if let Err(error) = result {
+                match self.add_observed_local_addresses(&merged, prepared, additions) {
+                    Ok(observed) => self.applied_host = observed,
                     // An insertion may have partly succeeded. Retain the old
-                    // snapshot and close the gate: the next closed full refresh
-                    // removes any partial keys before reopening traffic.
-                    self.block_host_refresh(&error);
-                    return;
+                    // snapshot and close the gate: a closed full refresh removes
+                    // any partial keys before reopening traffic. It comes at once,
+                    // because until then the whole node is stopped.
+                    Err(error) => {
+                        self.block_host_refresh(&error);
+                        let refreshed = prepare_host_config(&merged)
+                            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
+                        if let Err(error) = refreshed {
+                            warn!("refreshing live interface inventory failed: {error:#}");
+                        }
+                    }
                 }
-                self.applied_host = prepared;
                 self.activate_held_links(false);
                 return;
             }
@@ -2324,35 +2330,55 @@ impl Firewall {
         self.activate_held_links(false);
     }
 
+    /// Add `additions`, which `prepared` has over the snapshot in force, while
+    /// traffic flows. Returns the snapshot that the maps match then: addresses
+    /// often come in groups, and more of them may have come meanwhile.
     fn add_observed_local_addresses(
         &mut self,
         cfg: &RuntimeConfig,
-        prepared: &PreparedHostConfig,
-        additions: &BTreeSet<[u8; 8]>,
-    ) -> Result<()> {
+        mut prepared: PreparedHostConfig,
+        mut additions: BTreeSet<[u8; 8]>,
+    ) -> Result<PreparedHostConfig> {
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "additive address refresh requires a ready configuration"
         );
-        {
-            let _timing = timing::Span::start(timing::Phase::LocalAddressInsert);
-            let mut map: HashMap<_, [u8; 8], u8> = HashMap::try_from(
-                self.ebpf
-                    .map_mut("LOCAL_EGRESS_ADDRS")
-                    .ok_or_else(|| anyhow!("LOCAL_EGRESS_ADDRS map missing"))?,
-            )?;
-            for key in additions {
-                map.insert(key, 1, 0)
-                    .context("adding observed local IPv4 address")?;
+        let mut tries = 1;
+        loop {
+            self.insert_local_addresses(&additions)?;
+            // Check every prepared host field, including observed overlay MACs,
+            // before acknowledging the snapshot. Never accept stale observations.
+            let observed = {
+                let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
+                prepare_host_config(cfg)?
+            };
+            if observed == prepared {
+                return Ok(prepared);
             }
+            additions = local_address_additions(&prepared, &observed)
+                .context("host inventory changed during additive local-address refresh")?;
+            log::info!("the host got more addresses while its addresses were added");
+            // The maps grant less than the host has, never more, so the rest can
+            // wait for the next look at the host.
+            if tries == REWRITE_TRIES {
+                return Ok(prepared);
+            }
+            tries += 1;
+            prepared = observed;
         }
-        // Check every prepared host field, including observed overlay MACs,
-        // before acknowledging the snapshot. Never accept stale observations.
-        let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
-        anyhow::ensure!(
-            prepare_host_config(cfg)? == *prepared,
-            "host inventory changed during additive local-address refresh"
-        );
+    }
+
+    fn insert_local_addresses(&mut self, additions: &BTreeSet<[u8; 8]>) -> Result<()> {
+        let _timing = timing::Span::start(timing::Phase::LocalAddressInsert);
+        let mut map: HashMap<_, [u8; 8], u8> = HashMap::try_from(
+            self.ebpf
+                .map_mut("LOCAL_EGRESS_ADDRS")
+                .ok_or_else(|| anyhow!("LOCAL_EGRESS_ADDRS map missing"))?,
+        )?;
+        for key in additions {
+            map.insert(key, 1, 0)
+                .context("adding observed local IPv4 address")?;
+        }
         Ok(())
     }
 

@@ -478,6 +478,48 @@ address_meanwhile() {
   fi
   quiet q0
 }
+# The same for addresses that a network of the interface covers. The agent adds
+# them without stopping the node, and that must hold if more of them come while it
+# does so, as when a pair of routers changes roles.
+more_addresses() {
+  section "new port — more addresses while the agent adds some"
+  local round n seen hit silence
+  guest j0
+  configure "j0:8"
+  wait_for 20 rules_for j0 || { bad "the port never gets its rules"; quiet j0; return; }
+  nse node ip addr add 10.50.0.1/16 dev tap-j0
+  sleep 5
+  hit=$(grep -c 'while its addresses were added' "$LAST_LOG")
+  listen
+  sleep 1
+  for round in $(seq 1 8); do
+    [ "$(grep -c 'while its addresses were added' "$LAST_LOG")" -lt $((hit + 2)) ] || break
+    # This one it writes its maps for, which tells when it looks at the host.
+    seen=$(grep -c 'full rewrite (host addresses' "$LAST_LOG")
+    nse node ip addr add "10.51.0.$round/32" dev tap-j0
+    until [ "$(grep -c 'full rewrite (host addresses' "$LAST_LOG")" -gt "$seen" ]; do sleep 0.01; done
+    sleep 1.92
+    python3 -c '
+import sys, time
+for n in range(1, 101):
+    print(f"addr add 10.50.{sys.argv[1]}.{n}/16 dev tap-j0", flush=True)
+    time.sleep(0.001)
+' "$round" | nse node ip -batch -
+    sleep 3
+  done
+  listened
+  hit=$(($(grep -c 'while its addresses were added' "$LAST_LOG") - hit))
+  silence=$(silence_of j0)
+  if [ "${silence:-99999}" -gt 1000 ]; then
+    bad "a guest that runs is stopped for ${silence:-ever} ms"
+    updates
+  elif [ "$hit" -lt 1 ]; then
+    bad "the agent was never hit, so nothing here proves anything"
+  else
+    ok "a guest that runs is never stopped for more than $silence ms, the agent was hit $hit times"
+  fi
+  quiet j0
+}
 another_address() { echo "addr add 10.7.${NUMBER[q0]}.$((99 + $1))/32 dev tap-q0"; }
 
 # A guest that stops during an update takes its device along. The update goes on
@@ -771,6 +813,7 @@ main() {
   many_missing
   in_a_row
   address_meanwhile
+  more_addresses
   removed_meanwhile
   during_an_update
   occupied
