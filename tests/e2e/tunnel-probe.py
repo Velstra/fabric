@@ -2,13 +2,13 @@
 """Frames no ordinary socket sends, for `overlay_port_rules` in run.sh.
 
     tunnel-probe.py send DEV SMAC DMAC NAME,NAME   on the far side of the tunnel
-    tunnel-probe.py listen DEV SECONDS             prints the names that arrive
+    tunnel-probe.py listen DEV                     prints the names that arrive until SIGTERM
 """
 import re
+import signal
 import socket
 import struct
 import sys
-import time
 
 S4, D4 = "192.168.100.2", "192.168.100.1"
 S6, D6 = "fd00:100::2", "fd00:100::1"
@@ -83,8 +83,9 @@ def main():
         return
     raw.settimeout(0.2)
     print("ready", file=sys.stderr, flush=True)
-    seen, end = [], time.time() + float(sys.argv[3])
-    while time.time() < end:
+    seen, running = [], [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    while running:
         try:
             data, sender = raw.recvfrom(4096)
         except TimeoutError:

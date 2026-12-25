@@ -538,10 +538,12 @@ ping_answered() { # ns host
 # reached the tenant's port in SEEN.
 through_tunnel() { # name,name
   local listener _
-  nse orc python3 -B tunnel-probe.py listen tap0c 2 >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
+  ip netns exec orc python3 -B tunnel-probe.py listen tap0c >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
   listener=$!
   for _ in $(seq 100); do grep -q ready "$WORKDIR/seen.err" && break; sleep 0.05; done
   nse oru python3 -B tunnel-probe.py send vx0 "$peer_mac" "$vmac" "$1"
+  sleep 1 # for what is on its way, however long the sender took to start
+  kill -TERM "$listener"
   wait "$listener"
   SEEN=" $(cat "$WORKDIR/seen") "
 }
