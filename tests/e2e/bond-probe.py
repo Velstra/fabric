@@ -18,6 +18,7 @@
 
 import ctypes
 import json
+import multiprocessing
 import platform
 import socket
 import sys
@@ -165,6 +166,46 @@ def hook(path, interface):
     print(answer.pop("xdp"), *answer)
 
 
+def both(there, here, address, port, seconds, flows):
+    # Both ends of every flow send as fast as they can, from processes of their own,
+    # so that several CPUs work on the same connection. How many answers arrived.
+    end = time.monotonic() + float(seconds)
+
+    def send(sock):
+        while time.monotonic() < end:
+            for _ in range(100):
+                try:
+                    sock.send(b"x")
+                except OSError:
+                    pass
+
+    def receive(sock, result):
+        sock.settimeout(0.05)
+        while time.monotonic() < end:
+            try:
+                sock.recv(16)
+                result.value += 1
+            except OSError:
+                pass
+
+    workers, results = [], []
+    for number in range(int(flows)):
+        server = bound(here, address, int(port) + number, socket.SOCK_DGRAM)
+        sock = client(there, address, socket.SOCK_DGRAM)
+        sock.connect((address, int(port) + number))
+        sock.send(b"x")
+        server.settimeout(5)
+        server.connect(server.recvfrom(16)[1])
+        results.append(multiprocessing.Value("Q", 0))
+        for what in ((send, sock), (send, server), (receive, sock, results[-1])):
+            workers.append(multiprocessing.Process(target=what[0], args=what[1:]))
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    print(sum(result.value for result in results))
+
+
 def hold(*pins):
     libc = ctypes.CDLL(None, use_errno=True)
     number = {"x86_64": 321, "aarch64": 280}[platform.machine()]
@@ -183,6 +224,7 @@ def hold(*pins):
     "udp": udp,
     "tcp": tcp,
     "stream": stream,
+    "both": both,
     "hook": hook,
     "hold": hold,
     "query": lambda *words: print(query(*words), end=""),

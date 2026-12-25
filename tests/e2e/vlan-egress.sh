@@ -37,6 +37,31 @@ scenario_vlan_egress() {
   vlan_forged
 }
 
+# Two CPUs that handle a connection at once, one for each direction, must not
+# confuse who opened it: the answers to what left the zone would be refused.
+scenario_both_ways() {
+  local arrived refused
+  section "Both ends of a connection send at once"
+  if ! have python3 || ! have ethtool; then skip "python3 or ethtool missing; skipping"; return; fi
+  vlan_topology vp0 off
+  vlan_config false vp0
+  if vlan_agent --xdp-mode=native vp0 vi0; then
+    arrived="$(python3 -B bond-probe.py both vfw vup 10.73.1.2 9100 30 4)"
+    settle 7
+    refused="$(counter "$LAST_LOG" dropped_default)"
+    # Not none: a packet can meet an entry that is just being replaced.
+    if [ "${arrived:-0}" -gt 10000 ] && [ "$refused" -lt 1000 ]; then
+      ok "the answers are let in"
+    else
+      bad "the answers are let in [$arrived arrived, $refused refused]"
+    fi
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  vlan_gone
+}
+
 vlan_bonds() { ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0; }
 
 vlan_topology() { # link, tag offload

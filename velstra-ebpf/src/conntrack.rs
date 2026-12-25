@@ -441,8 +441,12 @@ pub(super) fn ct_wanted(key: &FirewallKey, port: u32) -> bool {
 
 #[inline(always)]
 fn classify(key: &FirewallKey, control: u8, egress: u32) -> u8 {
-    let state = unsafe { FW_FLOWS.get(key) };
-    let Some(state) = state.filter(|state| egress != 0 || !state.initiator_unjudged()) else {
+    let mut state = unsafe { FW_FLOWS.get(key) };
+    if egress == 0 && state.is_some_and(|state| state.initiator_unjudged()) {
+        // Not on the word of an element that is being reused, see `copy_entry`.
+        state = unsafe { FW_FLOWS.get(key) }.filter(|state| !state.initiator_unjudged());
+    }
+    let Some(state) = state else {
         // DP-37: scans and malformed flag combinations never belong to a
         // connection. Port zero marks a non-first fragment (no TCP header).
         if key.proto == ip_proto::TCP
@@ -586,6 +590,73 @@ pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8, port: u32) -> StatePu
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Missing,
+    Whole,
+    Mixed,
+}
+
+/// Copy the entry of the scratch slot's key to its state.
+///
+/// An update puts a new element into the map and frees the old one, and the next
+/// update may reuse that at once, for the other direction of the same connection
+/// for example. A copy made meanwhile is a mixture, and publishing it would make
+/// the responder the initiator for good. So what the entry says must still be the
+/// same when it is looked up again. The time is not enough: both directions of a
+/// connection are written with the same one.
+#[inline(always)]
+unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
+    for _ in 0..2 {
+        unsafe {
+            let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            // Keep this fixed-size map-to-scratch copy as scalar stores. The
+            // aggregate assignment becomes an overlap-checking byte loop with
+            // some BPF backends, multiplying verifier paths in this caller.
+            let state = &raw mut (*scratch).state;
+            core::ptr::write_volatile(&raw mut (*state).last_seen_ns, old.last_seen_ns);
+            core::ptr::write_volatile(&raw mut (*state).age_ns, old.age_ns);
+            core::ptr::write_volatile(&raw mut (*state).phase, old.phase);
+            core::ptr::write_volatile(&raw mut (*state).reply, old.reply);
+            core::ptr::write_volatile(&raw mut (*state).acks[0], old.acks[0]);
+            core::ptr::write_volatile(&raw mut (*state).acks[1], old.acks[1]);
+            core::ptr::write_volatile(&raw mut (*state).windows[0], old.windows[0]);
+            core::ptr::write_volatile(&raw mut (*state).windows[1], old.windows[1]);
+            core::ptr::write_volatile(&raw mut (*state).track, old.track);
+            let Some(now) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            if core::ptr::read_volatile(&raw const now.last_seen_ns)
+                == core::ptr::read_volatile(&raw const (*state).last_seen_ns)
+                && core::ptr::read_volatile(&raw const now.reply)
+                    == core::ptr::read_volatile(&raw const (*state).reply)
+                && core::ptr::read_volatile(&raw const now.track)
+                    == core::ptr::read_volatile(&raw const (*state).track)
+            {
+                return Copied::Whole;
+            }
+        }
+    }
+    Copied::Mixed
+}
+
+/// `track` of the other direction's entry, zero if it has none. `None` if another
+/// CPU is writing it, see [`copy_entry`].
+#[inline(always)]
+unsafe fn reverse_track(scratch: *mut Scratch) -> Option<u32> {
+    let read = || unsafe {
+        FW_FLOWS
+            .get(&(*scratch).reverse)
+            .map_or(FirewallState::receiver_track(0), |state| {
+                core::ptr::read_volatile(&raw const state.track)
+            })
+    };
+    let track = read();
+    (track == read()).then_some(track)
+}
+
 #[inline(always)]
 unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> StatePublication {
     // The callers own this CPU's scratch slot and initialize its key first.
@@ -596,21 +667,12 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let phase = if let Some(old) = FW_FLOWS.get(&(*scratch).key) {
-            // Keep this fixed-size map-to-scratch copy as scalar stores. The
-            // aggregate assignment becomes an overlap-checking byte loop with
-            // some BPF backends, multiplying verifier paths in this caller.
-            // Volatile stores constrain code generation, not synchronization:
-            // this is still the same non-atomic snapshot of the four fields.
-            core::ptr::write_volatile(&raw mut (*scratch).state.last_seen_ns, old.last_seen_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.age_ns, old.age_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.phase, old.phase);
-            core::ptr::write_volatile(&raw mut (*scratch).state.reply, old.reply);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[0], old.acks[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[1], old.acks[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[0], old.windows[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[1], old.windows[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.track, old.track);
+        let copied = copy_entry(scratch);
+        if copied == Copied::Mixed {
+            // Another CPU has just written this connection, twice in a row.
+            return StatePublication::NoChange;
+        }
+        let phase = if copied == Copied::Whole {
             if !(*scratch).state.expired(proto, now, timeouts()) {
                 (*scratch).state.next_phase(proto, control)
             } else {
@@ -657,9 +719,9 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
         } else if opened {
             FirewallState::receiver_track(0)
         } else {
-            match FW_FLOWS.get(&(*scratch).reverse) {
-                Some(reverse) => reverse.track,
-                None => FirewallState::receiver_track(0),
+            match reverse_track(scratch) {
+                Some(track) => track,
+                None => return StatePublication::NoChange,
             }
         };
         (*scratch).reverse_state.track =
