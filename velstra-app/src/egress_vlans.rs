@@ -22,6 +22,9 @@ pub const MAP: &str = "EGRESS_VLANS";
 
 type Table = BTreeMap<[u32; 2], u32>;
 
+/// The mark of a hook has 16 bits.
+const LAST_MARK: u32 = u16::MAX as u32;
+
 /// Write down the VLANs among `hooked`, which have their hooks already: until
 /// then the interface below judges what leaves over them.
 ///
@@ -44,13 +47,14 @@ pub fn write(ebpf: &mut Ebpf, hooked: &[String], devices: &Shared) -> Result<()>
             continue;
         }
         let known = numbers(name).and_then(|(index, below)| {
-            let untold = lock(devices).misses_tags(below);
+            let untold = crate::xdp_devices::misses_tags(devices, below);
             known(&written, index, below, untold)
         });
         let Some(vlan) = known.map_or_else(|| vlan(name), |known| Ok(Some(known)))? else {
             continue;
         };
-        misses_tags.insert(vlan.below, lock(devices).misses_tags(vlan.below));
+        let untold = crate::xdp_devices::misses_tags(devices, vlan.below);
+        misses_tags.insert(vlan.below, untold);
         vlans.push(vlan);
     }
     let untold = misses_tags.iter().filter(|(_, missed)| **missed);
@@ -85,6 +89,14 @@ fn numbers(name: &str) -> Option<(u32, u32)> {
 /// A VLAN as it is written down. Its tag and the interface below never change.
 /// Nobody compares the tag if the interface below is not told of the VLAN.
 fn known(written: &Table, index: u32, below: u32, untold: bool) -> Option<Vlan> {
+    if index > LAST_MARK {
+        // Left out by [`table`], whatever its tag is.
+        return Some(Vlan {
+            index,
+            below,
+            tag: 0,
+        });
+    }
     let tag = *written.get(&[index, 0])?;
     (untold || written.get(&[below, index]) == Some(&tag)).then_some(Vlan { index, below, tag })
 }
@@ -97,8 +109,7 @@ fn table(vlans: &[Vlan], untold: &BTreeSet<u32>, room: usize) -> (Table, usize) 
     let mut table = BTreeMap::new();
     let mut left_out = 0;
     for (index, below, tag) in vlans {
-        // The mark of a hook has 16 bits.
-        if index > u32::from(u16::MAX) || table.len() + 2 > room {
+        if index > LAST_MARK || table.len() + 2 > room {
             left_out += 1;
             continue;
         }
@@ -167,6 +178,10 @@ mod tests {
         assert_eq!((with, left_out), (table(&[on_eth0(5)], &NONE, 8).0, 1));
         assert_eq!(table(&[on_eth0(65535)], &NONE, 8).1, 0);
         assert_eq!(table(&[on_eth0(65536)], &NONE, 8), (BTreeMap::new(), 1));
+        // Nobody has to ask for its tag.
+        let none = BTreeMap::new();
+        assert_eq!(known(&none, 65535, 2, false), None);
+        assert!(known(&none, 65536, 2, false).is_some());
     }
 
     #[test]

@@ -2038,7 +2038,7 @@ impl Firewall {
     }
 
     fn sync_vlan_tags(&mut self) {
-        if !crate::xdp_devices::lock(&self.xdp_devices).tags_changed() {
+        if !crate::xdp_devices::tags_changed(&self.xdp_devices) {
             return;
         }
         let desired = self.applied.clone();

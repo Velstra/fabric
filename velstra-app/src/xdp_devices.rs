@@ -57,14 +57,14 @@ pub struct XdpDevices {
     map: HashMap<MapData, u32, u32>,
     hooked: BTreeMap<String, (Hook, Seen)>,
     written: Table,
-    /// Something changed since [`Self::warn_about_tags`] looked.
+    /// Something changed since [`warn_about_tags`] looked.
     tags_due: bool,
-    /// What [`Self::warn_about_tags`] has said already, with the interface.
+    /// What [`warn_about_tags`] has said already, with the interface.
     warned: BTreeSet<(String, String)>,
     /// Whether the program misses the tags of VLANs above an interface, as last
     /// looked at. Asking the driver waits for changes of interfaces.
     misses_tags: BTreeMap<String, bool>,
-    /// The answers of [`Self::misses_tags`] that `egress_vlans.rs` has acted on.
+    /// The answers of [`misses_tags`] that `egress_vlans.rs` has acted on.
     acted_on: BTreeMap<u32, bool>,
     /// Interfaces on which the program has seen a tag since the last look.
     tags_seen: HashMap<MapData, u32, u32>,
@@ -153,21 +153,28 @@ impl XdpDevices {
         self.write()
     }
 
-    /// Whether the program runs on the interface with this index but cannot tell
-    /// the frames of a VLAN above from its own.
-    pub fn misses_tags(&mut self, interface: u32) -> bool {
+    /// What is known without asking the driver, or whom to ask.
+    fn known_to_miss(&self, interface: u32) -> Result<bool, (String, Hook)> {
+        if self.beside.contains(&interface) {
+            return Ok(true);
+        }
         let Some((name, (hook, _))) = self
             .hooked
             .iter()
             .find(|(_, (_, seen))| seen.index == Some(interface))
         else {
-            return false;
+            return Ok(false);
         };
-        let by_the_driver = *self
-            .misses_tags
-            .entry(name.clone())
-            .or_insert_with(|| !missed_tags(name, *hook).is_empty());
-        by_the_driver || self.beside.contains(&interface)
+        (self.misses_tags.get(name).copied()).ok_or_else(|| (name.clone(), *hook))
+    }
+
+    /// Keep an answer, unless the interface was hooked anew while the driver was
+    /// asked.
+    fn remember(&mut self, name: &str, hook: Hook, index: Option<u32>, missed: bool) {
+        if matches!(self.hooked.get(name), Some((now, seen)) if *now == hook && seen.index == index)
+        {
+            self.misses_tags.insert(name.to_owned(), missed);
+        }
     }
 
     /// Learn from what arrived since the last look where the tags are. No driver
@@ -212,14 +219,6 @@ impl XdpDevices {
 
     pub fn acted_on(&mut self, answers: BTreeMap<u32, bool>) {
         self.acted_on = answers;
-    }
-
-    /// Whether an answer that was acted on is another one now.
-    pub fn tags_changed(&mut self) -> bool {
-        let before = self.acted_on.clone();
-        before
-            .into_iter()
-            .any(|(interface, missed)| self.misses_tags(interface) != missed)
     }
 
     /// Only the interfaces that `is_hooked` says are left.
@@ -300,35 +299,88 @@ impl XdpDevices {
         }
         result
     }
+}
 
-    /// The program tells the frames of a VLAN from those of the interface below
-    /// it by the tag, so the tag has to be in the frame. If it is not, the policy
-    /// of the interface judges the frame first, and what the program forwards for
-    /// it never gets to the VLAN.
-    fn warn_about_tags(&mut self) {
-        let mut found = BTreeSet::new();
-        let mut looked = BTreeMap::new();
-        for (name, (hook, seen)) in &self.hooked {
-            if *hook == Hook::Trying || !carries_vlans(name) {
+/// Whether the program runs on the interface with this index but cannot tell the
+/// frames of a VLAN above from its own. Asking the driver waits for changes of
+/// interfaces, so nobody else has to wait for the answer.
+pub fn misses_tags(devices: &Shared, interface: u32) -> bool {
+    let known = lock(devices).known_to_miss(interface);
+    let (name, hook) = match known {
+        Ok(known) => return known,
+        Err(ask) => ask,
+    };
+    match missed_tags(&name, hook) {
+        Ok(texts) => {
+            let missed = !texts.is_empty();
+            lock(devices).remember(&name, hook, Some(interface), missed);
+            missed
+        }
+        // Asked again the next time. Until then the last answer holds.
+        Err(error) => {
+            log::debug!("asking {name} about VLAN tags: {error:#}");
+            (lock(devices).acted_on.get(&interface)).is_some_and(|missed| *missed)
+        }
+    }
+}
+
+/// Whether an answer that was acted on is another one now.
+pub fn tags_changed(devices: &Shared) -> bool {
+    let before = lock(devices).acted_on.clone();
+    before
+        .into_iter()
+        .any(|(interface, missed)| misses_tags(devices, interface) != missed)
+}
+
+/// The program tells the frames of a VLAN from those of the interface below it by
+/// the tag, so the tag has to be in the frame. If it is not, the policy of the
+/// interface judges the frame first, and what the program forwards for it never
+/// gets to the VLAN.
+fn warn_about_tags(devices: &Shared) {
+    let hooked = {
+        let mut devices = lock(devices);
+        if !std::mem::take(&mut devices.tags_due) {
+            return;
+        }
+        devices.hooked.clone()
+    };
+    let asked = hooked
+        .into_iter()
+        .filter(|(name, (hook, _))| *hook != Hook::Trying && carries_vlans(name));
+    let answers: Vec<_> = asked
+        .map(|(name, (hook, seen))| {
+            let texts = missed_tags(&name, hook);
+            (name, hook, seen.index, texts)
+        })
+        .collect();
+
+    let mut devices = lock(devices);
+    let mut found = BTreeSet::new();
+    devices.misses_tags.clear();
+    for (name, hook, index, texts) in answers {
+        let mut texts = match texts {
+            Ok(texts) => texts,
+            Err(error) => {
+                log::debug!("asking {name} about VLAN tags: {error:#}");
+                devices.tags_due = true;
+                let said = devices.warned.iter().filter(|(of, _)| *of == name);
+                found.extend(said.cloned());
                 continue;
             }
-            let mut texts = missed_tags(name, *hook);
-            looked.insert(name.clone(), !texts.is_empty());
-            if texts.is_empty() && seen.index.is_some_and(|index| self.beside.contains(&index)) {
-                texts.push(format!(
-                    "{name} receives VLAN tags beside the frames; if it is a veth, turn \
-                     tx-vlan-offload off at its peer"
-                ));
-            }
-            found.extend(texts.into_iter().map(|text| (name.clone(), text)));
+        };
+        devices.remember(&name, hook, index, !texts.is_empty());
+        if texts.is_empty() && index.is_some_and(|index| devices.beside.contains(&index)) {
+            texts.push(format!(
+                "{name} receives VLAN tags beside the frames; if it is a veth, turn \
+                 tx-vlan-offload off at its peer"
+            ));
         }
-        for (_, problem) in found.difference(&self.warned) {
-            warn!("{problem}: the policy below a VLAN judges its frames before that of the VLAN");
-        }
-        self.warned = found;
-        self.misses_tags = looked;
-        self.tags_due = false;
+        found.extend(texts.into_iter().map(|text| (name.clone(), text)));
     }
+    for (_, problem) in found.difference(&devices.warned) {
+        warn!("{problem}: the policy below a VLAN judges its frames before that of the VLAN");
+    }
+    devices.warned = found;
 }
 
 /// Every hooked interface stands for itself, and the members of a natively
@@ -402,35 +454,33 @@ fn members(iface: &str) -> Result<BTreeSet<String>> {
 }
 
 /// Why the program on `iface` does not see the tags of the VLANs above it.
-fn missed_tags(iface: &str, hook: Hook) -> Vec<String> {
+fn missed_tags(iface: &str, hook: Hook) -> Result<Vec<String>> {
     // The kernel takes out the tag of this VLAN only, and that of one above later.
-    if is_vlan(iface).unwrap_or(false) {
-        return Vec::new();
+    if is_vlan(iface)? {
+        return Ok(Vec::new());
     }
-    let below = members(iface).unwrap_or_default();
-    if below.is_empty() {
-        return strips_tags(iface)
-            .then(|| {
-                format!("{iface} takes VLAN tags out of received frames; turn rx-vlan-offload off")
-            })
-            .into_iter()
-            .collect();
-    }
-    if hook == Hook::Generic {
-        return vec![format!(
+    let below = members(iface)?;
+    if hook == Hook::Generic && !below.is_empty() {
+        return Ok(vec![format!(
             "{iface} runs in generic XDP mode, in which the program sees no VLAN tags"
-        )];
+        )]);
     }
-    below
-        .iter()
-        .filter(|member| strips_tags(member))
-        .map(|member| {
-            format!(
+    let mut texts = Vec::new();
+    // A bond always says yes, but its members decide. Netvsc receives by itself too.
+    if !is_a(&std::path::Path::new("/sys/class/net").join(iface), "bond")? && strips_tags(iface)? {
+        texts.push(format!(
+            "{iface} takes VLAN tags out of received frames; turn rx-vlan-offload off"
+        ));
+    }
+    for member in &below {
+        if strips_tags(member)? {
+            texts.push(format!(
                 "{member} below {iface} takes VLAN tags out of received frames; turn \
                  rx-vlan-offload off"
-            )
-        })
-        .collect()
+            ));
+        }
+    }
+    Ok(texts)
 }
 
 fn carries_vlans(iface: &str) -> bool {
@@ -471,13 +521,19 @@ pub fn is_vlan(iface: &str) -> io::Result<bool> {
 }
 
 fn says_vlan(device: &std::path::Path) -> io::Result<bool> {
-    let uevent = std::fs::read_to_string(device.join("uevent"))?;
-    Ok(uevent.lines().any(|line| line == "DEVTYPE=vlan"))
+    is_a(device, "vlan")
 }
 
-/// Whether the device takes the VLAN tag out of what it receives. False if it
-/// does not say.
-fn strips_tags(iface: &str) -> bool {
+fn is_a(device: &std::path::Path, kind: &str) -> io::Result<bool> {
+    let uevent = std::fs::read_to_string(device.join("uevent"))?;
+    Ok(uevent
+        .lines()
+        .any(|line| line.strip_prefix("DEVTYPE=") == Some(kind)))
+}
+
+/// Whether the device takes the VLAN tag out of what it receives. False if its
+/// driver cannot say it.
+fn strips_tags(iface: &str) -> io::Result<bool> {
     const ETHTOOL_GFLAGS: u32 = 0x25;
     const ETH_FLAG_RXVLAN: u32 = 1 << 8;
 
@@ -488,12 +544,12 @@ fn strips_tags(iface: &str) -> bool {
     }
 
     if iface.len() >= libc::IFNAMSIZ {
-        return false;
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     // SAFETY: socket takes no pointers; the descriptor is owned once.
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
-        return false;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: raw is a newly created descriptor nobody else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -510,7 +566,14 @@ fn strips_tags(iface: &str) -> bool {
     // SAFETY: the request and the value it points to outlive the call.
     let answer =
         unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &raw mut request) };
-    answer == 0 && value.data & ETH_FLAG_RXVLAN != 0
+    if answer == 0 {
+        return Ok(value.data & ETH_FLAG_RXVLAN != 0);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 /// Follow the members of the bonds from now on.
@@ -539,10 +602,7 @@ pub fn follow(devices: &Shared) -> Result<()> {
                     problem = now;
                 }
                 if looked_at_tags.elapsed() >= INTERVAL {
-                    let mut devices = lock(&devices);
-                    if devices.tags_due {
-                        devices.warn_about_tags();
-                    }
+                    warn_about_tags(&devices);
                     looked_at_tags = Instant::now();
                 }
                 drop(devices);
@@ -713,6 +773,16 @@ mod tests {
             &before,
             &of(&[("upper_eth0.20", 7), ("upper_eth0.30", 6)])
         ));
+    }
+
+    /// Otherwise an answer that was not given would be kept as one.
+    #[test]
+    fn what_cannot_be_asked_is_no_answer() {
+        assert!(!strips_tags("lo").unwrap());
+        assert!(strips_tags("velstra-none").is_err());
+        assert!(strips_tags("velstra-too-long-a-name").is_err());
+        assert!(missed_tags("lo", Hook::Generic).unwrap().is_empty());
+        assert!(missed_tags("velstra-none", Hook::Native).is_err());
     }
 
     #[test]
