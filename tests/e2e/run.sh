@@ -819,7 +819,7 @@ late_link() { # the link to hl2, with everything it needs to carry traffic
 # agent left no state behind. The other two also need the mark that a connection
 # was opened by a packet on its way out.
 late_ingress() { # start|late|reload
-  local when=$1 pids=() family before now i hooks=1
+  local when=$1 pids=() family before now i
   case "$when" in
     start) section "A link that gets its hooks late: at the agent's start" ;;
     late) section "A link that gets its hooks late: it comes up after the agent" ;;
@@ -870,7 +870,8 @@ late_ingress() { # start|late|reload
     reload)
       sleep 1
       # First an update that adds the link and fails half way: more port forwards
-      # than the kernel table holds. The link is then what it was before.
+      # than the kernel table holds. The link is not hooked before its rules are
+      # there, so it stays what it was.
       local reply
       {
         cat "$WORKDIR/hl-both.toml"
@@ -882,18 +883,17 @@ late_ingress() { # start|late|reload
       if [ "$reply" != ok ]; then ok "an update that does not fit is refused [$reply]"; else
         bad "an update that does not fit is refused [reply: $reply]"
       fi
-      assert_cmd "it had added the link" -- late_hooked 1
+      assert_fail "it has never hooked the link" -- late_hooked 1
       assert_fail "the link has no hook after it" -- hooked wan2
       assert_cmd "the other link still has its hook" -- hooked wan1
       sleep 3 # the gate opens again with the next look at the host's interfaces
       before="$(late_seen v4-5000)"
       sleep 1
       assert_grew "the link carries traffic as before" "$(late_seen v4-5000)" "${before:-0}" 50
-      hooks=2 # the refused update has logged it once
       cp "$WORKDIR/hl-both.toml" "$WORKDIR/hl.toml"
       reply="$(query reload)"
       if [ "$reply" = ok ]; then ok "reload applied"; else bad "reload [reply: $reply]"; fi
-      if late_hooked $hooks; then
+      if late_hooked 1; then
         ok "the reload does not return before the link has its hooks"
       else
         bad "the reload does not return before the link has its hooks"
@@ -901,18 +901,10 @@ late_ingress() { # start|late|reload
       ;;
   esac
   for i in $(seq 50); do
-    late_hooked $hooks && break
+    late_hooked 1 && break
     sleep 0.1
   done
-  assert_cmd "the link has its hooks" -- late_hooked $hooks
-  if [ "$when" = start ]; then
-    if awk '/attached config interface wan2/ { exit seen } /attached egress firewall/ { seen = 1 }' \
-      "$LAST_LOG"; then
-      ok "every ingress hook is there before the first egress hook"
-    else
-      bad "every ingress hook is there before the first egress hook"
-    fi
-  fi
+  assert_cmd "the link has its hooks" -- late_hooked 1
   ip netns exec hl2 python3 -B "$WORKDIR/hl-send.py" 5002 >/dev/null 2>&1 &
   pids+=($!)
   _AGENTS+=($!)
@@ -1063,7 +1055,7 @@ still_open() { # label name...
 }
 
 running_connections() { # routed|nat
-  local nat=$1 flows=() all rest pid i version got pin="$WORKDIR/bpf/velstra/links/egress-wan2" a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
+  local nat=$1 flows=() all rest pid i version got crowd a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
   section "Connections that are open while the hooks change: $nat"
   ns_add hlr; ns_add hl1; ns_add hl2
   nse hlr sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
@@ -1102,20 +1094,27 @@ running_connections() { # routed|nat
   # shellcheck disable=SC2086
   still_open "after a restart" $all
 
-  # The egress hook of the new link cannot be pinned, so the update fails after its
-  # ingress hook is there.
-  mkdir "$pin"
+  # The new link has no place left for an egress hook, so the update fails before
+  # any rule is written, and nothing gets a hook.
+  nse hlr tc qdisc add dev wan2 clsact
+  nse hlr tc filter add dev wan2 egress prio 1 protocol ip matchall action pass
+  ip netns exec hlr python3 -B probe.py crowd wan2 >"$WORKDIR/crowd" &
+  crowd=$!
+  _AGENTS+=("$crowd")
+  for i in $(seq 50); do [ -s "$WORKDIR/crowd" ] && break; sleep 0.1; done
   running_config "$nat" both >"$WORKDIR/rc.toml"
   i="$(query reload)"
   if [ "$i" != ok ]; then ok "an update that cannot hook the egress side is refused"; else
     bad "an update that cannot hook the egress side is refused [reply: $i]"
   fi
-  assert_cmd "it had hooked the ingress side" -- grep -q "attached config interface wan2" "$LAST_LOG"
+  assert_fail "it has never hooked the ingress side" -- grep -q "attached config interface wan2" "$LAST_LOG"
   assert_fail "the link has no hook after it" -- hooked wan2
   assert_cmd "the other link still has its hook" -- hooked wan1
   # shellcheck disable=SC2086
   still_open "after the refused update" $all
-  rmdir "$pin"
+  kill "$crowd"
+  wait "$crowd" 2>/dev/null
+  nse hlr tc filter del dev wan2 egress prio 1
   if [ "$nat" = routed ]; then
     got="$(running_marks 7001)"
     if [[ "$got" == [1-9]*/* ]]; then ok "no rule has judged the connections to 7001 yet"; else
