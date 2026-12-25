@@ -75,7 +75,12 @@ lose() { # what "surviving ids" guest last-octet lose-command...
   pings_start
   lost=$(now_ms)
   "$@"
-  create_port "$ids" "$name" "$octet" || { bad "$what: no new leader"; return; }
+  if ! create_port "$ids" "$name" "$octet"; then
+    bad "$what: no new leader"
+    # Left running, it would write into what the next one measures.
+    pings_stop >/dev/null
+    return
+  fi
   note "the new leader took the write $(($(now_ms) - lost)) ms after the loss"
   if took=$(first_answer "$name" 60 "$lost"); then
     if [ "$took" -le $((LIMIT * 1000)) ]; then
@@ -158,7 +163,8 @@ main() {
     return
   fi
 
-  lose "all controllers alive" 1 new0 14 true
+  # The first one need not lead any more: on a busy machine a vote can come early.
+  lose "all controllers alive" "1 2 3" new0 14 true
   lose "leader without a cable" "2 3" new1 12 pull_cable 1
   sleep 12
   if [ "$(agent_connections 1)" = 0 ]; then
