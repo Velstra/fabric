@@ -197,8 +197,8 @@ busy() {
   _AGENTS+=("$writer")
   sleep 2
   for name in {1..24}; do
-    guest "u$name"
-    names+=("u$name")
+    guest "w$name"
+    names+=("w$name")
     sleep 0.3
   done
   sleep 3
@@ -362,25 +362,13 @@ in_a_row() {
 # written again at once, and not only when the agent looks at the host again.
 address_meanwhile() {
   section "new port — an address changes during an update"
-  local round again silence follower
+  local round again silence
   guest q0
   configure "q0:8"
   wait_for 20 rules_for q0 || { bad "the port never gets its rules"; quiet q0; return; }
   sleep 3
   again=$(grep -c 'starts again' "$LAST_LOG")
-  # An update is over soon: `ip` runs already and waits for a line, and `tail` would
-  # look only once a second on some file systems.
-  (
-    tail -n 0 -f -s 0.002 "$LAST_LOG" | {
-      n=100
-      while read -r line; do
-        [[ $line == *"gate closed for a full rewrite (configuration changed)"* ]] || continue
-        echo "addr add 10.7.${NUMBER[q0]}.$((n++))/32 dev tap-q0"
-      done
-    } | nse node ip -force -batch -
-  ) &
-  follower=$!
-  _AGENTS+=("$follower")
+  at_each_update another_address
   listen
   sleep 1
   for round in 1 2 3 4 5; do
@@ -388,8 +376,7 @@ address_meanwhile() {
     sleep 5
   done
   listened
-  pkill -P "$follower"
-  kill "$follower" 2>/dev/null
+  updates_go_on
   again=$(($(grep -c 'starts again' "$LAST_LOG") - again))
   silence=$(silence_of q0)
   if [ "${silence:-99999}" -gt 1000 ]; then
@@ -402,42 +389,89 @@ address_meanwhile() {
   fi
   quiet q0
 }
+another_address() { echo "addr add 10.7.${NUMBER[q0]}.$((99 + $1))/32 dev tap-q0"; }
 
-# The agent gives a port its egress hook and then finds that the host has changed.
-# Until it tries again, the port is closed. No packet shows whether its egress
-# hook enforces the rules after that: some never meet it.
-during_an_update() {
-  section "new port — its device comes while the agent writes its maps"
-  local n names="u0:9" follower closed=()
-  for n in $(seq 1 40); do names+=" u$n:9"; ns_add "u$n"; done
-  guest u0
+# A guest that stops during an update takes its device along. The update goes on
+# without it.
+removed_meanwhile() {
+  section "new port — another one goes away during an update"
+  local round names="v0:8" failed again silence
+  for round in 1 2 3 4 5; do guest "v$round"; names+=" v$round:8"; done
+  guest v0
   configure "$names"
-  wait_for 20 rules_for u0 || { bad "the port never gets its rules"; quiet u0; return; }
+  for round in 0 1 2 3 4 5; do
+    wait_for 20 rules_for "v$round" || { bad "the ports never get their rules"; return; }
+  done
   sleep 3
-  # The moment that counts is short: `ip` runs already and waits for a line, and
-  # `tail` would look only once a second on some file systems.
+  failed=$(grep -c 'failed to apply' "$LAST_LOG")
+  again=$(grep -c 'starts again' "$LAST_LOG")
+  at_each_update one_less
+  listen
+  sleep 1
+  for round in 1 2 3 4 5; do
+    configure "$names" "$RULES" $((round * 20))
+    sleep 5
+  done
+  listened
+  updates_go_on
+  failed=$(($(grep -c 'failed to apply' "$LAST_LOG") - failed))
+  again=$(($(grep -c 'starts again' "$LAST_LOG") - again))
+  silence=$(silence_of v0)
+  if [ "$failed" -gt 0 ] || [ "${silence:-99999}" -gt 1000 ]; then
+    bad "$failed updates fail, and a guest that runs is stopped for ${silence:-ever} ms"
+    grep 'failed to apply' "$LAST_LOG" | tail -2 | cut -c1-600 | sed 's/^/       /'
+    updates
+  elif [ "$again" -lt 2 ]; then
+    bad "only $again updates were hit, so nothing here proves anything"
+  else
+    ok "a guest that runs is never stopped for more than $silence ms, $again updates were hit"
+  fi
+  quiet v0 v1 v2 v3 v4 v5
+}
+one_less() { echo "link del tap-v$1"; }
+
+# Runs a function with 1, 2, ... whenever the agent begins to write its maps for
+# another configuration, and gives what it prints to `ip` in the node. An update is
+# over soon: `ip` runs already and waits for a line, and `tail` would look only once
+# a second on some file systems.
+at_each_update() { # function
   (
     tail -n 0 -f -s 0.002 "$LAST_LOG" | {
       n=0
       while read -r line; do
         [[ $line == *"gate closed for a full rewrite (configuration changed)"* ]] || continue
         n=$((n + 1))
-        sleep "0.0$((n % 6))"
-        echo "link add tap-u$n type veth peer name eth0 netns u$n"
-        echo "link set tap-u$n up"
+        "$1" "$n"
       done
     } | nse node ip -force -batch -
   ) &
-  follower=$!
-  _AGENTS+=("$follower")
+  FOLLOWER=$!
+  _AGENTS+=("$FOLLOWER")
+}
+updates_go_on() {
+  pkill -P "$FOLLOWER"
+  kill "$FOLLOWER" 2>/dev/null
+}
+
+# The agent gives a port its egress hook and then finds that the host has changed.
+# Until it tries again, the port is closed. No packet shows whether its egress
+# hook enforces the rules after that: some never meet it.
+during_an_update() {
+  section "new port — its device comes while the agent writes its maps"
+  local n names="u0:9" closed=()
+  for n in $(seq 1 40); do names+=" u$n:9"; ns_add "u$n"; done
+  guest u0
+  configure "$names"
+  wait_for 20 rules_for u0 || { bad "the port never gets its rules"; quiet u0; return; }
+  sleep 3
+  at_each_update another_port
   for n in $(seq 1 40); do
     configure "$names" "$RULES" $((n % 2 * 20))
     sleep 3
     [ "$(updates_hit)" -lt 2 ] || break
   done
   sleep 2
-  pkill -P "$follower"
-  kill "$follower" 2>/dev/null
+  updates_go_on
   for n in $(seq 1 40); do
     nse node test -e "/sys/class/net/tap-u$n" || continue
     if ! wait_for 5 filters_egress "u$n"; then
@@ -454,6 +488,11 @@ during_an_update() {
     ok "the ports run the rules at their egress, $(updates_hit) updates were hit"
   fi
   quiet u0
+}
+another_port() {
+  sleep "0.0$(($1 % 6))" # the moment that counts is short
+  echo "link add tap-u$1 type veth peer name eth0 netns u$1"
+  echo "link set tap-u$1 up"
 }
 updates_hit() {
   awk '/attached egress firewall to tap-u/ { hooked[$NF] = 1 }
@@ -639,6 +678,7 @@ main() {
   many_missing
   in_a_row
   address_meanwhile
+  removed_meanwhile
   during_an_update
   occupied
   one_by_one

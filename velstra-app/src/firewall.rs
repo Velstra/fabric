@@ -1813,12 +1813,7 @@ impl Firewall {
             .interfaces
             .iter()
             .filter(|i| i.vni != 0 && !self.bum_attached.contains_key(&i.name))
-            .filter(|i| {
-                std::fs::read_to_string(format!("/sys/class/net/{}/type", i.name))
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .is_some_and(|kind| !raw_ip_link(kind))
-            })
+            .filter(|i| matches!(link_kind(&i.name), Ok(Some(kind)) if !raw_ip_link(kind)))
             .filter_map(|i| {
                 if_nametoindex(&i.name)
                     .ok()
@@ -2806,6 +2801,11 @@ impl Firewall {
                     .filter(|now| *now == previous_host)
                     .unwrap_or(previous_host);
                 let rollback = (|| -> Result<()> {
+                    // The last try may have failed before it removed what the one
+                    // before had written, with other numbers.
+                    if let Some(host) = &replaced {
+                        remove_stale(&mut self.ebpf, &merged, &host.links)?;
+                    }
                     self.with_hooks(|fw| fw.prepare_hooks(&previous))?;
                     let previous_plan =
                         PolicyPlan::new(&self.ebpf, &previous, &previous_host, blocks)?;
@@ -5035,13 +5035,36 @@ fn raw_ip_link(kind: u32) -> bool {
     RAW_IP_LINK_TYPES.contains(&kind)
 }
 
+/// `None` if the link is gone. The number of one can be older than that.
+fn link_kind(name: &str) -> Result<Option<u32>> {
+    let text = match std::fs::read_to_string(format!("/sys/class/net/{name}/type")) {
+        Ok(text) => text,
+        // The kernel refuses the read with EINVAL or ENODEV while it removes the link.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENODEV | libc::EINVAL)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading link type of {name}")),
+    };
+    let kind = text.trim().parse().context("invalid kernel link type")?;
+    Ok(Some(kind))
+}
+
+/// Let XDP redirect to the link with this number. The kernel takes no number of a
+/// link that is gone.
+fn register_redirect(tx_ports: &mut DevMapHash<&mut MapData>, ifindex: u32) -> Result<()> {
+    match tx_ports.insert(ifindex, ifindex, None, 0) {
+        Err(_) if crate::link_index::is_index_gone(ifindex) => Ok(()),
+        result => result.with_context(|| format!("registering redirect device {ifindex}")),
+    }
+}
+
 fn program_link_layer(ebpf: &mut Ebpf, name: &str, index: u32) -> Result<bool> {
-    let kind: u32 = std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
-        .with_context(|| format!("reading link type of {name}"))?
-        .trim()
-        .parse()
-        .context("invalid kernel link type")?;
-    let raw = raw_ip_link(kind);
+    let raw = link_kind(name)?.is_some_and(raw_ip_link);
     let mut map: HashMap<_, u32, u32> = HashMap::try_from(
         ebpf.map_mut("IFACE_L3")
             .ok_or_else(|| anyhow!("IFACE_L3 map missing"))?,
@@ -5129,9 +5152,7 @@ fn program_interfaces(
                 .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
         )?;
         for (ifindex, _, _) in &prepared {
-            tx_ports
-                .insert(*ifindex, *ifindex, None, 0)
-                .with_context(|| format!("registering local redirect device {ifindex}"))?;
+            register_redirect(&mut tx_ports, *ifindex)?;
         }
     }
 
@@ -6625,34 +6646,24 @@ fn program_overlay(
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
     for (_, endpoint) in &prepared {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     for (_, endpoint) in &prepared_mac {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device (mac route)")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     for (_, set) in &prepared_alias {
         for endpoint in &set.eps[..set.count as usize] {
-            tx_ports
-                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-                .context("registering overlay redirect device (mac alias)")?;
+            register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
         }
     }
     for (_, endpoint) in &prepared_irb {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device (irb route)")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     // B2: the TC `velstra_bum` classifier `clone_redirect`s each BUM copy onto a
     // flood VTEP's underlay ifindex, so those ifindexes must be in the devmap too.
     for (_, eps) in &flood_groups {
         for endpoint in eps {
-            tx_ports
-                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-                .context("registering overlay redirect device (flood vtep)")?;
+            register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
         }
     }
 
@@ -6875,9 +6886,7 @@ fn program_srv6(
         )
         .chain(prepared_irb.iter().map(|(_, e)| e.out_ifindex))
     {
-        tx_ports
-            .insert(ifindex, ifindex, None, 0)
-            .context("registering SRv6 redirect device")?;
+        register_redirect(&mut tx_ports, ifindex)?;
     }
 
     Ok(())
@@ -6970,9 +6979,7 @@ fn program_routes(
     for route in prepared.iter().filter(|r| !r.entry.left_to_kernel()) {
         // Index the devmap by ifindex so the data plane can redirect with the
         // ifindex it already has from the route entry.
-        tx_ports
-            .insert(route.entry.out_ifindex, route.entry.out_ifindex, None, 0)
-            .context("registering redirect device")?;
+        register_redirect(&mut tx_ports, route.entry.out_ifindex)?;
     }
 
     Ok(())
@@ -9179,6 +9186,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_link_that_is_gone_has_no_kind() {
+        assert_eq!(link_kind("lo").unwrap(), Some(772));
+        assert_eq!(link_kind("~~~~~~~~~~~~~~~").unwrap(), None);
     }
 
     /// Every link kind the datapath attaches to, with the `ARPHRD_*` type the

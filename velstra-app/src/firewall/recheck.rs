@@ -4,6 +4,9 @@
 //! with the numbers of one moment ([`LinkNumbers`](crate::link_index::LinkNumbers)),
 //! so a link that only appeared is in none of them. It gets its rules by a rewrite of
 //! its own, and its hook with them. Anything else that changed makes the maps wrong.
+//!
+//! This is about the links that the configuration names. No map depends on another
+//! one that appears, except through an address or a route, and those are compared.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -80,8 +83,8 @@ fn still_fits(
         );
     }
 
-    // A VLAN on a filtered interface, or a bond that got one as its member, changes
-    // what that interface receives.
+    // A configured VLAN on a filtered interface, or a bond that got a configured one as
+    // its member, changes what that interface receives.
     let new: BTreeSet<u32> = added.values().copied().collect();
     let filtered: BTreeSet<u32> = (prepared.ipv4.values().map(|port| port.ifindex))
         .chain(filtered.iter().copied())
@@ -193,6 +196,14 @@ mod tests {
         after(|links| links.extend([link("vpn0", 7, 9), link("vpn1", 8, 9)])).unwrap();
         // One that nothing is configured for, without an address of its own.
         after(|links| links.push(link("docker0", 7, 1))).unwrap();
+        // Not even on top of a filtered interface: no map would be another one.
+        after(|links| {
+            links.push(Interface {
+                below: vec![2],
+                ..link("docker0", 7, 1)
+            })
+        })
+        .unwrap();
         // One on top of an interface that nothing filters.
         after(|links| {
             links.push(Interface {
