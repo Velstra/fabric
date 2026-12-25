@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub const MAP: &str = "XDP_DEVICES";
+pub const TAGS: &str = "TAGS_SEEN";
 
 /// How long to wait before something that failed is tried again, and at least
 /// between two looks at the VLAN tags.
@@ -65,9 +66,18 @@ pub struct XdpDevices {
     misses_tags: BTreeMap<String, bool>,
     /// The answers of [`Self::misses_tags`] that `egress_vlans.rs` has acted on.
     acted_on: BTreeMap<u32, bool>,
+    /// Interfaces on which the program has seen a tag since the last look.
+    tags_seen: HashMap<MapData, u32, u32>,
+    /// What the VLANs above an interface had received when no tag was seen.
+    received: BTreeMap<u32, Received>,
+    /// Interfaces whose VLANs receive although the program sees no tag.
+    beside: BTreeSet<u32>,
     /// Why the last attempt to attach to an interface failed.
     failed: BTreeMap<String, String>,
 }
+
+/// The packets that each VLAN above an interface has received.
+type Received = BTreeMap<String, u64>;
 
 pub type Shared = Arc<Mutex<XdpDevices>>;
 
@@ -78,15 +88,21 @@ pub fn lock(devices: &Shared) -> MutexGuard<'_, XdpDevices> {
 impl XdpDevices {
     /// Through a handle of its own: attaching borrows the programs.
     pub fn open(ebpf: &Ebpf) -> Result<Shared> {
-        let Map::HashMap(data) = ebpf
-            .map(MAP)
-            .with_context(|| format!("{MAP} map missing"))?
-        else {
-            anyhow::bail!("{MAP} is not a hash map");
+        let open = |name: &str| -> Result<HashMap<MapData, u32, u32>> {
+            let Map::HashMap(data) = ebpf
+                .map(name)
+                .with_context(|| format!("{name} map missing"))?
+            else {
+                anyhow::bail!("{name} is not a hash map");
+            };
+            let data = MapData::from_fd(data.fd().as_fd().try_clone_to_owned()?)?;
+            Ok(HashMap::try_from(Map::HashMap(data))?)
         };
-        let data = MapData::from_fd(data.fd().as_fd().try_clone_to_owned()?)?;
         Ok(Arc::new(Mutex::new(Self {
-            map: HashMap::try_from(Map::HashMap(data))?,
+            map: open(MAP)?,
+            tags_seen: open(TAGS)?,
+            received: BTreeMap::new(),
+            beside: BTreeSet::new(),
             hooked: BTreeMap::new(),
             written: Table::new(),
             tags_due: false,
@@ -147,10 +163,51 @@ impl XdpDevices {
         else {
             return false;
         };
-        *self
+        let by_the_driver = *self
             .misses_tags
             .entry(name.clone())
-            .or_insert_with(|| !missed_tags(name, *hook).is_empty())
+            .or_insert_with(|| !missed_tags(name, *hook).is_empty());
+        by_the_driver || self.beside.contains(&interface)
+    }
+
+    /// Learn from what arrived since the last look where the tags are. No driver
+    /// says it of a veth, whose peer decides, and some do not say it of themselves.
+    pub fn look_for_tags(&mut self) -> Result<()> {
+        let interfaces: BTreeSet<u32> = self.acted_on.keys().copied().collect();
+        self.received.retain(|index, _| interfaces.contains(index));
+        self.beside.retain(|index| interfaces.contains(index));
+        for index in interfaces {
+            let Some((name, _)) = (self.hooked.iter()).find(|(_, (_, s))| s.index == Some(index))
+            else {
+                continue;
+            };
+            // First: whatever a VLAN has counted has passed the program before.
+            let now = received_by_vlans(name);
+            let is_seen = match self.tags_seen.get(&index, 0) {
+                Ok(_) => {
+                    (self.tags_seen.remove(&index)).context("forgetting where tags were seen")?;
+                    true
+                }
+                Err(MapError::KeyNotFound) => false,
+                Err(error) => return Err(error).context("reading where tags were seen"),
+            };
+            let before = if is_seen {
+                // A VLAN may count the last of these frames only after this look,
+                // so the next one is where counting begins.
+                self.received.remove(&index);
+                None
+            } else {
+                self.received.insert(index, now.clone())
+            };
+            let is_beside = before.is_some_and(|before| has_grown(&before, &now));
+            let changed = if is_seen {
+                self.beside.remove(&index)
+            } else {
+                is_beside && self.beside.insert(index)
+            };
+            self.tags_due |= changed;
+        }
+        Ok(())
     }
 
     pub fn acted_on(&mut self, answers: BTreeMap<u32, bool>) {
@@ -251,12 +308,18 @@ impl XdpDevices {
     fn warn_about_tags(&mut self) {
         let mut found = BTreeSet::new();
         let mut looked = BTreeMap::new();
-        for (name, (hook, _)) in &self.hooked {
+        for (name, (hook, seen)) in &self.hooked {
             if *hook == Hook::Trying || !carries_vlans(name) {
                 continue;
             }
-            let texts = missed_tags(name, *hook);
+            let mut texts = missed_tags(name, *hook);
             looked.insert(name.clone(), !texts.is_empty());
+            if texts.is_empty() && seen.index.is_some_and(|index| self.beside.contains(&index)) {
+                texts.push(format!(
+                    "{name} receives VLAN tags beside the frames; if it is a veth, turn \
+                     tx-vlan-offload off at its peer"
+                ));
+            }
             found.extend(texts.into_iter().map(|text| (name.clone(), text)));
         }
         for (_, problem) in found.difference(&self.warned) {
@@ -371,13 +434,36 @@ fn missed_tags(iface: &str, hook: Hook) -> Vec<String> {
 }
 
 fn carries_vlans(iface: &str) -> bool {
+    !vlans_above(iface).is_empty()
+}
+
+/// The directories in sysfs of the VLANs directly above `iface`.
+fn vlans_above(iface: &str) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(format!("/sys/class/net/{iface}")) else {
-        return false;
+        return Vec::new();
     };
-    entries.flatten().any(|entry| {
-        entry.file_name().to_string_lossy().starts_with("upper_")
-            && says_vlan(&entry.path()).unwrap_or(false)
-    })
+    let above = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("upper_"))
+        .map(|entry| entry.path());
+    above
+        .filter(|path| says_vlan(path).unwrap_or(false))
+        .collect()
+}
+
+fn received_by_vlans(iface: &str) -> Received {
+    let count = |path: std::path::PathBuf| {
+        let packets = std::fs::read_to_string(path.join("statistics/rx_packets")).ok()?;
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        Some((name, packets.trim().parse().ok()?))
+    };
+    vlans_above(iface).into_iter().filter_map(count).collect()
+}
+
+/// One that is new or was made anew begins to count now.
+fn has_grown(before: &Received, now: &Received) -> bool {
+    now.iter()
+        .any(|(vlan, packets)| before.get(vlan).is_some_and(|before| before < packets))
 }
 
 pub fn is_vlan(iface: &str) -> io::Result<bool> {
@@ -612,6 +698,21 @@ mod tests {
             of(&[("bond0", Hook::Trying), ("eth0", Hook::Native)])[0],
             (2, 2)
         );
+    }
+
+    #[test]
+    fn only_a_vlan_that_was_there_before_has_received_since() {
+        let of = |counts: &[(&str, u64)]| -> Received {
+            counts.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        let before = of(&[("upper_eth0.20", 7), ("upper_eth0.30", 5)]);
+        assert!(!has_grown(&before, &before));
+        assert!(!has_grown(&before, &of(&[("upper_eth0.20", 2)])));
+        assert!(!has_grown(&before, &of(&[("upper_eth0.40", 9)])));
+        assert!(has_grown(
+            &before,
+            &of(&[("upper_eth0.20", 7), ("upper_eth0.30", 6)])
+        ));
     }
 
     #[test]

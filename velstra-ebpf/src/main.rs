@@ -4103,6 +4103,9 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
             return try_arp(ctx);
         }
         bump(Counter::NonIpv4);
+        if is_vlan_tag(ethertype) {
+            ingress::saw_tag();
+        }
         // DP-22: fail-closed means what the filter cannot classify is not
         // admitted. Link control and encapsulations classified again on their
         // own interface still pass; see `unparsed_frame_passes`.

@@ -30,6 +30,7 @@ scenario_vlan_egress() {
   vlan_in_vlan
   vlan_without_zone
   vlan_unseen
+  vlan_peer
   vlan_beside
   vlan_new
   vlan_remade
@@ -242,6 +243,41 @@ vlan_unseen() {
       fi
       vlan_gone
     done
+  done
+}
+
+# The peer of a veth decides where the tag is, and only the frames tell.
+vlan_peer() {
+  local mode
+  for mode in native generic; do
+    section "A VLAN with a zone above a veth whose peer leaves the tag beside the frame ($mode)"
+    vlan_topology vp0 off
+    nse vup ethtool -K vs0 txvlan on >/dev/null
+    vlan_config false vp0 vp0.20
+    if vlan_agent "--xdp-mode=$mode" vp0 vp0.20 vi0; then
+      vlan_heard
+      vlan_out_only
+      assert_cmd "the agent says so" -- grep -q "vp0 receives VLAN tags beside the frames" "$LAST_LOG"
+      nse vup ethtool -K vs0 txvlan off >/dev/null
+      vlan_heard
+      vlan_traffic 2
+      nse vup ethtool -K vs0 txvlan on >/dev/null
+      vlan_heard
+      vlan_out_only
+      agent_stop
+    else
+      bad "agent start"
+    fi
+    vlan_gone
+  done
+}
+
+# Long enough for the agent to look three times. ARP gets through in any case.
+vlan_heard() {
+  for _ in $(seq 8); do
+    nse vup ip neigh flush dev vs0.20
+    nse vup ping -c1 -W1 10.73.2.1 >/dev/null 2>&1
+    sleep 0.2
   done
 }
 

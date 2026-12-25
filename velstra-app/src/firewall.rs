@@ -2033,8 +2033,12 @@ impl Firewall {
         Ok(())
     }
 
-    /// A device can start or stop taking the VLAN tags out of what it receives.
+    /// A device can start or stop taking the VLAN tags out of what it receives, and
+    /// so can the peer of a veth.
     pub fn follow_vlan_tags(&mut self) {
+        if let Err(error) = crate::xdp_devices::lock(&self.xdp_devices).look_for_tags() {
+            warn!("{error:#}");
+        }
         self.with_hooks(Self::sync_vlan_tags);
     }
 

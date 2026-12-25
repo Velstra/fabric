@@ -37,6 +37,20 @@ pub fn enter(ctx: &XdpContext) -> bool {
     true
 }
 
+/// Interfaces on which a frame with a VLAN tag in it has arrived since the agent
+/// looked last, see `velstra-app/src/xdp_devices.rs`.
+#[map]
+static TAGS_SEEN: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+
+/// The frame at hand has a tag.
+#[inline(always)]
+pub fn saw_tag() {
+    let interface = ifindex();
+    if unsafe { TAGS_SEEN.get(&interface) }.is_none() {
+        let _ = TAGS_SEEN.insert(&interface, &1, 0);
+    }
+}
+
 /// The interface the packet at hand came in by.
 #[inline(always)]
 pub fn ifindex() -> u32 {
