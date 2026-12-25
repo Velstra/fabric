@@ -1380,11 +1380,108 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# With a generic hook the program sees TCP segments the kernel has merged, longer
+# than the MTU. That says nothing about their source.
+scenario_source_validation() {
+  local check on
+  if ! have python3 || ! have ethtool; then
+    section "Source validation"
+    skip "python3 or ethtool missing; skipping"
+    return
+  fi
+  for on in vb svbr; do
+    for check in strict loose; do
+      section "Source validation: $check, generic hook on $on"
+      sv_topology "$on"
+      sv_case "$check" "$on"
+      ip netns del sva; ip netns del svb
+    done
+  done
+}
+
+sv_topology() { # the interface that gets the hook: vb, or a bridge above it
+  ns_add sva; ns_add svb
+  nse svb sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  if [ "$1" = vb ]; then
+    veth_pair sva va 10.10.40.1/24 svb vb 10.10.40.2/24
+  else
+    veth_pair sva va 10.10.40.1/24 svb vb -
+    nse svb ip link add "$1" type bridge
+    nse svb ip link set vb master "$1"
+    nse svb ip addr add 10.10.40.2/24 dev "$1"
+    nse svb ip link set "$1" up
+  fi
+  add6 sva va fd40::1/64; add6 svb "$1" fd40::2/64
+  # The sender leaves it to the device to cut TCP into segments.
+  nse sva ethtool -K va tx on sg on tso on gso on >/dev/null
+  # Another network, behind another interface.
+  nse svb ip link add svother type dummy
+  nse svb ip link set svother up
+  nse svb ip addr add 10.10.41.2/24 dev svother
+  add6 svb svother fd41::2/64
+  # Sources the peer has no business with: of that network, and without a route.
+  nse sva ip addr add 10.10.41.9/32 dev va
+  nse sva ip addr add 203.0.113.9/32 dev va
+  add6 sva va fd41::9/128; add6 sva va 2001:db8:bad::9/128
+  nse sva ping -c1 -W2 10.10.40.2 >/dev/null 2>&1
+  nse sva ping -6 -c1 -W2 fd40::2 >/dev/null 2>&1
+}
+
+sv_case() { # strict|loose interface
+  local VELSTRA_E2E_XDP_MODE=skb snap before bytes packets source target other=3
+  # A loose check asks for a route only, over whatever interface.
+  [ "$1" = strict ] || other=0
+  printf 'default_action = "pass"\nsource_validation = "%s"\n' "$1" >"$WORKDIR/sv.toml"
+  agent_start svb -- --iface "$2" --config "$WORKDIR/sv.toml" || { bad "agent start"; return; }
+  for target in 10.10.40.2 fd40::2; do
+    settle
+    snap="$(snapshot "$LAST_LOG")"
+    assert_cmd "a TCP transfer to $target arrives" -- sv_transfer "$target"
+    settle
+    bytes=$(($(counter "$LAST_LOG" rx_bytes) - $(counter "$snap" rx_bytes)))
+    packets=$(($(counter "$LAST_LOG" rx_packets) - $(counter "$snap" rx_packets)))
+    if [ "$packets" -gt 0 ] && [ $((bytes / packets)) -gt 1600 ]; then
+      ok "in merged segments [$((bytes / packets)) bytes on average]"
+    else
+      bad "in merged segments [$bytes bytes in $packets packets]"
+    fi
+    assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+  done
+  for source in "10.10.41.9 $other" "203.0.113.9 3" "fd41::9 $other" "2001:db8:bad::9 3"; do
+    before="${source#* }" source="${source% *}"
+    case "$source" in *:*) target=fd40::2 ;; *) target=10.10.40.2 ;; esac
+    snap="$(snapshot "$LAST_LOG")"
+    nse sva ping -c3 -i 0.2 -W1 -I "$source" "$target" >/dev/null 2>&1
+    settle
+    assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$before" "from $source: $before of 3 refused" exact
+  done
+  agent_stop
+}
+
+sv_transfer() { # address
+  nse svb timeout 20 python3 -c '
+import socket, sys
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+with socket.create_server((sys.argv[1], 9100), family=family) as server:
+    peer, _ = server.accept()
+    left = 8_000_000
+    while left > 0 and (data := peer.recv(1 << 16)):
+        left -= len(data)
+sys.exit(left > 0)' "$1" &
+  local server=$!
+  sleep 0.5
+  nse sva timeout 20 python3 -c '
+import socket, sys
+socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
+  wait "$server"
+}
+
+# ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing
+  evpn_multihoming evpn_aliasing source_validation
 )
 
 main() {

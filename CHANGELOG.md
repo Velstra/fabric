@@ -27,6 +27,10 @@
 
 ### Fixed
 
+- **Source validation no longer slows down or stops TCP over IPv4 in generic XDP
+  mode.** The kernel hands a generic hook TCP segments it has merged. The route
+  lookup for the source was given their length and answered that they exceed the
+  MTU, and the agent dropped them as forged (`dropped_spoofed`).
 - **TCP between Kubernetes pods.** Pods left the checksum of a packet to the
   network card, but on the way through the overlay nothing computes it, so
   transfers ran at a few Mbit/s. In controller mode `velstra-cni` now makes the
