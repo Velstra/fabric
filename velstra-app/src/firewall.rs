@@ -1475,8 +1475,6 @@ impl Firewall {
         fw.sync_bum_attachments(cfg);
         fw.es_hooks.sync(&mut fw.ebpf, cfg, fw.persist.as_ref());
         fw.reopen_configuration()?;
-        // The ingress hooks of the configured interfaces that are not primary,
-        // then every egress hook.
         fw.reconcile_links()?;
         fw.reconcile_auto_attach(&kernel_interfaces()?);
         fw.remember_guests();
@@ -1694,10 +1692,9 @@ impl Firewall {
         Ok(())
     }
 
-    /// Hook every interface that exists and should have a hook: all ingress
-    /// hooks first, then the egress hooks. An egress hook tracks what leaves, so
-    /// in between, one interface would track packets that another one of its
-    /// zone let in unseen.
+    /// Hook every interface that exists and should have a hook. The egress hook of
+    /// an interface may be there before the ingress hooks of others in its zone: a
+    /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
         let present = kernel_interfaces()?;
         self.reconcile_config_interfaces(&present, self.attach_mode);
