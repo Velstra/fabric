@@ -175,8 +175,9 @@ impl FirewallState {
     /// from the responder turns that into a new connection; any other answer
     /// (a challenge ACK from a live endpoint) cancels it.
     pub const TRACK_REOPEN: u32 = 16;
-    /// The connection was opened by a packet on its way out, and no packet of
-    /// the initiator has been judged on its way in since. See
+    /// The connection was opened by a packet on its way out or NAT expects its
+    /// answers here, and no packet of the initiator has been judged on its way in
+    /// since. See
     /// [`Self::initiator_unjudged`].
     pub const TRACK_OPENED_LEAVING: u32 = 1 << 31;
     /// The bits between the TCP ones and the top one hold the number of the port
@@ -416,15 +417,17 @@ impl FirewallState {
     /// Whether this entry says nothing for a packet that travels in its
     /// direction and is about to come **in**: it is the initiator's, and all that
     /// is known of the initiator is that a packet left through an interface of
-    /// this policy.
+    /// this policy, or that a port forward or service of another policy sent it to
+    /// a target behind one.
     ///
     /// That is how a connection from another zone looks, and its packets never
     /// come in here. The ones that do entered through an interface of this policy
-    /// that had no hook at the time, so the rules have not seen them. They have
-    /// to now. The answers are not concerned.
+    /// that had no hook at the time, or whose tag the program below a VLAN did not
+    /// see. The rules have not seen them and have to now. The answers are not
+    /// concerned.
     ///
-    /// False for an entry without the evidence: written by an older data plane,
-    /// brought by a peer's sync or seeded by NAT.
+    /// False for an entry without the evidence: written by an older data plane or
+    /// brought by a peer's sync.
     #[inline(always)]
     pub const fn initiator_unjudged(&self) -> bool {
         self.reply & 1 == 0 && self.track & Self::TRACK_OPENED_LEAVING != 0

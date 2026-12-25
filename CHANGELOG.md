@@ -212,7 +212,11 @@
   segments it knew no connection for, and masqueraded the packet if that was
   configured for the interface. It now leaves alone what the hook of the VLAN
   has judged. A VLAN without a policy of its own is judged below as before, and
-  so is every VLAN above an interface that does not see the VLAN tags.
+  so is every VLAN above an interface that does not see the VLAN tags. The agent
+  asks the driver whether it does, and learns it from the frames where the driver
+  cannot say it, as on a veth.
+- **The state that a port forward or service stores for the zone of its target
+  admits the answers only.** The rules of that zone decide about everything else.
 - **The hooks of a VLAN persist across an agent restart.** With
   `[state] persist = true` the agent could not pin the hooks of an interface with
   a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did

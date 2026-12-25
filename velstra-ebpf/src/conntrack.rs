@@ -677,7 +677,8 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
 }
 
 /// NAT knows the policy on which a reply will arrive. Seed that direction as
-/// waiting for a response, never as an already established TCP connection.
+/// waiting for a response, never as an already established TCP connection. That
+/// policy has not judged the client, so the pair admits nothing but the replies.
 #[inline(never)]
 pub(super) fn ct_seed_reply(flow: &FlowKey, control: u8) -> StatePublication {
     if FirewallState::new(flow.proto, control, 0).is_none() {
@@ -705,6 +706,7 @@ pub(super) fn ct_seed_reply(flow: &FlowKey, control: u8) -> StatePublication {
             age_ns: 0,
             phase: FirewallState::NEW,
             reply: 1,
+            track: FirewallState::TRACK_OPENED_LEAVING,
             ..FirewallState::UNTRACKED
         };
         (*scratch).reverse_state = (*scratch).state.reverse();

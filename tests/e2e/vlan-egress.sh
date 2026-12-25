@@ -28,6 +28,7 @@ scenario_vlan_egress() {
   vlan_without_zone
   vlan_unseen
   vlan_peer
+  vlan_forward
   vlan_beside
   vlan_new
   vlan_remade
@@ -283,6 +284,80 @@ vlan_heard() {
     nse vup ping -c1 -W1 10.73.2.1 >/dev/null 2>&1
     sleep 0.2
   done
+}
+
+# A port forward of the zone below the VLAN to a host in the VLAN. Where the program
+# below does not see the tags it also translates what the VLAN's hosts send. That
+# must not get them past the zone of the VLAN.
+vlan_forward() {
+  local link tag
+  for link in vp0 vbr0; do
+    for tag in off on; do
+      [ "$link $tag" != "vbr0 off" ] || continue
+      section "A port forward from $link into its VLAN, tags beside the frame: $tag"
+      vlan_topology vp0 off
+      vlan_tags_beside "$tag"
+      [ "$link" != vbr0 ] || vlan_onto_bridge
+      vlan_hosts
+      vlan_config false "$link" "$link.20"
+      vlan_forwards
+      if vlan_agent --xdp-mode=native "$link" "$link.20" vi0; then
+        bond_udp "UDP to the host in the VLAN" "10 10" vup vone 10.73.1.1 9004
+        bond_tcp "TCP to the host in the VLAN" 10.73.1.2 vup vone 10.73.1.1 9004
+        bond_udp "UDP to the inside" "10 10" vup vin 10.73.1.1 9005
+        bond_udp "the VLAN's zone refuses UDP of its hosts to that address" "0 0" vtwo vone 10.73.1.1 9004
+        bond_udp "to the one that leads inside as well" "0 0" vtwo vin 10.73.1.1 9005
+        agent_stop
+      else
+        bad "agent start"
+      fi
+      ip netns del vone; ip netns del vtwo
+      vlan_gone
+    done
+  done
+}
+
+vlan_hosts() { # two in VLAN 20, apart from the peer below it
+  local host number=2
+  nse vup ip addr flush dev vs0.20
+  nse vup ip link add vsw type bridge
+  nse vup ip link set vsw up
+  nse vup ip link set vs0.20 master vsw
+  for host in vone vtwo; do
+    ns_add "$host"
+    ip link add "$host" netns vup type veth peer name eth0 netns "$host"
+    nse vup ip link set "$host" master vsw up
+    nse "$host" ip addr add "10.73.2.$number/24" dev eth0
+    nse "$host" ip link set eth0 up
+    nse "$host" ip route add default via 10.73.2.1
+    number=$((number + 1))
+  done
+  # The address was that of the peer until now.
+  nse vfw ip neigh flush all
+  for number in $(seq 50); do
+    nse vtwo ping -c1 -W1 10.73.2.1 >/dev/null 2>&1 && return
+    sleep 0.1
+  done
+  bad "the VLAN carries traffic to its hosts before the agent starts"
+}
+
+vlan_forwards() { # the zone below the VLAN accepts and forwards two ports
+  local proto port target
+  while read -r proto port target; do
+    python3 - "$WORKDIR/vlan.toml" "$proto" "$port" "$target" <<-'EOF'
+	import sys
+	path, proto, port, target = sys.argv[1:]
+	text = open(path).read()
+	rule = f'[[policy.port_rule]]\nproto = "{proto}"\nport = {port}\naction = "pass"\n'
+	text = text.replace("[[policy]]\nid = 2\n", rule + "[[policy]]\nid = 2\n")
+	text += f'[[port_forward]]\npolicy = 1\nproto = "{proto}"\nport = {port}\ndst_ip = "{target}"\n'
+	open(path, "w").write(text)
+	EOF
+  done <<-EOF
+	udp 9004 10.73.2.2
+	tcp 9004 10.73.2.2
+	udp 9005 10.73.3.2
+	EOF
 }
 
 vlan_tags_beside() { # on or off
