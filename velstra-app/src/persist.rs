@@ -247,8 +247,10 @@ impl XdpModeName {
     }
 }
 
-/// The pin file name of `role` on `iface`.
+/// The pin file name of `role` on `iface`. bpffs refuses a dot in a file name,
+/// and an interface name has no colon, so that one stands for the other.
 pub fn link_file(role: LinkRole, iface: &str) -> String {
+    let iface = iface.replace('.', ":");
     match role {
         LinkRole::Xdp(mode) => format!("xdp-{}-{iface}", mode.as_str()),
         role => {
@@ -259,16 +261,17 @@ pub fn link_file(role: LinkRole, iface: &str) -> String {
 }
 
 /// The role and interface a pin file name stands for, if it is one of ours.
-pub fn parse_link_file(file: &str) -> Option<(LinkRole, &str)> {
+pub fn parse_link_file(file: &str) -> Option<(LinkRole, String)> {
+    let name = |iface: &str| valid_iface(iface).then(|| iface.replace(':', "."));
     for (role, prefix) in TC_ROLES {
         if let Some(iface) = file.strip_prefix(prefix) {
-            return valid_iface(iface).then_some((role, iface));
+            return Some((role, name(iface)?));
         }
     }
     let rest = file.strip_prefix("xdp-")?;
     let (mode, iface) = rest.split_once('-')?;
     let mode = XdpModeName::parse(mode)?;
-    valid_iface(iface).then_some((LinkRole::Xdp(mode), iface))
+    Some((LinkRole::Xdp(mode), name(iface)?))
 }
 
 /// Where the pin at `path` is once its interface is called `iface`.
@@ -458,7 +461,7 @@ impl Persist {
             let file = entry.file_name();
             let file = file.to_string_lossy();
             match parse_link_file(&file) {
-                Some((role, iface)) => pins.push((role, iface.to_string(), entry.path())),
+                Some((role, iface)) => pins.push((role, iface, entry.path())),
                 None => warn!("ignoring unexpected pin {}", entry.path().display()),
             }
         }
@@ -721,7 +724,8 @@ mod tests {
             (LinkRole::SegmentEgress, "eth0"),
         ] {
             let file = link_file(role, iface);
-            assert_eq!(parse_link_file(&file), Some((role, iface)), "{file}");
+            assert!(!file.contains('.'), "bpffs refuses {file}");
+            assert_eq!(parse_link_file(&file), Some((role, iface.into())), "{file}");
             let renamed = renamed_pin(Path::new("/pins/").join(&file).as_path(), "other");
             assert_eq!(renamed, Path::new("/pins/").join(link_file(role, "other")));
         }

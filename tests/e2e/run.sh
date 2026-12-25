@@ -14,6 +14,8 @@
 cd "$(dirname "${BASH_SOURCE[0]}")"
 # shellcheck source=lib.sh
 source ./lib.sh
+source ./bond.sh
+source ./hook-order.sh
 
 # A TCP connect attempt using bash's /dev/tcp (no `nc` dependency). Succeeds if
 # the SYN gets through and is accepted/refused; fails (times out) if dropped.
@@ -715,6 +717,454 @@ print("blocklist = [%s]" % ",".join("\"%s/32\"" % (ipaddress.ip_address("10.0.0.
   esac
   assert_cmd "the neighbour is still reached" -- ping_answered bfc 192.168.100.254
   agent_stop
+}
+
+# A link of a zone whose hooks come later than those of another link of it: at the
+# agent's start, because the link comes up later, or because a reload puts it
+# into the zone. Until then nothing judges what it brings in, and what of that
+# leaves through the other link is tracked there, in the same zone. That entry
+# must not let the sender in once the link has its hooks.
+#
+#   hl2 ── wan2 hlr (router, agent) wan1 ── hl1
+#
+# Flows from hl2 to hl1, over IPv4 and IPv6: to port 5000, which no rule accepts,
+# to 5001, which a rule does, and to 5002, started after the hooks.
+scenario_late_ingress() {
+  if ! have python3; then
+    section "A link that gets its hooks late"
+    skip "python3 missing; skipping"
+    return
+  fi
+  cat >"$WORKDIR/hl-send.py" <<'PY'
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+targets = []
+for family, address in ((socket.AF_INET, "10.41.0.2"), (socket.AF_INET6, "fd41::2")):
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    if family == socket.AF_INET6:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    sock.bind(("", port + 1000))
+    targets.append((sock, (address, port)))
+while True:
+    for sock, target in targets:
+        try:
+            sock.sendto(b"x", target)
+        except OSError:
+            pass
+    time.sleep(0.005)
+PY
+  cat >"$WORKDIR/hl-count.py" <<'PY'
+import os
+import selectors
+import socket
+import sys
+import time
+
+ready = selectors.DefaultSelector()
+seen = {}
+for family, name in ((socket.AF_INET, "v4"), (socket.AF_INET6, "v6")):
+    for port in (5000, 5001, 5002):
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind(("", port))
+        ready.register(sock, selectors.EVENT_READ, f"{name}-{port}")
+        seen[f"{name}-{port}"] = 0
+wrote = 0
+while True:
+    for key, _ in ready.select(0.05):
+        key.fileobj.recv(64)
+        seen[key.data] += 1
+    if time.monotonic() - wrote > 0.05:
+        wrote = time.monotonic()
+        with open(sys.argv[1] + ".new", "w") as out:
+            out.write("".join(f"{name} {count}\n" for name, count in seen.items()))
+        os.replace(sys.argv[1] + ".new", sys.argv[1])
+PY
+  local when
+  for when in start late reload; do late_ingress "$when"; done
+}
+
+late_seen() { # flow, e.g. v4-5000
+  awk -v flow="$1" '$1 == flow { print $2 }' "$WORKDIR/hl-seen"
+}
+
+late_hooked() { # how often the agent must have hooked the link by now
+  [ "$(grep -c "attached config interface wan2" "$LAST_LOG")" -ge "$1" ]
+}
+
+hooked() { # interface of hlr
+  nse hlr ip -d link show dev "$1" | grep -q "prog/xdp"
+}
+
+late_link() { # the link to hl2, with everything it needs to carry traffic
+  ip link add wan2 netns hlr type veth peer name far2 netns hl2
+  nse hl2 ip addr add 10.42.0.2/24 dev far2
+  nse hl2 ip -6 addr add fd42::2/64 dev far2 nodad
+  nse hlr ip addr add 10.42.0.1/24 dev wan2
+  nse hlr ip -6 addr add fd42::1/64 dev wan2 nodad
+  _no_offload hlr wan2
+  _no_offload hl2 far2
+  nse hl2 ip link set far2 up
+  nse hlr ip link set wan2 up
+  nse hl2 ip route add default via 10.42.0.1
+  nse hl2 ip -6 route add default via fd42::1
+}
+
+# At the start only the order of the hooks is tested: what came in before the
+# agent left no state behind. The other two also need the mark that a connection
+# was opened by a packet on its way out.
+late_ingress() { # start|late|reload
+  local when=$1 pids=() family before now i hooks=1
+  case "$when" in
+    start) section "A link that gets its hooks late: at the agent's start" ;;
+    late) section "A link that gets its hooks late: it comes up after the agent" ;;
+    reload) section "A link that gets its hooks late: a reload puts it into the zone" ;;
+  esac
+  ns_add hlr; ns_add hl1; ns_add hl2
+  nse hlr sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  veth_pair hlr wan1 10.41.0.1/24 hl1 far1 10.41.0.2/24
+  add6 hlr wan1 fd41::1/64
+  add6 hl1 far1 fd41::2/64
+  nse hl1 ip route add default via 10.41.0.1
+  nse hl1 ip -6 route add default via fd41::1
+
+  cat >"$WORKDIR/hl-one.toml" <<-EOF
+	default_action = "pass"
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 5001
+	action = "pass"
+	[[interface]]
+	name = "wan1"
+	policy = 1
+	EOF
+  { cat "$WORKDIR/hl-one.toml"; printf '[[interface]]\nname = "wan2"\npolicy = 1\n'; } \
+    >"$WORKDIR/hl-both.toml"
+  cp "$WORKDIR/hl-both.toml" "$WORKDIR/hl.toml"
+  [ "$when" = reload ] && cp "$WORKDIR/hl-one.toml" "$WORKDIR/hl.toml"
+
+  rm -f "$WORKDIR/hl-seen"
+  ip netns exec hl1 python3 -B "$WORKDIR/hl-count.py" "$WORKDIR/hl-seen" >/dev/null 2>&1 &
+  pids+=($!)
+  [ "$when" = late ] || late_link
+  for i in 5000 5001; do
+    ip netns exec hl2 python3 -B "$WORKDIR/hl-send.py" "$i" >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  _AGENTS+=("${pids[@]}")
+  # Neighbours are resolved before the agent, so the first packets get through.
+  sleep 1
+  agent_start hlr -- --iface wan1 --config "$WORKDIR/hl.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  case "$when" in
+    late) late_link ;;
+    reload)
+      sleep 1
+      # First an update that adds the link and fails half way: more port forwards
+      # than the kernel table holds. The link is then what it was before.
+      local reply
+      {
+        cat "$WORKDIR/hl-both.toml"
+        for i in $(seq 1100); do
+          printf '[[port_forward]]\npolicy = 1\nproto = "udp"\nport = %d\ndst_ip = "10.41.0.2"\n' $((20000 + i))
+        done
+      } >"$WORKDIR/hl.toml"
+      reply="$(query reload)"
+      if [ "$reply" != ok ]; then ok "an update that does not fit is refused [$reply]"; else
+        bad "an update that does not fit is refused [reply: $reply]"
+      fi
+      assert_cmd "it had added the link" -- late_hooked 1
+      assert_fail "the link has no hook after it" -- hooked wan2
+      assert_cmd "the other link still has its hook" -- hooked wan1
+      sleep 3 # the gate opens again with the next look at the host's interfaces
+      before="$(late_seen v4-5000)"
+      sleep 1
+      assert_grew "the link carries traffic as before" "$(late_seen v4-5000)" "${before:-0}" 50
+      hooks=2 # the refused update has logged it once
+      cp "$WORKDIR/hl-both.toml" "$WORKDIR/hl.toml"
+      reply="$(query reload)"
+      if [ "$reply" = ok ]; then ok "reload applied"; else bad "reload [reply: $reply]"; fi
+      if late_hooked $hooks; then
+        ok "the reload does not return before the link has its hooks"
+      else
+        bad "the reload does not return before the link has its hooks"
+      fi
+      ;;
+  esac
+  for i in $(seq 50); do
+    late_hooked $hooks && break
+    sleep 0.1
+  done
+  assert_cmd "the link has its hooks" -- late_hooked $hooks
+  if [ "$when" = start ]; then
+    if awk '/attached config interface wan2/ { exit seen } /attached egress firewall/ { seen = 1 }' \
+      "$LAST_LOG"; then
+      ok "every ingress hook is there before the first egress hook"
+    else
+      bad "every ingress hook is there before the first egress hook"
+    fi
+  fi
+  ip netns exec hl2 python3 -B "$WORKDIR/hl-send.py" 5002 >/dev/null 2>&1 &
+  pids+=($!)
+  _AGENTS+=($!)
+  sleep 1
+  cp "$WORKDIR/hl-seen" "$WORKDIR/hl-before"
+  sleep 2
+  for family in v4 v6; do
+    before="$(awk -v flow="$family-5000" '$1 == flow { print $2 }' "$WORKDIR/hl-before")"
+    now="$(late_seen "$family-5000")"
+    # Without this the next check would pass for the wrong reason.
+    i="before the hooks"
+    [ "$when" != start ] || i="before the agent"
+    if [ "${before:-0}" -gt 0 ]; then ok "$family: packets came in $i [$before]"; else
+      bad "$family: packets came in $i [none, the check says nothing]"
+    fi
+    if [ "$now" -eq "$before" ]; then ok "$family: that flow is not let in any more"; else
+      bad "$family: that flow is not let in any more [+$((now - before)) in 2 s]"
+    fi
+    before="$(awk -v flow="$family-5001" '$1 == flow { print $2 }' "$WORKDIR/hl-before")"
+    assert_grew "$family: a flow a rule accepts goes on" "$(late_seen "$family-5001")" "$before" 50
+  done
+  assert_zero_flow v4-5002
+  assert_zero_flow v6-5002
+  assert_cmd "the router's own connection through the link is answered" \
+    -- nse hlr ping -c1 -W2 10.42.0.2
+  agent_stop
+  for i in "${pids[@]}"; do kill -TERM "$i" 2>/dev/null || true; done
+  wait "${pids[@]}" 2>/dev/null || true
+  for i in hlr hl1 hl2; do ip netns del "$i"; done
+}
+
+assert_zero_flow() { # flow that started after the hooks
+  local count
+  count="$(late_seen "$1")"
+  if [ "${count:-1}" -eq 0 ]; then ok "${1%-*}: a new flow is not let in"; else
+    bad "${1%-*}: a new flow is not let in [$count packets]"
+  fi
+}
+
+# Connections that are open while the agent restarts with pinned hooks and while a
+# reload puts a link into the zone: nothing that is allowed may break. TCP here is
+# in the middle of a connection; there is no SYN to come.
+#
+# The topology is that of `late_ingress`. `rule` and `bulk` come from hl2 and a rule
+# accepts them; `none` comes from there too, and no rule does. `back` goes the other
+# way, and the rule is for that direction only; with NAT it is a port forward, whose
+# answers need a hook on the second link. `own` and `far` are the router's own, on
+# either link, and no rule names them. The TCP one on the second link ends when that
+# gets its zone: nothing has tracked it, and its answers are no beginning.
+#
+# With OLD_BIN, the agent is also replaced by that older one and back.
+scenario_running_connections() {
+  if ! have python3 || ! have bpftool; then
+    section "Connections that are open while the hooks change"
+    skip "python3 or bpftool missing; skipping"
+    return
+  fi
+  local plain=$BIN case
+  RUNNING_NEW=$BIN
+  mkdir -p "$WORKDIR/bpf"
+  running_binary "$plain"
+  BIN="$WORKDIR/pinning"
+  for case in routed nat; do
+    # One each: a namespace that is being deleted keeps its links for a while.
+    mount -t bpf bpf "$WORKDIR/bpf" || { bad "a bpffs to pin state in"; break; }
+    running_connections "$case"
+    umount "$WORKDIR/bpf"
+  done
+  BIN=$plain
+}
+
+running_binary() { # the agent to start from now on, with pins of its own
+  cat >"$WORKDIR/pinning" <<-T
+	#!/bin/sh
+	mount --bind "$WORKDIR/bpf" /sys/fs/bpf && exec "$1" "\$@"
+	T
+  chmod +x "$WORKDIR/pinning"
+}
+
+# How many entries of the zone for a TCP server port say that the connection was
+# opened on its way out, and how many there are: "marked/all". An entry that lost
+# its phase or what both sides acknowledged is reported as "broken".
+running_marks() { # server port
+  bpftool map dump pinned "$(echo "$WORKDIR"/bpf/velstra/state-*/FW_FLOWS)" -j | python3 -c '
+import json, struct, sys
+marked = found = 0
+for entry in json.load(sys.stdin):
+    key = bytes(int(x, 16) for x in entry["key"])
+    value = bytes(int(x, 16) for x in entry["value"])
+    policy, = struct.unpack_from("<I", key)
+    if policy != 1 or key[40] != 6 or int(sys.argv[1]) not in struct.unpack_from("<HH", key, 36):
+        continue
+    track, = struct.unpack_from("<I", value, 36)
+    if struct.unpack_from("<I", value, 16)[0] != 3 or track & 3 != 3:
+        sys.exit(print("broken", entry) or 0)
+    found += 1
+    marked += track >> 31
+print(f"{marked}/{found}")' "$1"
+}
+
+running_config() { # routed|nat one|both
+  cat <<-EOF
+	default_action = "pass"
+	[state]
+	persist = true
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7001
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 7001
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7003
+	action = "pass"
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 7004
+	action = "pass"
+	[[interface]]
+	name = "wan1"
+	policy = 1
+	EOF
+  [ "$1" = nat ] && echo 'masquerade = true'
+  [ "$2" = both ] && printf '[[interface]]\nname = "wan2"\npolicy = 1\n'
+  [ "$1" = nat ] && printf '[[port_forward]]\npolicy = 1\nproto = "tcp"\nport = 7003\ndst_ip = "10.42.0.2"\n'
+  return 0
+}
+
+running_agent() {
+  agent_start hlr -- --iface wan1 --config "$WORKDIR/rc.toml" --query-socket "$WORKDIR/query.sock"
+}
+
+still_open() { # label name...
+  local label=$1 open
+  shift
+  echo check >&"${RC[1]}"
+  read -r -t 30 open <&"${RC[0]}"
+  if [ "$open" = "$*" ]; then ok "$label: open are $open"; else
+    bad "$label: open are ${open:-none}, expected $*"
+  fi
+}
+
+running_connections() { # routed|nat
+  local nat=$1 flows=() all rest pid i version got pin="$WORKDIR/bpf/velstra/links/egress-wan2" a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
+  section "Connections that are open while the hooks change: $nat"
+  ns_add hlr; ns_add hl1; ns_add hl2
+  nse hlr sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+  veth_pair hlr wan1 10.41.0.1/24 hl1 far1 10.41.0.2/24
+  add6 hlr wan1 fd41::1/64
+  add6 hl1 far1 fd41::2/64
+  nse hl1 ip route add default via 10.41.0.1
+  nse hl1 ip -6 route add default via fd41::1
+  late_link
+  [ "$nat" = nat ] && back=10.41.0.1
+  flows=(rule4,tcp,hl2,hl1,$a1,7001 rule4u,udp,hl2,hl1,$a1,7001 none4,tcp,hl2,hl1,$a1,7002
+    back4,tcp,hl1,hl2,$back,7003 bulk4,bulk,hl2,hl1,$a1,7004
+    own4,tcp,hlr,hl1,$a1,7005 own4u,udp,hlr,hl1,$a1,7005 far4,tcp,hlr,hl2,$a2,7006 far4u,udp,hlr,hl2,$a2,7006)
+  all="rule4 rule4u none4 back4 bulk4 own4 own4u far4 far4u"
+  if [ "$nat" = routed ]; then
+    flows+=(rule6,tcp,hl2,hl1,fd41::2,7001 none6,tcp,hl2,hl1,fd41::2,7002 back6,tcp,hl1,hl2,fd42::2,7003
+      own6,tcp,hlr,hl1,fd41::2,7005 far6u,udp,hlr,hl2,fd42::2,7006)
+    all+=" rule6 none6 back6 own6 far6u"
+  fi
+  rest="$(tr ' ' '\n' <<<"$all" | grep -v '^none' | tr '\n' ' ')"
+  [ "$nat" = nat ] && all="${all/ back4/}"
+
+  running_config "$nat" one >"$WORKDIR/rc.toml"
+  running_agent || { bad "agent start"; return; }
+  coproc RC { exec python3 -B running-connections.py "${flows[@]}" 2>"$WORKDIR/rc-errors"; }
+  pid=$RC_PID
+  _AGENTS+=("$pid")
+  # shellcheck disable=SC2086
+  still_open "one link without a zone" $all
+  if [ "$nat" = nat ]; then
+    settle 2
+    assert_ge "$LAST_LOG" egress_masqueraded 1 "what leaves is masqueraded"
+  fi
+  agent_stop
+  running_agent || { bad "agent start"; return; }
+  # shellcheck disable=SC2086
+  still_open "after a restart" $all
+
+  # The egress hook of the new link cannot be pinned, so the update fails after its
+  # ingress hook is there.
+  mkdir "$pin"
+  running_config "$nat" both >"$WORKDIR/rc.toml"
+  i="$(query reload)"
+  if [ "$i" != ok ]; then ok "an update that cannot hook the egress side is refused"; else
+    bad "an update that cannot hook the egress side is refused [reply: $i]"
+  fi
+  assert_cmd "it had hooked the ingress side" -- grep -q "attached config interface wan2" "$LAST_LOG"
+  assert_fail "the link has no hook after it" -- hooked wan2
+  assert_cmd "the other link still has its hook" -- hooked wan1
+  # shellcheck disable=SC2086
+  still_open "after the refused update" $all
+  rmdir "$pin"
+  if [ "$nat" = routed ]; then
+    got="$(running_marks 7001)"
+    if [[ "$got" == [1-9]*/* ]]; then ok "no rule has judged the connections to 7001 yet"; else
+      bad "no rule has judged the connections to 7001 yet [marked: $got]"
+    fi
+  fi
+
+  i="$(query reload)"
+  if [ "$i" = ok ]; then ok "reload applied"; else bad "reload [reply: $i]"; fi
+  sleep 3 # An agent that hooks the link at its next poll has done so by then.
+  # shellcheck disable=SC2086
+  still_open "both links in the zone" $(tr ' ' '\n' <<<"${all/ far4 / }" | grep -v '^none')
+  if [ "$nat" = routed ]; then
+    for i in 7001 7004; do
+      got="$(running_marks "$i")"
+      if [[ "$got" == 0/[1-9]* ]]; then ok "the rules have judged the connection to $i"; else
+        bad "the rules have judged the connection to $i [marked: $got]"
+      fi
+    done
+  fi
+  agent_stop
+
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  # A start with both links in the zone, with new connections, and a restart.
+  running_agent || { bad "agent start"; return; }
+  coproc RC { exec python3 -B running-connections.py "${flows[@]}" 2>"$WORKDIR/rc-errors"; }
+  pid=$RC_PID
+  _AGENTS+=("$pid")
+  # shellcheck disable=SC2086
+  still_open "opened with both links in the zone" $rest
+  agent_stop
+  running_agent || { bad "agent start"; return; }
+  # shellcheck disable=SC2086
+  still_open "after a restart" $rest
+  agent_stop
+  if [ -n "${OLD_BIN:-}" ]; then
+    for version in "$OLD_BIN" "$RUNNING_NEW"; do
+      running_binary "$version"
+      running_agent || { bad "agent start"; return; }
+      assert_cmd "its connection state is taken over" -- \
+        grep -q "adopting the connection state" "$LAST_LOG"
+      # shellcheck disable=SC2086
+      still_open "with $(basename "$version")" $rest
+      agent_stop
+    done
+  fi
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  for i in hlr hl1 hl2; do ip netns del "$i"; done
 }
 
 # B9 — SRv6 per-MAC End.DT2U encap. The SRv6 analogue of `overlay_mac_fdb`:
@@ -1591,8 +2041,8 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing
+  overlay_mac_fdb overlay_port_rules block_without_room late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  evpn_multihoming evpn_aliasing bond hook_order
 )
 
 main() {

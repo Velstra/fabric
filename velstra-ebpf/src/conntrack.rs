@@ -395,7 +395,9 @@ fn scratch_key4(key: &mut FirewallKey, flow: &FlowKey) {
     key._pad = [0; 2];
 }
 
-/// 0 = untracked/expired, 1 = valid tracked packet, 2 = invalid transition.
+/// For a packet that has just come in: 0 = untracked/expired, 1 = valid tracked
+/// packet, 2 = invalid transition. Untracked is also what the rules have not
+/// judged the sender of ([`FirewallState::initiator_unjudged`]).
 /// A denied packet never refreshes a connection's idle timeout.
 /// Classification is read-only: observing one expired direction does not own
 /// either map key. The reverse direction can be newer, and another CPU may
@@ -439,7 +441,8 @@ pub(super) fn ct_wanted(key: &FirewallKey, port: u32) -> bool {
 
 #[inline(always)]
 fn classify(key: &FirewallKey, control: u8, egress: u32) -> u8 {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+    let state = unsafe { FW_FLOWS.get(key) };
+    let Some(state) = state.filter(|state| egress != 0 || !state.initiator_unjudged()) else {
         // DP-37: scans and malformed flag combinations never belong to a
         // connection. Port zero marks a non-first fragment (no TCP header).
         if key.proto == ip_proto::TCP
@@ -643,6 +646,7 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
                 .state
                 .track_segment(old_phase, control, segment.ack, segment.window);
         }
+        (*scratch).state.track = (*scratch).state.judged_track(port != 0, opened);
         (*scratch).state.last_seen_ns = now;
         (*scratch).state.age_ns = 0;
         (*scratch).reverse_state = (*scratch).state.reverse();

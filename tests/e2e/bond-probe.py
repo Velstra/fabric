@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Traffic for bond.sh. Clients and servers sit in network namespaces.
+
+    bond-probe.py udp CLIENT SERVER ADDRESS PORT [SOURCE]
+        ten datagrams; prints how many arrived and how many were answered
+    bond-probe.py tcp CLIENT SERVER ADDRESS PORT
+        some megabytes each way in large segments; prints "ok PEER" or the error
+    bond-probe.py stream CLIENT SERVER ADDRESS SECONDS PORT...
+        a datagram per millisecond and port; prints for each port how many
+        arrived and the longest time without one, in milliseconds
+    bond-probe.py hook SOCKET INTERFACE
+        how the agent says it is attached: the mode, and "warning" or "error"
+    bond-probe.py query SOCKET WORDS
+        the agent's answer
+"""
+
+import ctypes
+import json
+import socket
+import sys
+import threading
+import time
+
+NEWNET = 0x40000000
+SIZE = 4_000_000
+
+
+def enter(name):
+    with open(f"/run/netns/{name}", "rb") as handle:
+        if ctypes.CDLL(None, use_errno=True).setns(handle.fileno(), NEWNET):
+            raise OSError(ctypes.get_errno(), name)
+
+
+def bound(namespace, address, port, kind):
+    enter(namespace)
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    sock = socket.socket(family, kind)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if family == socket.AF_INET6:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    sock.bind(("", port))
+    return sock
+
+
+def client(namespace, address, kind, source=None):
+    enter(namespace)
+    sock = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, kind)
+    if source:
+        sock.setsockopt(socket.IPPROTO_IP, 15, 1)  # IP_FREEBIND: the address may be anyone's
+        sock.bind((source, 0))
+    return sock
+
+
+def drain(sock):
+    packets = []
+    while True:
+        try:
+            packets.append(sock.recvfrom(2048))
+        except (BlockingIOError, socket.timeout):
+            return packets
+
+
+def udp(there, here, address, port, source=None):
+    server = bound(here, address, int(port), socket.SOCK_DGRAM)
+    sender = client(there, address, socket.SOCK_DGRAM, source)
+    server.setblocking(False)
+    sender.setblocking(False)
+    arrived = 0
+    for _ in range(10):
+        sender.sendto(b"probe", (address, int(port)))
+        time.sleep(0.03)
+        for data, peer in drain(server):
+            arrived += 1
+            server.sendto(data, peer)
+    time.sleep(0.2)
+    print(arrived, len(drain(sender)))
+
+
+def take(sock, size):
+    left = size
+    while left:
+        data = sock.recv(min(left, 1 << 20))
+        if not data or data.strip(b"x"):
+            raise OSError("the stream is broken")
+        left -= len(data)
+
+
+def tcp(there, here, address, port):
+    server = bound(here, address, int(port), socket.SOCK_STREAM)
+    server.listen()
+    server.settimeout(10)
+    result = []
+
+    def serve():
+        try:
+            sock, peer = server.accept()
+            sock.settimeout(10)
+            take(sock, SIZE)
+            sock.sendall(b"x" * SIZE)
+            result.append(peer[0])
+        except OSError as error:
+            result.append(f"server: {error}")
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        sock = client(there, address, socket.SOCK_STREAM)
+        sock.settimeout(10)
+        sock.connect((address, int(port)))
+        sock.sendall(b"x" * SIZE)
+        take(sock, SIZE)
+        thread.join()
+        print("ok", result[0])
+    except OSError as error:
+        print("failed:", error)
+
+
+def stream(there, here, address, seconds, *ports):
+    servers = {int(p): bound(here, address, int(p), socket.SOCK_DGRAM) for p in ports}
+    sender = client(there, address, socket.SOCK_DGRAM)
+    start = time.monotonic()
+    last = dict.fromkeys(servers, start)
+    count = dict.fromkeys(servers, 0)
+    gap = dict.fromkeys(servers, 0.0)
+    for server in servers.values():
+        server.setblocking(False)
+    while (now := time.monotonic()) < start + float(seconds):
+        for port, server in servers.items():
+            try:
+                sender.sendto(b"probe", (address, port))
+            except OSError:
+                pass  # no route while the links change
+            if drain(server):
+                count[port] += 1
+                gap[port] = max(gap[port], now - last[port])
+                last[port] = now
+        time.sleep(0.001)
+    for port in servers:
+        longest = max(gap[port], time.monotonic() - last[port])
+        print(port, count[port], round(longest * 1000))
+
+
+def query(path, words):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect(path)
+        sock.sendall(words.encode() + b"\n")
+        sock.shutdown(socket.SHUT_WR)
+        return sock.makefile().read()
+
+
+def hook(path, interface):
+    answer = json.loads(query(path, "hooks"))[interface]
+    print(answer.pop("xdp"), *answer)
+
+
+{
+    "udp": udp,
+    "tcp": tcp,
+    "stream": stream,
+    "hook": hook,
+    "query": lambda *words: print(query(*words), end=""),
+}[sys.argv[1]](*sys.argv[2:])

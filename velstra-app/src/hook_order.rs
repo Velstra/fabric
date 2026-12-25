@@ -1,0 +1,469 @@
+//! Attaching the XDP program to an interface below one that has it already.
+//!
+//! The kernel refuses that: a VLAN that got its zone first would keep the
+//! interface below it unfiltered. So the hooks above come off, the one below
+//! goes on, and then those above again, from the bottom up. Meanwhile
+//! [`PROGRAM`] drops what these interfaces receive, at the TC ingress hook. It
+//! is a filter and not a link: if the agent dies in between, it stays, and the
+//! next agent takes it away once the hooks are on.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use aya::{
+    Ebpf,
+    programs::{
+        ProgramError, SchedClassifier, Xdp, XdpMode,
+        tc::{
+            NlOptions, TcAttachOptions, TcAttachType, TcError, TcHandle, qdisc_add_clsact,
+            qdisc_detach_program,
+        },
+        xdp::XdpLink,
+    },
+};
+use log::{info, warn};
+
+use crate::{
+    firewall::{AttachMode, InterfaceLink, attach_with_fallback},
+    persist::Persist,
+    port_numbers::KernelPortNumbers,
+    xdp_devices,
+};
+
+pub const PROGRAM: &str = "velstra_hold";
+
+/// Before what shapes or redirects at the same hook, and beside the HA guard,
+/// which has the same priority and handle 1.
+const PRIORITY: u16 = 1;
+const HANDLE: TcHandle = TcHandle::new(0, 2);
+
+/// What outlives a single attempt to attach.
+#[derive(Default)]
+pub struct HookOrder {
+    /// Interfaces [`PROGRAM`] is on, and whether they had a hook before.
+    closed: BTreeMap<String, bool>,
+    /// Interfaces that could not be hooked with those above taken off, and which
+    /// those were. Trying again would only interrupt them again.
+    given_up: BTreeMap<String, Vec<String>>,
+}
+
+impl HookOrder {
+    pub fn is_closed(&self, iface: &str) -> bool {
+        self.closed.contains_key(iface)
+    }
+
+    /// What is no longer to be hooked and never was is as it was before. One
+    /// that had a hook stays closed.
+    pub fn open_unused(&mut self, configured: &BTreeSet<String>) {
+        self.closed.retain(|iface, had_hook| {
+            *had_hook
+                || configured.contains(iface)
+                || open(iface).inspect_err(|error| warn!("{error:#}")).is_err()
+        });
+    }
+}
+
+/// Open what an earlier agent left closed, except what this one has not hooked.
+pub fn open_after_start(unhooked: &BTreeSet<String>) -> Result<()> {
+    interfaces()?
+        .iter()
+        .filter(|iface| !unhooked.contains(*iface))
+        .try_for_each(|iface| open(iface))
+}
+
+pub struct Hooks<'a> {
+    pub ebpf: &'a mut Ebpf,
+    pub links: &'a mut BTreeMap<String, InterfaceLink<XdpLink>>,
+    pub attached: &'a mut Vec<(String, XdpMode)>,
+    /// The hooks of closed ports. One that is attached here is switched over.
+    pub closed: &'a mut BTreeMap<String, (XdpMode, InterfaceLink<XdpLink>)>,
+    pub order: &'a mut HookOrder,
+    pub devices: &'a xdp_devices::Shared,
+    pub numbers: &'a mut KernelPortNumbers,
+    pub persist: Option<&'a Persist>,
+    pub mode: AttachMode,
+    /// The interfaces the configuration names.
+    pub configured: BTreeSet<String>,
+}
+
+impl Hooks<'_> {
+    /// Attach the (loaded) program to `iface`.
+    pub fn attach(&mut self, iface: &str) -> Result<XdpMode> {
+        let result = self.attach_in_order(iface);
+        if let Err(error) = &result {
+            // The `hooks` query gives the whole reason, not only the last try's.
+            xdp_devices::lock(self.devices).failed(iface, error)?;
+        }
+        result
+    }
+
+    fn attach_in_order(&mut self, iface: &str) -> Result<XdpMode> {
+        if let Some(bond) = self.bond_above(iface) {
+            bail!("{iface} is a member of {bond}, whose program runs on its members already");
+        }
+        self.release_members(iface)?;
+        let refused = match self.attach_one(iface) {
+            Ok(mode) => {
+                self.order.given_up.remove(iface);
+                if self.order.is_closed(iface) {
+                    self.open(iface)?;
+                }
+                return Ok(mode);
+            }
+            Err(error) => error,
+        };
+        let above = above(iface, &|name| self.is_hooked(name), &uppers)?;
+        if above.is_empty() {
+            return Err(refused);
+        }
+        if self.order.given_up.get(iface) == Some(&above) {
+            // Those above have their hooks again.
+            if self.order.is_closed(iface) {
+                self.open(iface)?;
+            }
+            return Err(refused.context("not tried again until the interfaces above change"));
+        }
+        info!(
+            "{iface}: attaching below {}; what they receive is dropped meanwhile",
+            above.join(", ")
+        );
+        match self.attach_below(iface, &above) {
+            Ok(mode) => {
+                self.order.given_up.remove(iface);
+                Ok(mode)
+            }
+            Err(error) => {
+                self.order.given_up.insert(iface.to_owned(), above);
+                Err(error)
+            }
+        }
+    }
+
+    /// An interface that became a member of the bond `iface` after it had a hook
+    /// of its own would keep the bond out of native mode.
+    fn release_members(&mut self, iface: &str) -> Result<()> {
+        let members = linked(iface, "lower_")?;
+        let left: Vec<String> = members
+            .into_iter()
+            .filter(|name| is_bond(iface) && self.is_hooked(name))
+            .filter(|name| !self.configured.contains(name))
+            .collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        if !self.order.is_closed(iface) {
+            self.close(iface)?;
+        }
+        info!(
+            "{iface}: taking the hooks off its members {}",
+            left.join(", ")
+        );
+        left.iter().try_for_each(|name| self.detach(name))
+    }
+
+    fn attach_below(&mut self, iface: &str, above: &[String]) -> Result<XdpMode> {
+        let mut closed = Vec::new();
+        for name in above.iter().map(String::as_str).chain([iface]) {
+            if self.order.is_closed(name) {
+                continue;
+            }
+            if let Err(error) = self.close(name) {
+                self.open_all(&closed)?;
+                return Err(error);
+            }
+            closed.push(name.to_owned());
+        }
+        // Pins of an earlier agent that this configuration has no use for go too.
+        let wanted: Vec<&String> = above
+            .iter()
+            .filter(|name| self.links.contains_key(*name))
+            .collect();
+        for name in above.iter().rev() {
+            self.detach(name)?;
+        }
+        let mut result = self.attach_one(iface);
+        for name in &wanted {
+            if result.is_ok()
+                && let Err(error) = self.attach_one(name)
+            {
+                result = Err(error);
+            }
+        }
+        if let Err(error) = result {
+            // Back to what it was. What fails now stays closed.
+            for name in wanted.iter().rev() {
+                self.detach(name)?;
+            }
+            self.detach(iface)?;
+            for name in &wanted {
+                self.attach_one(name).with_context(|| {
+                    format!(
+                        "{error:#}; {} dropped until the hooks are back",
+                        closed.join(", ")
+                    )
+                })?;
+            }
+            self.open_all(&closed)?;
+            return Err(error);
+        }
+        self.open_all(&closed)?;
+        result
+    }
+
+    /// The natively hooked bond `iface` is a member of.
+    fn bond_above(&self, iface: &str) -> Option<String> {
+        let native = |name: &str| {
+            self.attached
+                .iter()
+                .any(|(attached, mode)| attached == name && !matches!(mode, XdpMode::Skb))
+        };
+        uppers(iface)
+            .into_iter()
+            .flatten()
+            .find(|name| native(name) && is_bond(name))
+    }
+
+    fn is_hooked(&self, name: &str) -> bool {
+        self.links.contains_key(name)
+            // A closed port is not taken off: nothing else keeps it closed.
+            || (!self.closed.contains_key(name)
+                && self.pins(name).is_ok_and(|pins| !pins.is_empty()))
+    }
+
+    fn pins(&self, name: &str) -> Result<Vec<std::path::PathBuf>> {
+        let Some(persist) = self.persist else {
+            return Ok(Vec::new());
+        };
+        let pins = persist.xdp_pins(name)?;
+        Ok(pins.into_iter().map(|(_, path)| path).collect())
+    }
+
+    fn attach_one(&mut self, iface: &str) -> Result<XdpMode> {
+        let program: &mut Xdp = self
+            .ebpf
+            .program_mut("velstra")
+            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
+            .try_into()?;
+        let held = self.closed.remove(iface);
+        // Written down before the first packet reaches the program.
+        xdp_devices::lock(self.devices).attaching(iface)?;
+        let (mode, link) = attach_with_fallback(
+            program,
+            iface,
+            self.mode,
+            self.persist,
+            held,
+            Some(&mut *self.numbers),
+        )
+        .or_else(|error| {
+            xdp_devices::lock(self.devices).failed(iface, &error)?;
+            Err(error)
+        })?;
+        xdp_devices::lock(self.devices).attached(iface, !matches!(mode, XdpMode::Skb))?;
+        self.links.insert(iface.to_owned(), link);
+        self.attached.retain(|(name, _)| name != iface);
+        self.attached.push((iface.to_owned(), mode));
+        Ok(mode)
+    }
+
+    fn detach(&mut self, iface: &str) -> Result<()> {
+        self.links.remove(iface);
+        self.attached.retain(|(name, _)| name != iface);
+        for pin in self.pins(iface)? {
+            crate::persist::remove_pin(&pin)?;
+        }
+        xdp_devices::lock(self.devices).detached(iface)
+    }
+
+    fn close(&mut self, iface: &str) -> Result<()> {
+        // One that is there already is as good.
+        let _ = qdisc_add_clsact(iface);
+        let program: &mut SchedClassifier = self
+            .ebpf
+            .program_mut(PROGRAM)
+            .ok_or_else(|| anyhow!("eBPF object has no `{PROGRAM}` program"))?
+            .try_into()?;
+        if program.fd().is_err() {
+            program
+                .load()
+                .with_context(|| format!("loading {PROGRAM}"))?;
+        }
+        let options = NlOptions {
+            priority: PRIORITY,
+            handle: HANDLE,
+            ..NlOptions::default()
+        };
+        let options = TcAttachOptions::Netlink(options);
+        match program.attach_with_options(iface, TcAttachType::Ingress, options) {
+            // Dropped, it would take the filter away with the agent.
+            Ok(id) => std::mem::forget(program.take_link(id)?),
+            // Still there from an earlier agent.
+            Err(ProgramError::TcError(TcError::NetlinkError(error)))
+                if error.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(error) => return Err(error).with_context(|| format!("closing {iface}")),
+        }
+        let had_hook = self.links.contains_key(iface);
+        self.order.closed.insert(iface.to_owned(), had_hook);
+        Ok(())
+    }
+
+    fn open(&mut self, iface: &str) -> Result<()> {
+        open(iface)?;
+        self.order.closed.remove(iface);
+        Ok(())
+    }
+
+    fn open_all(&mut self, ifaces: &[String]) -> Result<()> {
+        ifaces.iter().rev().try_for_each(|iface| self.open(iface))
+    }
+}
+
+fn open(iface: &str) -> Result<()> {
+    match qdisc_detach_program(iface, TcAttachType::Ingress, PROGRAM) {
+        Ok(()) => info!("{iface}: open again"),
+        Err(TcError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // Without a clsact qdisc, or without the interface, there is no filter.
+        Err(TcError::NetlinkError(error))
+            if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENODEV)) => {}
+        Err(error) if !exists(iface) => warn!("{iface} went away: {error}"),
+        Err(error) => return Err(error).with_context(|| format!("opening {iface} again")),
+    }
+    Ok(())
+}
+
+fn is_bond(iface: &str) -> bool {
+    Path::new("/sys/class/net")
+        .join(iface)
+        .join("bonding")
+        .exists()
+}
+
+fn exists(iface: &str) -> bool {
+    Path::new("/sys/class/net").join(iface).exists()
+}
+
+fn interfaces() -> Result<Vec<String>> {
+    let entries = std::fs::read_dir("/sys/class/net").context("listing the interfaces")?;
+    Ok(entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect())
+}
+
+/// Lower interfaces first, so that none has to be attached below another.
+pub fn sort(ifaces: &mut [String]) {
+    ifaces.sort_by_cached_key(|name| depth(name));
+}
+
+/// How many interfaces there are below `iface`, one below the other.
+pub fn depth(iface: &str) -> usize {
+    depth_from(iface, 0)
+}
+
+fn depth_from(iface: &str, above: usize) -> usize {
+    // Interfaces are not stacked deeper than this; a loop ends here as well.
+    const DEEPEST: usize = 8;
+    if above == DEEPEST {
+        return above;
+    }
+    linked(iface, "lower_")
+        .unwrap_or_default()
+        .iter()
+        .map(|lower| depth_from(lower, above + 1))
+        .max()
+        .unwrap_or(above)
+}
+
+fn uppers(iface: &str) -> Result<BTreeSet<String>> {
+    linked(iface, "upper_")
+}
+
+/// The interfaces the kernel calls `upper_` or `lower_` of `iface`.
+pub fn linked(iface: &str, prefix: &str) -> Result<BTreeSet<String>> {
+    let path = Path::new("/sys/class/net").join(iface);
+    let read = || -> std::io::Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        for entry in std::fs::read_dir(&path)? {
+            if let Some(name) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(prefix))
+            {
+                found.insert(name.to_owned());
+            }
+        }
+        Ok(found)
+    };
+    match read() {
+        Ok(found) => Ok(found),
+        Err(_) if !path.exists() => Ok(BTreeSet::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The hooked interfaces that keep the kernel from attaching to `iface`, each
+/// before those above it. An interface without a hook hides those above it.
+fn above(
+    iface: &str,
+    hooked: &dyn Fn(&str) -> bool,
+    uppers: &dyn Fn(&str) -> Result<BTreeSet<String>>,
+) -> Result<Vec<String>> {
+    fn visit(
+        iface: &str,
+        hooked: &dyn Fn(&str) -> bool,
+        uppers: &dyn Fn(&str) -> Result<BTreeSet<String>>,
+        seen: &mut BTreeSet<String>,
+        found: &mut Vec<String>,
+    ) -> Result<()> {
+        for name in uppers(iface)? {
+            if hooked(&name) && seen.insert(name.clone()) {
+                visit(&name, hooked, uppers, seen, found)?;
+                found.push(name);
+            }
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    visit(iface, hooked, uppers, &mut BTreeSet::new(), &mut found)?;
+    found.reverse();
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(iface: &str, hooked: &[&str]) -> Vec<String> {
+        let uppers = |name: &str| {
+            let above: &[&str] = match name {
+                "eth0" => &["bond0"],
+                "bond0" => &["br0", "bond0.20"],
+                "bond0.20" => &["br0"],
+                "br0" => &["br0.30"],
+                _ => &[],
+            };
+            Ok(above.iter().map(|name| name.to_string()).collect())
+        };
+        above(iface, &|name| hooked.contains(&name), &uppers).unwrap()
+    }
+
+    #[test]
+    fn what_is_above_comes_bottom_up() {
+        assert_eq!(of("bond0", &["bond0.20"]), ["bond0.20"]);
+        assert_eq!(
+            of("bond0", &["br0", "bond0.20", "br0.30"]),
+            ["bond0.20", "br0", "br0.30"]
+        );
+        assert_eq!(of("br0.30", &["br0"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_interface_without_a_hook_hides_those_above_it() {
+        assert_eq!(of("eth0", &["bond0.20"]), Vec::<String>::new());
+        assert_eq!(of("bond0", &["br0.30"]), Vec::<String>::new());
+    }
+}

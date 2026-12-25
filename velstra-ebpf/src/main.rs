@@ -71,6 +71,7 @@ mod frag_nat;
 mod generic_nat;
 mod icmp_nat;
 mod icmp_related;
+mod ingress;
 mod link_layer;
 mod napt_domain;
 mod pmtu;
@@ -171,6 +172,12 @@ pub fn velstra_ha_exit(_ctx: RawTracePointContext) -> u32 {
         }
     }
     0
+}
+/// Drops what an interface receives while its XDP program is off, see
+/// `hook_order.rs` in the agent.
+#[classifier]
+pub fn velstra_hold(_ctx: TcContext) -> i32 {
+    TC_ACT_SHOT as i32
 }
 /// Netlink-attached ingress AND egress fallback. Its kernel attachment and map
 /// pins survive agent exit, including orderly shutdown of the ordinary hooks.
@@ -1418,7 +1425,7 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
     let target = unsafe { LOCAL_PORTS.get(&LocalMacKey::new(vni, mac)) }
         .copied()
         .unwrap_or(0);
-    if target == 0 || target == ctx.ingress_ifindex() as u32 {
+    if target == 0 || target == ingress::ifindex() {
         return Ok(None);
     }
     // Native XDP redirect bypasses the destination's TC egress hook. Apply
@@ -1754,7 +1761,7 @@ const NEED_GUEST_DELIVERY: u32 = u32::MAX - 1;
 
 #[xdp]
 pub fn velstra_guest_delivery(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     if !configuration_ready() || !epoch::unchanged(epoch::snapshot()) {
@@ -1786,7 +1793,7 @@ pub fn velstra_guest_delivery(ctx: XdpContext) -> u32 {
 /// because the redirect skips that hook. Anything it cannot decide is refused.
 #[xdp]
 pub fn velstra_guest_v6(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32)
+    if !ha_permits(ingress::ifindex())
         || !configuration_ready()
         || !epoch::unchanged(epoch::snapshot())
     {
@@ -1845,7 +1852,7 @@ fn guest_rules_v6(ctx: &XdpContext, target: u32) -> Result<bool, ()> {
 #[xdp]
 pub fn velstra_guest_v6_state(ctx: XdpContext) -> u32 {
     let before = epoch::snapshot();
-    if !ha_permits(ctx.ingress_ifindex() as u32) || !epoch::unchanged(before) {
+    if !ha_permits(ingress::ifindex()) || !epoch::unchanged(before) {
         return xdp_action::XDP_DROP;
     }
     let (Some(target), Some(slot), Some(key)) = (
@@ -1889,7 +1896,11 @@ pub fn velstra_guest_v6_state(ctx: XdpContext) -> u32 {
 #[xdp]
 pub fn velstra(ctx: XdpContext) -> u32 {
     icmp_related::reset_xdp();
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ingress::enter(&ctx) {
+        bump(Counter::DroppedDefault);
+        return xdp_action::XDP_DROP;
+    }
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     if !configuration_ready() {
@@ -1934,13 +1945,10 @@ pub fn velstra(ctx: XdpContext) -> u32 {
 #[xdp]
 pub fn velstra_related(ctx: XdpContext) -> u32 {
     let before = epoch::snapshot();
-    if !ha_permits(ctx.ingress_ifindex() as u32)
-        || !configuration_ready()
-        || !epoch::unchanged(before)
-    {
+    if !ha_permits(ingress::ifindex()) || !configuration_ready() || !epoch::unchanged(before) {
         return xdp_action::XDP_DROP;
     }
-    let policy = unsafe { IFACE_POLICY.get(&(ctx.ingress_ifindex() as u32)) }
+    let policy = unsafe { IFACE_POLICY.get(&(ingress::ifindex())) }
         .copied()
         .unwrap_or(0);
     let cfg = unsafe { CONFIG.get(&policy) }
@@ -1962,7 +1970,7 @@ pub fn velstra_related(ctx: XdpContext) -> u32 {
 #[xdp]
 pub fn velstra_main(ctx: XdpContext) -> u32 {
     reset_v4_state();
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     let before = epoch::snapshot();
@@ -2017,8 +2025,8 @@ pub fn velstra_v4_state(ctx: XdpContext) -> u32 {
         || before != epoch::snapshot()
         || !epoch::unchanged(before)
         || !configuration_ready()
-        || !ha_permits(ctx.ingress_ifindex() as u32)
-        || s.ifindex != ctx.ingress_ifindex() as u32
+        || !ha_permits(ingress::ifindex())
+        || s.ifindex != ingress::ifindex()
         || s.frame_len != (ctx.data_end() - ctx.data()) as u64
         || !(Ipv4Hdr::LEN as u16..=60).contains(&s.ihl_bytes)
         || s.ihl_bytes & 3 != 0
@@ -2052,7 +2060,7 @@ pub fn velstra_v4_state(ctx: XdpContext) -> u32 {
 /// IPv6 firewall tail: independent verifier state and stack from IPv4/NAT.
 #[xdp]
 pub fn velstra_v6(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     let before = epoch::snapshot();
@@ -2078,7 +2086,7 @@ pub fn velstra_v6(ctx: XdpContext) -> u32 {
 /// fresh stack before redirecting to a controller-bound local tenant port.
 #[xdp]
 pub fn velstra_local(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     let before = epoch::snapshot();
@@ -3790,7 +3798,7 @@ fn apply_nat(ctx: &XdpContext, nat: &Nat, reverse: bool, proto: u8) -> Result<()
 /// comment had not caught up.
 #[inline(never)]
 fn port_identity_ok(ctx: &XdpContext) -> bool {
-    let ingress_if = ctx.ingress_ifindex() as u32;
+    let ingress_if = ingress::ifindex();
     let Some(bound) = (unsafe { PORT_BINDINGS.get(&ingress_if) }) else {
         // No binding: not a tenant port, and not our question.
         return true;
@@ -4029,7 +4037,7 @@ fn port_frame_ok(ctx: &XdpContext) -> bool {
     };
     let kind = u16::from_be(unsafe { (*eth).ether_type });
     matches!(kind, ETHERTYPE_IPV4 | ETHERTYPE_IPV6 | ETHERTYPE_ARP)
-        || port_flags(ctx.ingress_ifindex() as u32) & PORT_POLICED == 0
+        || port_flags(ingress::ifindex()) & PORT_POLICED == 0
         || guest_frame_passes(ctx.data(), ctx.data_end(), kind)
 }
 
@@ -4041,7 +4049,7 @@ fn port_frame_ok(ctx: &XdpContext) -> bool {
 /// tail call below it lands in a subprogram and the verifier refuses it.
 #[inline(never)]
 fn port_rate_ok(ctx: &XdpContext) -> bool {
-    let ingress_if = ctx.ingress_ifindex() as u32;
+    let ingress_if = ingress::ifindex();
     let Some(ptr) = PORT_LIMITS.get_ptr_mut(&ingress_if) else {
         // No ceiling on this port, which is every port nobody set one on.
         return true;
@@ -4237,7 +4245,7 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
     // The packet's ingress interface selects its policy (tenant); absent any
     // mapping it falls into policy 0, the default. All firewall lookups are then
     // scoped by that policy id, so one program enforces many tenants' rules.
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = ingress::ifindex();
     let policy_id = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
     // The overlay segment is independent of the firewall policy (a port's
     // security group vs. its virtual network). `0` ⇒ local-only, no encap.
@@ -4716,8 +4724,8 @@ pub fn velstra_v4_verdict(ctx: XdpContext) -> u32 {
         || before != epoch::snapshot()
         || !epoch::unchanged(before)
         || !configuration_ready()
-        || !ha_permits(ctx.ingress_ifindex() as u32)
-        || v.ifindex != ctx.ingress_ifindex() as u32
+        || !ha_permits(ingress::ifindex())
+        || v.ifindex != ingress::ifindex()
         || v.frame_len != (ctx.data_end() - ctx.data()) as u64
         || !(Ipv4Hdr::LEN as u16..=60).contains(&v.ihl_bytes)
         || v.ihl_bytes & 3 != 0
@@ -4894,7 +4902,7 @@ fn try_velstra_v4_verdict(ctx: &XdpContext, v: &V4Verdict) -> Result<u32, ()> {
 /// program filled immediately before tail-calling.
 #[xdp]
 pub fn velstra_forward(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     let before = epoch::snapshot();
@@ -5020,7 +5028,7 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
     // with a wrong header checksum, which the kernel then dropped (DP-31).
     let mut ttl = s.ttl;
     let mut ip_checksum = s.checksum;
-    if !link_layer::raw_ip(ctx.ingress_ifindex() as u32) {
+    if !link_layer::raw_ip(ingress::ifindex()) {
         match try_synproxy(
             ctx,
             ihl_bytes,
@@ -5047,7 +5055,7 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
         let target = unsafe { LOCAL_PORTS.get(&LocalMacKey::new(s.vni, mac)) }
             .copied()
             .unwrap_or(0);
-        if target != 0 && target != ctx.ingress_ifindex() as u32 {
+        if target != 0 && target != ingress::ifindex() {
             let _ = unsafe { VELSTRA_PROGS.tail_call(ctx, 3) };
             return Ok(xdp_action::XDP_DROP);
         }
@@ -5106,7 +5114,7 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
 
     // Raw-IP links have no L2 next-hop header. Let the kernel FIB route the
     // classified and NAT-translated packet, including its TC egress policy.
-    if link_layer::raw_ip(ctx.ingress_ifindex() as u32) {
+    if link_layer::raw_ip(ingress::ifindex()) {
         bump(Counter::from_u32(s.fw_counter).unwrap_or(Counter::PassedRule));
         return Ok(xdp_action::XDP_PASS);
     }
@@ -5307,7 +5315,7 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // the real IPv6 source, and source validation reads the real header.
     let meta = PacketMeta::new([0; 4], [0; 4], proto, src_port, dst_port, payload_len);
 
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = ingress::ifindex();
     let port = port_flags(ifindex);
     if !judged && (port & PORT_POLICED != 0 || guest_bound(port)) {
         bump(Counter::DroppedDefault);
@@ -5454,7 +5462,7 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
 /// so the verifier does not have to explore their Cartesian product.
 #[xdp]
 pub fn velstra_v6_state(ctx: XdpContext) -> u32 {
-    if !ha_permits(ctx.ingress_ifindex() as u32) {
+    if !ha_permits(ingress::ifindex()) {
         return xdp_action::XDP_DROP;
     }
     let before = epoch::snapshot();
@@ -6184,7 +6192,7 @@ fn try_arp(ctx: &XdpContext) -> Result<u32, ()> {
     {
         return Ok(xdp_action::XDP_PASS);
     }
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = ingress::ifindex();
     let vni = unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0);
     if vni == 0 {
         return Ok(xdp_action::XDP_PASS);
@@ -6256,7 +6264,7 @@ fn try_nd(ctx: &XdpContext) -> Result<Option<u32>, ()> {
     {
         return Ok(None);
     }
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = ingress::ifindex();
     let vni = unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0);
     if vni == 0 {
         return Ok(None);
@@ -6381,7 +6389,7 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
     // SIDs and have its inner frame injected past tenant isolation. (Trusted-source
     // auth against `SRV6_PEERS` — the C2 analogue of `VTEP_PEERS` — is enforced
     // below, once the packet is confirmed to be a decap candidate.)
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = ingress::ifindex();
     if unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0) != 0 {
         return Ok(None);
     }
@@ -7251,7 +7259,7 @@ fn try_port_forward(
     // internal-to-internal traffic to the same port. Plain appliance DNAT also
     // requires a real local address; transit Fabric rules can opt out.
     let local = !target.requires_local_destination()
-        || local_ipv4_destination(ctx.ingress_ifindex() as u32, dst_addr);
+        || local_ipv4_destination(ingress::ifindex(), dst_addr);
     if !target.matches_destination(dst_addr, local) {
         return Ok(None);
     }
@@ -7753,7 +7761,7 @@ fn synproxy_client(
     // sequence number, so only the server's direction ever needs translating.
     let client_isn = seq.wrapping_sub(1);
     let _ = SYN_FLOWS.insert(&key, &SynFlow::pending(cookie, client_isn), 0);
-    let policy = unsafe { IFACE_POLICY.get(&(ctx.ingress_ifindex() as u32)) }
+    let policy = unsafe { IFACE_POLICY.get(&(ingress::ifindex())) }
         .copied()
         .unwrap_or(0);
     if ct_cookie_admitted(
@@ -7765,7 +7773,7 @@ fn synproxy_client(
             dst_port,
             ip_proto::TCP,
         ),
-        ctx.ingress_ifindex() as u32,
+        ingress::ifindex(),
     )
     .failed()
     {

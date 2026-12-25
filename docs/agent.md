@@ -20,6 +20,20 @@ sudo ./target/release/velstra run --iface lab0 --xdp-mode skb \
 
 The agent reports its attachment and counters. Ctrl-C detaches it. Use `--iface` more than once when forward and return traffic enter different interfaces. Enable `--egress` only when outbound policy is intended for that host.
 
+## Bonds and VLANs
+
+Name the bond with `--iface`, not its members. In native mode the kernel runs the program on the members, and the agent assigns what a member receives to its bond. It follows members that join and leave. A frame from a device the agent has not assigned is dropped and counted as `dropped_default`.
+
+- **Keep VLAN tags in the frame.** If an interface and a VLAN on it have different policies, turn off tag stripping with `ethtool -K DEVICE rxvlan off`, on a bond for each member. Otherwise the policy of the interface judges the VLAN's frames first. What it refuses does not reach the VLAN, and what it forwards itself, by a route, a load balancer or an overlay, leaves without the policy of the VLAN. The agent warns about it.
+- **Set a member down before you remove it from the bond.**
+- **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
+
+### An interface that gets its policy later
+
+The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next start removes it.
+
+A member of a natively hooked bond gets no program of its own. The `hooks` query on the agent's query socket says for each interface how the program is attached, or why it is not.
+
 ## Live updates
 
 During a full policy replacement, the agent closes the packet gate and drains existing kernel readers before changing maps. Arriving packets are dropped, not buffered. If applying a replacement fails, it attempts to restore the previous state. A failed restoration keeps the gate closed. If the interfaces or addresses of the host change meanwhile, the agent writes the rules again, up to three times, and then leaves the gate closed until it looks at the host again, which it does every 2 seconds. An interface that only appears does not count, unless it belongs to a filtered one (as a VLAN, a tunnel or a member): it gets its rules with the next update. The log says how long the gate was closed. The update barrier requires Linux global membarrier support and a kernel without `nohz_full` isolation. This mechanism applies while the agent runs.
@@ -34,6 +48,16 @@ stateDiagram-v2
   Restoring --> Open: previous state restored
   Restoring --> HeldClosed: restore failed
 ```
+
+### What a tracked connection admits
+
+A stateful zone tracks a connection when a packet of it comes in and the rules admit it, or when one leaves through an interface of the zone. In the first case both directions pass from then on. In the second case only the answers do: a packet of the side that opened the connection, coming in through an interface of the zone, is judged by the rules like a new one. If they admit it, both directions pass.
+
+So a running connection that already leaves through an interface of the zone, and that the rules admit, keeps running when the link of its initiator is put into the same zone. One that this host itself opened over that link is different: until then nothing tracked it. Its UDP is tracked with the next packet it sends. Its TCP has no opening packet any more, so the answers are refused under `default_action = "drop"` unless a rule admits them, and the connection has to be opened again.
+
+A session into the host itself that was open before keeps running only if a rule admits it, because every packet of it is judged as a new one. If that rule has a rate limit, each of those packets counts against it. Open the session again, then only its first packet does.
+
+Tracked connections that a high-availability peer sent, or that an older agent left behind, admit both directions.
 
 ### Connections a narrower policy refuses
 

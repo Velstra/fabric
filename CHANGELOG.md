@@ -183,6 +183,26 @@
   longer apply its configuration. It blocked all traffic, and did not start
   again after a restart.
 
+- **The policy of a bond holds in native XDP mode.** The kernel runs the program
+  on the members of a bond and names the member as the incoming interface. What
+  is configured for the bond (policy, source validation, address translation,
+  the fence of a high-availability standby) was looked up under the member and
+  not found, and the global policy applied. The agent now assigns the members to
+  their bond before it attaches and follows members that join and leave. A frame
+  from a device that is not assigned is dropped. The agent warns if a device
+  strips the VLAN tags its VLANs are told apart by. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **An interface below one with a policy can get its own.** The kernel refuses an
+  XDP program below another. A VLAN's parent that was configured after the VLAN
+  stayed without its ingress hook, also after later attempts. The agent now
+  attaches in the order of the interfaces and puts the programs above back
+  afterwards. Meanwhile these interfaces drop what they receive. See
+  [An interface that gets its policy later](docs/agent.md#an-interface-that-gets-its-policy-later).
+- **The hooks of a VLAN persist across an agent restart.** With
+  `[state] persist = true` the agent could not pin the hooks of an interface with
+  a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
+  not hold until the next agent had attached.
+
 - **A tenant port's policy covers traffic into the guest again.**
   - A security group or network with `default_action = drop` refused only what
     the guest sent. The default for what the guest receives was a separate
@@ -237,6 +257,16 @@
 - A block at run time that the blocklist table has no room for leaves nothing
   behind. Policies written before the table was full kept the entry, and nothing
   lifted it.
+
+- A stateful zone that tracks a connection because it left through one of the
+  zone's interfaces admits its answers only. Packets of the side that opened it
+  are judged by the rules when they come in through an interface of the zone.
+  **Before upgrading:** if a device behind one interface of a zone sends packets
+  of a connection back into the same zone, for example a proxy or an inspection
+  device, the side that opened the connection now needs a rule that admits it.
+- An interface that a configuration adds has its hooks when the configuration
+  comes into force, not only at the next look at the host's interfaces, up to
+  two seconds later.
 
 ## [0.6.0] — 2026-12-17
 

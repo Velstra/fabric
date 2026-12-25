@@ -46,6 +46,8 @@ mod routes;
 mod spb;
 mod state_tables;
 mod wren;
+mod hook_order;
+mod xdp_devices;
 
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 

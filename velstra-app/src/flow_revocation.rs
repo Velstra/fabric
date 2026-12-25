@@ -13,7 +13,8 @@
 //! as they are now. A connection ends when the old policy admitted its opening
 //! packet and the new one refuses it; every other connection stays.
 //!
-//! An entry does not record which hook opened it. The same tuple is tracked
+//! An entry does not always say which hook opened it: one that a peer sent or an
+//! older agent wrote carries no such mark. The same tuple is tracked
 //! for a connection that *arrived* on a zone and for one that *left* through it
 //! (the egress hook, a masquerade seed), and only the first was the zone's
 //! rules' to admit. So a refused connection ends only when the route back to

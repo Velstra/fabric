@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# An interface that gets its zone after one above it, sourced by run.sh. The
+# kernel lets no XDP program onto it then, and the agent has to take the ones
+# above off and put them back, without a packet getting past their zones.
+#
+#   oup (the peer) ---- ow0, ow0.20, ow0.20.30 (or a bond on ow0)  ofw
+#
+# Each interface is a zone of its own that accepts one port of its own.
+
+scenario_hook_order() {
+  local mode
+  if ! have python3 || ! have ethtool; then
+    section "An interface gets its zone after one above it"
+    skip "python3 or ethtool missing; skipping"
+    return
+  fi
+  for mode in auto skb; do
+    section "A zone below a VLAN with one ($mode)"
+    order_case "$mode" ow0.20 -- ow0
+    section "A zone below two VLANs with one ($mode)"
+    order_case "$mode" ow0.20.30 ow0.20 -- ow0
+    section "A zone between two interfaces with one ($mode)"
+    order_case "$mode" ow0.20.30 ow0 -- ow0.20
+  done
+  order_restart
+  order_occupied
+  order_bridge
+  ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0 || {
+    skip "no bonding driver; skipping the bond"
+    return
+  }
+  order_bond
+  order_member
+  order_release
+}
+
+order_topology() {
+  ns_add ofw; ns_add oup
+  ip link add ow0 netns ofw type veth peer name os0 netns oup
+  nse ofw ethtool -K ow0 rxvlan off txvlan off >/dev/null
+  nse oup ethtool -K os0 rxvlan off txvlan off >/dev/null
+  order_link ofw ow0 1 1; order_link oup os0 1 2
+  nse ofw ip link add link ow0 name ow0.20 type vlan id 20
+  nse oup ip link add link os0 name os0.20 type vlan id 20
+  order_link ofw ow0.20 2 1; order_link oup os0.20 2 2
+  nse ofw ip link add link ow0.20 name ow0.20.30 type vlan id 30
+  nse oup ip link add link os0.20 name os0.20.30 type vlan id 30
+  order_link ofw ow0.20.30 3 1; order_link oup os0.20.30 3 2
+}
+
+order_link() { # namespace interface network host
+  nse "$1" ip addr add "10.72.$3.$4/24" dev "$2"; nse "$1" ip link set "$2" up
+}
+
+order_gone() { ip netns del ofw; ip netns del oup; }
+
+# The zone of every interface accepts its port and drops the rest.
+order_config() { # interface...
+  local name
+  printf 'default_action = "drop"\nstateful = true\n' >"$WORKDIR/order.toml"
+  for name in "$@"; do
+    printf '[[interface]]\nname = "%s"\npolicy = %d\n' "$name" "$(order_id "$name")" \
+      >>"$WORKDIR/order.toml"
+    # A bond and what is to be its member are one zone.
+    grep -q "^id = $(order_id "$name")$" "$WORKDIR/order.toml" && continue
+    cat >>"$WORKDIR/order.toml" <<-EOF
+	[[policy]]
+	id = $(order_id "$name")
+	default_action = "drop"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "udp"
+	port = $((9000 + $(order_id "$name")))
+	action = "pass"
+	EOF
+  done
+}
+
+order_id() { # interface: its policy, its network and, from 9000, its port
+  case $1 in ow0.20.30) echo 3 ;; ow0.20) echo 2 ;; *) echo 1 ;; esac
+}
+
+order_agent() { # mode, then arguments for the agent
+  # shellcheck disable=SC2034
+  local VELSTRA_E2E_XDP_MODE=$1
+  shift
+  agent_start ofw -- "$@" --config "$WORKDIR/order.toml" --query-socket "$WORKDIR/order.sock"
+}
+
+order_hook() { python3 -B bond-probe.py hook "$WORKDIR/order.sock" "$1" 2>/dev/null; }
+
+order_reload() { # interface that has to get its hook
+  local i
+  python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >"$WORKDIR/order-reload"
+  for i in $(seq 60); do
+    case "$(order_hook "$1")" in native* | generic*) return 0 ;; esac
+    sleep 0.1
+  done
+  return 1
+}
+
+order_udp() { # label expected address port
+  local got
+  got="$(python3 -B bond-probe.py udp oup ofw "$3" "$4")"
+  if [ "$got" = "$2" ]; then ok "$1"; else bad "$1 [arrived and answered: $got, expected $2]"; fi
+}
+
+order_zones() { # interface...
+  local name id
+  for name in "$@"; do
+    id=$(order_id "$name")
+    order_udp "$name accepts what its rule names" "10 10" "10.72.$id.1" $((9000 + id))
+    order_udp "$name drops the rest" "0 0" "10.72.$id.1" 9009
+  done
+}
+
+# Nothing may arrive at a port no zone accepts while the hooks move.
+order_stream() { # interface that had its zone before
+  local id
+  id=$(order_id "$1")
+  python3 -B bond-probe.py stream oup ofw "10.72.$id.1" 7 $((9000 + id)) 9009 \
+    >"$WORKDIR/order-stream" &
+  ORDER_STREAM=$!
+  sleep 1
+}
+
+order_stream_end() {
+  local open shut gap
+  wait "$ORDER_STREAM"
+  read -r _ open gap < <(head -1 "$WORKDIR/order-stream")
+  read -r _ shut _ < <(tail -1 "$WORKDIR/order-stream")
+  if [ "${open:-0}" -gt 1000 ] && [ "$shut" = 0 ]; then
+    ok "nothing gets past the zone above while the hooks move (interrupted for $gap ms)"
+  else
+    bad "nothing gets past the zone above while the hooks move [accepted: $open, dropped port: $shut]"
+  fi
+}
+
+order_case() { # mode, interfaces that have a zone, --, the one that gets one
+  local mode=$1 last=${*: -1} before=() args=()
+  shift
+  while [ "$1" != -- ]; do before+=("$1"); args+=(--iface "$1"); shift; done
+  order_topology
+  order_config "${before[@]}"
+  if order_agent "$mode" "${args[@]}"; then
+    order_zones "${before[@]}"
+    order_stream "${before[0]}"
+    order_config "${before[@]}" "$last"
+    assert_cmd "$last gets its hook" -- order_reload "$last"
+    order_stream_end
+    order_zones "${before[@]}" "$last"
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+order_open() {
+  local name
+  for name in $(nse ofw ls /sys/class/net); do
+    if nse ofw tc filter show dev "$name" ingress 2>/dev/null | grep -q velstra_hold; then
+      bad "$name is no longer closed"
+      return
+    fi
+  done
+  ok "no interface is left closed"
+}
+
+# The agent before had hooks on the VLANs only, and pinned them.
+order_restart() {
+  section "A zone below a VLAN with a hook of the agent before"
+  order_topology
+  mkdir -p "$WORKDIR/order-bpf"
+  mount -t bpf bpf "$WORKDIR/order-bpf" || { bad "a bpffs to pin state in"; return; }
+  cat >"$WORKDIR/order-agent" <<-T
+	#!/bin/sh
+	mount --bind "$WORKDIR/order-bpf" /sys/fs/bpf && exec "$BIN" "\$@"
+	T
+  chmod +x "$WORKDIR/order-agent"
+  local BIN="$WORKDIR/order-agent" pinned='
+[state]
+persist = true'
+  order_config ow0.20.30 ow0.20
+  echo "$pinned" >>"$WORKDIR/order.toml"
+  if order_agent auto --iface ow0.20.30 --iface ow0.20; then
+    agent_stop
+    order_stream ow0.20.30
+    order_config ow0.20.30 ow0.20 ow0
+    echo "$pinned" >>"$WORKDIR/order.toml"
+    if order_agent auto --iface ow0.20.30 --iface ow0.20 --iface ow0; then
+      order_stream_end
+      order_zones ow0.20.30 ow0.20 ow0
+      order_open
+      agent_stop
+    else
+      bad "the agent starts below the hooks of the one before"
+    fi
+  else
+    bad "agent start"
+  fi
+  umount "$WORKDIR/order-bpf"
+  order_gone
+}
+
+# Someone else's program is on the interface that gets a zone.
+order_occupied() {
+  local other
+  section "An interface that cannot be hooked, below a VLAN with a zone"
+  order_topology
+  printf 'default_action = "pass"\n' >"$WORKDIR/other.toml"
+  agent_start ofw -- --iface ow0 --config "$WORKDIR/other.toml" || { bad "agent start"; order_gone; return; }
+  other=$LAST_PID
+  order_config ow0.20
+  if order_agent skb --iface ow0.20; then
+    order_stream ow0.20
+    order_config ow0.20 ow0
+    if order_reload ow0; then bad "ow0 cannot get a hook"; else ok "ow0 cannot get a hook"; fi
+    order_stream_end
+    if [ "$(order_hook ow0)" = "none error" ]; then ok "the agent says why"; else
+      bad "the agent says why [$(order_hook ow0)]"
+    fi
+    if [ "$(grep -c "attaching below" "$LAST_LOG")" = 1 ]; then ok "it tries once"; else
+      bad "it tries once [$(grep -c "attaching below" "$LAST_LOG")]"
+    fi
+    order_zones ow0.20
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  LAST_PID=$other
+  agent_stop
+  order_gone
+}
+
+# A port that joins a bridge with a zone, and gets one itself.
+order_bridge() {
+  section "A new port with a zone, below a bridge with one"
+  order_topology
+  nse ofw ip addr flush dev ow0.20
+  nse ofw ip link add obr type bridge
+  nse ofw ip addr add 10.72.2.1/24 dev obr; nse ofw ip link set obr up
+  order_config obr
+  sed -i 's/port = 9001/port = 9002/' "$WORKDIR/order.toml"
+  if order_agent auto --iface obr; then
+    nse ofw ip link set ow0.20 master obr
+    order_udp "the bridge accepts what its rule names" "10 10" 10.72.2.1 9002
+    order_udp "the bridge drops the rest of what comes over a new port" "0 0" 10.72.2.1 9009
+    order_stream ow0.20
+    order_config obr ow0.20
+    # The port accepts one more than the bridge.
+    sed -i 's/port = 9001/port = 9002/' "$WORKDIR/order.toml"
+    assert_cmd "the port gets its hook" -- order_reload ow0.20
+    order_stream_end
+    order_udp "the bridge and its port accept what their rules name" "10 10" 10.72.2.1 9002
+    order_udp "and drop the rest" "0 0" 10.72.2.1 9009
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+order_bond_link() {
+  nse ofw ip addr flush dev ow0
+  nse ofw ip link set ow0 down
+  nse ofw ip link add obond type bond mode active-backup miimon 50
+  nse ofw ip link set ow0 master obond; nse ofw ip link set ow0 up
+  order_link ofw obond 1 1
+}
+
+order_bond() {
+  section "A zone on a bond below a VLAN with one"
+  order_topology
+  nse ofw ip link del ow0.20
+  order_bond_link
+  nse ofw ip link add link obond name ow0.20 type vlan id 20
+  order_link ofw ow0.20 2 1
+  order_config ow0.20
+  if order_agent auto --iface ow0.20; then
+    order_zones ow0.20
+    order_stream ow0.20
+    order_config ow0.20 obond
+    assert_cmd "the bond gets its hook" -- order_reload obond
+    order_stream_end
+    if [ "$(order_hook obond)" = native ]; then ok "natively"; else
+      bad "natively [$(order_hook obond)]"
+    fi
+    order_zones ow0.20 obond
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+# An interface with a hook becomes a member of a bond.
+order_member() {
+  section "An interface with a zone becomes a member of a bond with one"
+  order_topology
+  nse ofw ip link del ow0.20
+  order_config ow0
+  # Another --iface: the agent takes ow0 from the configuration.
+  nse ofw ip link add odummy type dummy
+  if order_agent auto --iface odummy; then
+    order_zones ow0
+    order_config obond
+    python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >/dev/null
+    order_bond_link
+    assert_cmd "the bond gets its hook" -- order_reload obond
+    if [ "$(order_hook obond)" = native ]; then ok "natively"; else
+      bad "natively [$(order_hook obond)]"
+    fi
+    order_zones obond
+    order_config obond ow0
+    if order_reload ow0; then bad "its member gets none"; else ok "its member gets none"; fi
+    if [ "$(order_hook ow0)" = "none error" ]; then ok "the agent says why"; else
+      bad "the agent says why [$(order_hook ow0)]"
+    fi
+    order_zones obond
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+# A bond that is hooked natively takes no member with a program. Without its
+# zone and after a restart the interface has none.
+order_release() {
+  section "An interface leaves its zone for a bond that has a hook"
+  order_topology
+  nse ofw ip link del ow0.20
+  ip link add ow1 netns ofw type veth peer name os1 netns oup
+  nse oup ip link set os1 up
+  nse ofw ip link add obond type bond mode active-backup miimon 50
+  nse ofw ip link set ow1 master obond; nse ofw ip link set ow1 up
+  nse ofw ip link set obond up
+  order_config ow0 obond
+  if order_agent auto --iface obond --iface ow0; then
+    order_config obond
+    python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >/dev/null
+    nse ofw ip link set ow0 down
+    assert_fail "the bond does not take it" -- nse ofw ip link set ow0 master obond
+    agent_stop
+    if order_agent auto --iface obond; then
+      assert_cmd "the bond takes it after a restart" -- nse ofw ip link set ow0 master obond
+      nse ofw ip link set ow1 down
+      nse ofw ip addr flush dev ow0; nse ofw ip link set ow0 up
+      order_link ofw obond 1 1
+      if [ "$(order_hook obond)" = native ]; then ok "natively"; else
+        bad "natively [$(order_hook obond)]"
+      fi
+      order_zones obond
+      agent_stop
+    else
+      bad "agent start"
+    fi
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
