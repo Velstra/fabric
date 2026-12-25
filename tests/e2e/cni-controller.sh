@@ -160,6 +160,13 @@ scenario_cni_controller() {
   # Drive the CNI in controller mode for a pod.
   local conf out
   conf="{\"cniVersion\":\"1.0.0\",\"name\":\"blue\",\"type\":\"velstra-cni\",\"vni\":$VNI,\"subnet\":\"$SUBNET\",\"node\":\"node-a\",\"controllers\":[\"$ADMIN\"]}"
+  # An agent that takes its time: whatever the plugin does without it, it does now.
+  kill -STOP "$LAST_PID"
+  {
+    sleep 3
+    nse host ip -br link show type veth >"$WORKDIR/unfiltered.txt"
+    kill -CONT "$LAST_PID"
+  } &
   out="$(nse host env CNI_COMMAND=ADD CNI_CONTAINERID=pod1 \
            CNI_NETNS=/var/run/netns/pod CNI_IFNAME=eth0 \
            "$CNI" <<<"$conf" 2>"$WORKDIR/cni-add.err")"
@@ -180,6 +187,14 @@ scenario_cni_controller() {
     ok "CNI ADD returned once the rules of the pod were in force"
   else
     bad "CNI ADD returned before the pod had its rules"
+  fi
+
+  if ! found '^vel' <"$WORKDIR/unfiltered.txt"; then
+    bad "the pod had no interface yet, so its state proves nothing"
+  elif found '^vel.*[<,]UP[,>]' <"$WORKDIR/unfiltered.txt"; then
+    bad "the interface of the pod is up before anything filters it"
+  else
+    ok "the interface of the pod stays down until something filters it"
   fi
 
   # The controller knows the port, on node-a.

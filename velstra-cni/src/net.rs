@@ -42,12 +42,10 @@ fn ip_output(args: &[&str]) -> Option<String> {
 }
 
 /// Block until the rules of the pod are in force on `host_veth`, or `timeout`
-/// elapses (M3). Controller-mode ADD calls this *after* the pod
-/// interface is up and addressed but *before* returning success: kubelet does
-/// not start the pod's containers until ADD returns, so blocking here closes the
-/// fail-open window in which a pod could send/receive traffic before the
-/// firewall is enforcing. On timeout the caller fails the ADD closed (rolling
-/// back the port + veth) rather than admitting an unenforced pod.
+/// elapses (M3). Controller-mode ADD calls this before [`open`], while `host_veth`
+/// is down: the agent filters it all the same, and no packet passes before that.
+/// On timeout the caller fails the ADD closed (rolling back the port + veth)
+/// rather than admitting an unenforced pod.
 pub fn wait_for_xdp(host_veth: &str, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let poll = Duration::from_millis(100);
@@ -139,8 +137,8 @@ fn disable_tx_checksum_offload(iface: &str) -> Result<()> {
 }
 
 /// Wire up the pod: a veth pair with `host_veth` on the host and `ifname` inside
-/// `netns`, addressed `ip/prefix` with a default route via `gateway`, plus a
-/// host route to the pod over the host veth. If `mac` is given, the pod
+/// `netns`, addressed `ip/prefix` with a default route via `gateway`. Nothing passes
+/// until [`open`], because `host_veth` stays down. If `mac` is given, the pod
 /// interface wears it — required in controller mode so the overlay's ARP
 /// suppression (which answers with the allocated MAC) routes frames to the pod.
 /// It also computes its own checksums then, because the overlay cannot.
@@ -193,7 +191,11 @@ pub fn setup(
         "default",
         "via",
         &gateway.to_string(),
-    ])?;
+    ])
+}
+
+/// Set `host_veth` up, with a route over it to the pod.
+pub fn open(host_veth: &str, ip_addr: Ipv4Addr) -> Result<()> {
     ip(&["link", "set", host_veth, "up"])?;
     ip(&[
         "route",
@@ -201,8 +203,7 @@ pub fn setup(
         &format!("{ip_addr}/32"),
         "dev",
         host_veth,
-    ])?;
-    Ok(())
+    ])
 }
 
 /// What the kernel currently holds for one attachment, as `ip(8)` prints it.

@@ -25,7 +25,8 @@ const XDP_ENFORCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The kernel side of an attachment.
 pub trait Plumbing {
-    /// Create, address and route the veth pair for `host_veth`.
+    /// Create the veth pair for `host_veth`, with everything on the pod side. The
+    /// host side stays down.
     fn setup(
         &self,
         host_veth: &str,
@@ -38,6 +39,8 @@ pub trait Plumbing {
     fn teardown(&self, host_veth: &str) -> Result<()>;
     /// Wait until the agent's XDP firewall is attached to `host_veth`.
     fn wait_for_xdp(&self, host_veth: &str) -> Result<()>;
+    /// Set `host_veth` up and route the pod over it.
+    fn open(&self, host_veth: &str, ip_addr: Ipv4Addr) -> Result<()>;
 }
 
 /// The controller's ports for this node and network.
@@ -82,6 +85,10 @@ impl Plumbing for HostNet<'_> {
 
     fn wait_for_xdp(&self, host_veth: &str) -> Result<()> {
         net::wait_for_xdp(host_veth, XDP_ENFORCE_TIMEOUT)
+    }
+
+    fn open(&self, host_veth: &str, ip_addr: Ipv4Addr) -> Result<()> {
+        net::open(host_veth, ip_addr)
     }
 }
 
@@ -230,14 +237,16 @@ pub fn add_controller(
         // A partial setup may have created the pair already.
         return Err(rollback(e.context("setting up pod networking"), true));
     }
-    // Close the fail-open window (M3): the pod veth is now up and addressed, but
-    // the agent has not necessarily attached the XDP firewall to it yet. Block
-    // until it has — kubelet only starts the pod's containers once ADD returns —
-    // and fail *closed* (tear the pod networking down, release the port) if the
-    // firewall never attaches, rather than admitting an unenforced pod.
+    // Nothing passes the pod's interface before its rules are in force (M3). The
+    // agent learns of a device only after it exists, however quick it is, so the
+    // host side stays down until the firewall is on it. If that never happens,
+    // fail *closed*: tear the pod networking down and release the port.
     if let Err(e) = plumbing.wait_for_xdp(host_veth) {
         let e = e.context("waiting for the firewall to attach to the pod interface");
         return Err(rollback(e, true));
+    }
+    if let Err(e) = plumbing.open(host_veth, ip_addr) {
+        return Err(rollback(e.context("setting the pod interface up"), true));
     }
     Ok(ControllerAttachment {
         ip_addr,
@@ -255,7 +264,10 @@ pub fn add_standalone(
     plumbing: &impl Plumbing,
 ) -> Result<(Ipv4Addr, u8, Ipv4Addr)> {
     let (ip_addr, prefix, gateway) = ipam.allocate(owner, gateway_override)?;
-    if let Err(e) = plumbing.setup(host_veth, ip_addr, prefix, gateway, None) {
+    let connected = plumbing
+        .setup(host_veth, ip_addr, prefix, gateway, None)
+        .and_then(|()| plumbing.open(host_veth, ip_addr));
+    if let Err(e) = connected {
         // Tear down whatever part of the pair exists, then free the address so
         // a retry can reuse it. Never free an address a live interface wears.
         let mut failures = Vec::new();
@@ -294,6 +306,7 @@ mod tests {
         fail_setup: bool,
         fail_teardown: bool,
         fail_xdp: bool,
+        fail_open: bool,
         log: RefCell<Vec<String>>,
     }
 
@@ -325,6 +338,14 @@ mod tests {
             self.log.borrow_mut().push(format!("xdp {veth}"));
             if self.fail_xdp {
                 bail!("timed out waiting for the agent");
+            }
+            Ok(())
+        }
+
+        fn open(&self, veth: &str, _: Ipv4Addr) -> Result<()> {
+            self.log.borrow_mut().push(format!("open {veth}"));
+            if self.fail_open {
+                bail!("RTNETLINK answers: No such device");
             }
             Ok(())
         }
@@ -415,7 +436,12 @@ mod tests {
         assert_eq!(log(&ports.log), ["create vel0123abcd"]);
         assert_eq!(
             log(&net.log),
-            ["setup vel0123abcd 10.0.0.5", "xdp vel0123abcd"]
+            [
+                "setup vel0123abcd 10.0.0.5",
+                "xdp vel0123abcd",
+                "open vel0123abcd"
+            ],
+            "the interface goes up only with its rules"
         );
         assert_eq!(
             record::read(&root, KEY).unwrap(),
@@ -495,6 +521,25 @@ mod tests {
                 "teardown vel0123abcd"
             ]
         );
+        assert_eq!(
+            log(&ports.log),
+            ["create vel0123abcd", "remove port-5000-10.0.0.5"]
+        );
+        assert_eq!(record::read(&root, KEY).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_interface_that_does_not_go_up_is_removed_with_its_port() {
+        let root = root("open");
+        let ports = FakePorts::default();
+        let net = FakeNet {
+            fail_open: true,
+            ..FakeNet::default()
+        };
+        let err = add(&root, &ports, &net).unwrap_err();
+        assert!(format!("{err:#}").contains("setting the pod interface up"));
+        assert_eq!(log(&net.log).last().unwrap(), "teardown vel0123abcd");
         assert_eq!(
             log(&ports.log),
             ["create vel0123abcd", "remove port-5000-10.0.0.5"]
@@ -626,6 +671,11 @@ mod tests {
         let net = FakeNet::default();
         let (ip, ..) = add_standalone(&ipam, "pod-a", None, VETH, &net).unwrap();
         assert_eq!(ip, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(
+            log(&net.log),
+            ["setup vel0123abcd 10.0.0.2", "open vel0123abcd"],
+            "without a controller there is no agent to wait for"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
