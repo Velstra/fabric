@@ -400,7 +400,11 @@ removed_meanwhile() {
   guest v0
   configure "$names"
   for round in 0 1 2 3 4 5; do
-    wait_for 20 rules_for "v$round" || { bad "the ports never get their rules"; return; }
+    wait_for 20 rules_for "v$round" || {
+      bad "the ports never get their rules"
+      quiet v0 v1 v2 v3 v4 v5
+      return
+    }
   done
   sleep 3
   failed=$(grep -c 'failed to apply' "$LAST_LOG")
