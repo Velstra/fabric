@@ -378,6 +378,25 @@ colocated() {
   fi
 }
 
+# Takes every place at the egress of tap-refused but that of the agent's own hook.
+# A port that has just opened has a second hook of the agent for a moment, and its
+# place would be free again after that.
+crowd_out() { # sets crowd
+  local _
+  for _ in $(seq 20); do
+    : >"$WORKDIR/crowd.txt"
+    ip netns exec node python3 ./probe.py crowd tap-refused >"$WORKDIR/crowd.txt" &
+    crowd=$!
+    _AGENTS+=("$crowd")
+    wait_for 5 test -s "$WORKDIR/crowd.txt" || return 1
+    [ "$(cat "$WORKDIR/crowd.txt")" != 63 ] || return 0
+    kill "$crowd"
+    wait "$crowd" 2>/dev/null
+    sleep 0.5
+  done
+  return 1
+}
+
 # Closing takes a hook in each direction. Here the one at the egress fails:
 # all places are taken, and a foreign filter has the priority of the fallback.
 crowded() {
@@ -390,10 +409,8 @@ crowded() {
   nse node tc qdisc add dev tap-refused clsact 2>/dev/null
   nse node tc filter add dev tap-refused egress prio 1 protocol ip matchall action pass \
     || { bad "cannot take the fallback"; return; }
-  ip netns exec node python3 ./probe.py crowd tap-refused >"$WORKDIR/crowd.txt" &
-  local crowd=$!
-  _AGENTS+=("$crowd")
-  wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
+  local crowd
+  crowd_out || { bad "cannot take the places"; return; }
   hold_policy "a port that cannot be closed" 8 without_refused
   if ! grep -q 'closing the egress of tap-refused' "$LAST_LOG"; then
     bad "closing did not fail, so nothing here proves anything"
@@ -440,10 +457,7 @@ crowded_and_up() {
   wait_for 20 live && wait_for 10 routed && wait_for 10 refused || bad "start"
   nse node tc qdisc add dev tap-refused clsact 2>/dev/null
   nse node tc filter add dev tap-refused egress prio 1 protocol ip matchall action pass
-  ip netns exec node python3 ./probe.py crowd tap-refused >"$WORKDIR/crowd.txt" &
-  crowd=$!
-  _AGENTS+=("$crowd")
-  wait_for 5 test -s "$WORKDIR/crowd.txt" || { bad "cannot take the places"; return; }
+  crowd_out || { bad "cannot take the places"; return; }
   local lines
   lines=$(wc -l <"$LAST_LOG")
   hold_closed "a port that can neither be closed nor taken down" 1 many_without_refused
