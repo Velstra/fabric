@@ -263,12 +263,16 @@ impl Firewall {
         let (ingress, egress) = guard.take_closed();
         // A port can have its egress hook without the one that makes the guard
         // leave it alone. If that hook is pinned, the guard has switched it over,
-        // and what is kept here is the same link. Kept, it would count as a filter
-        // and nobody would switch it back.
+        // and what is kept here is the same link. Kept as a filter, nobody would
+        // switch it back. Dropped as a closed one, it would take the pin along.
         for name in egress.keys() {
-            if let Some(ours) = self.egress_attached.remove(name) {
+            let ours = [
+                self.egress_attached.remove(name),
+                self.closed_egress.remove(name),
+            ];
+            for link in ours.into_iter().flatten() {
                 // The pin stays: it is the guard's now.
-                drop(ours.into_parts());
+                drop(link.into_parts());
             }
         }
         self.closed_ingress.extend(ingress);
