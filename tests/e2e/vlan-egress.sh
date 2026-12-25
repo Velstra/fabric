@@ -14,10 +14,7 @@ scenario_vlan_egress() {
   fi
   for link in vp0 vbond; do
     if [ "$link" = vbond ]; then
-      ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0 || {
-        skip "no bonding driver; skipping the bond"
-        continue
-      }
+      vlan_bonds || { skip "no bonding driver; skipping the bond"; continue; }
     fi
     for masquerade in true false; do
       # The tag is in the frame, or beside it for the hardware to insert.
@@ -38,6 +35,8 @@ scenario_vlan_egress() {
   vlan_bridged
   vlan_forged
 }
+
+vlan_bonds() { ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0; }
 
 vlan_topology() { # link, tag offload
   local i
@@ -221,15 +220,20 @@ vlan_blocked() { # by the zone below the VLAN: address
 vlan_unseen() {
   local mode link
   for mode in native generic; do
-    for link in vp0 vbr0; do
+    for link in vp0 vbr0 vbond; do
+      if [ "$link" = vbond ] && ! vlan_bonds; then
+        skip "no bonding driver; skipping the bond"
+        continue
+      fi
       section "A VLAN with a zone above $link, which does not see the tags ($mode)"
-      vlan_topology vp0 off
+      if [ "$link" = vbond ]; then vlan_topology vbond off; else vlan_topology vp0 off; fi
       vlan_tags_beside on
-      [ "$link" = vp0 ] || vlan_onto_bridge
+      [ "$link" != vbr0 ] || vlan_onto_bridge
       vlan_config false "$link" "$link.20"
       if vlan_agent "--xdp-mode=$mode" "$link" "$link.20" vi0; then
         vlan_out_only
-        if [ "$link" = vp0 ]; then
+        # On a bridge, and on a bond in generic mode, it never sees them.
+        if [ "$link" = vp0 ] || [ "$link $mode" = "vbond native" ]; then
           vlan_tags_beside off
           sleep 6
           vlan_traffic 2
