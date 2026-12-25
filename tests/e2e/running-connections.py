@@ -90,6 +90,8 @@ class Flow:
             self.sock.connect((self.address, self.port))
         except OSError as error:
             print(f"{self.name}: {error}", file=sys.stderr)
+            # The kernel would go on trying, and succeed once the rules allow it.
+            self.sock.close()
             return
         if self.proto == "bulk":
             threading.Thread(target=pump, args=(self.sock,), daemon=True).start()
