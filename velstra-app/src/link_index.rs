@@ -122,6 +122,14 @@ pub(crate) fn is_gone(name: &str) -> bool {
     if_nametoindex(name).is_err_and(|error| says_gone(&error))
 }
 
+/// Whether there certainly is no interface with this number.
+pub(crate) fn is_index_gone(ifindex: u32) -> bool {
+    let mut name = [0u8; libc::IF_NAMESIZE];
+    // SAFETY: the buffer has the size the call asks for.
+    let found = unsafe { libc::if_indextoname(ifindex, name.as_mut_ptr().cast()) };
+    found.is_null() && interface_missing(&io::Error::last_os_error())
+}
+
 /// No interface can have a name that [`if_nametoindex`] refuses to ask for.
 pub(crate) fn says_gone(error: &anyhow::Error) -> bool {
     (error.downcast_ref::<io::Error>()).is_none_or(interface_missing)
@@ -413,6 +421,8 @@ mod tests {
         assert!(!is_gone("lo"));
         assert!(is_gone("~~~~~~~~~~~~~~~"));
         assert!(is_gone("0123456789abcdef"));
+        assert!(!is_index_gone(if_nametoindex("lo").unwrap()));
+        assert!(is_index_gone(i32::MAX as u32));
         for code in [libc::EMFILE, libc::ENOBUFS, libc::EPERM] {
             let error = anyhow!(io::Error::from_raw_os_error(code)).context("looking it up");
             assert!(!says_gone(&error));
