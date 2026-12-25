@@ -22,6 +22,8 @@ use anyhow::{Context, Result, ensure};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// After this time [`read_at_start`] does not ask again.
+const START_LIMIT: Duration = Duration::from_secs(30);
 const HEADER: usize = 16;
 const NEWLINK: u16 = 16;
 const GETLINK: u16 = 18;
@@ -67,6 +69,23 @@ fn raced(reason: &'static str) -> anyhow::Error {
     anyhow::Error::new(RacedObservation(reason))
 }
 
+/// The kernel has not answered in time. What it would say is not wrong, only
+/// late: it waits for changes of interfaces that run, and for a busy machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "interface observer timed out after {} seconds",
+            TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for Late {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     name: String,
@@ -106,6 +125,26 @@ pub(crate) struct Addresses {
 /// syscalls and scheduling are still subject to the overall observer deadline.
 pub(crate) fn read() -> Result<Vec<Interface>> {
     retry_raced(RACE_ATTEMPTS, read_once)
+}
+
+/// [`read`] for the start of the agent, which ends if this fails. Nothing of this
+/// agent is attached yet, so nothing waits for the answer.
+pub(crate) fn read_at_start() -> Result<Vec<Interface>> {
+    retry_late(START_LIMIT, read)
+}
+
+/// Run `observe` until it returns anything other than a late answer. After `limit`
+/// no further try begins.
+fn retry_late<T>(limit: Duration, mut observe: impl FnMut() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    loop {
+        match observe() {
+            Err(error) if error.downcast_ref::<Late>().is_some() && started.elapsed() < limit => {
+                log::warn!("cannot list the interfaces yet, trying again: {error:#}");
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Run `observe` until it returns anything other than a torn snapshot, at most
@@ -433,11 +472,11 @@ struct Budget {
 
 impl Budget {
     fn check(&self) -> Result<()> {
-        ensure!(
-            Instant::now() < self.deadline,
-            "interface observer timed out after 2 seconds"
-        );
-        Ok(())
+        if Instant::now() < self.deadline {
+            Ok(())
+        } else {
+            Err(Late.into())
+        }
     }
 
     fn charge(&mut self, length: usize) -> Result<()> {
@@ -1020,6 +1059,45 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert!(!is_raced(&error));
+    }
+
+    #[test]
+    fn a_late_answer_is_asked_for_again_until_the_limit() {
+        fn late<T>() -> Result<T> {
+            Err(anyhow::Error::new(Late).context("reading"))
+        }
+        let mut calls = 0;
+        let value = retry_late(Duration::from_secs(60), || {
+            calls += 1;
+            if calls < 3 { late() } else { Ok(calls) }
+        });
+        assert_eq!((value.unwrap(), calls), (3, 3));
+
+        let (mut calls, limit) = (0, Duration::from_millis(50));
+        let error = retry_late(limit, || -> Result<()> {
+            calls += 1;
+            std::thread::sleep(limit / 4);
+            late()
+        });
+        assert!((2..=5).contains(&calls), "{calls}");
+        assert!(format!("{:#}", error.unwrap_err()).contains("timed out"));
+
+        // What is wrong is not asked for again.
+        let mut calls = 0;
+        let error = retry_late(Duration::from_secs(60), || -> Result<()> {
+            calls += 1;
+            anyhow::bail!("netlink request failed")
+        });
+        assert!(error.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_socket_without_an_answer_is_late() {
+        let mut socket = Socket::open().unwrap();
+        socket.budget.deadline = Instant::now() + Duration::from_millis(20);
+        let error = socket.wait(libc::POLLIN).unwrap_err();
+        assert!(error.downcast_ref::<Late>().is_some(), "{error:#}");
     }
 
     #[test]

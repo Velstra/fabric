@@ -85,6 +85,11 @@
 
 ### Fixed
 
+- **The agent no longer ends at its start because the kernel lists the interfaces
+  late.** On a busy machine that can take longer than two seconds. The agent now
+  asks again for up to 30 seconds. The hooks of an agent before stay in force
+  meanwhile.
+
 - **Configured interfaces that do not exist no longer slow each update down.** The
   kernel started `modprobe` whenever the agent asked for such a name, and the agent
   waited for it while no packet passed. With a hundred names that took seconds.
