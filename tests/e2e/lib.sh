@@ -158,6 +158,18 @@ agent_map() { # name
 # pipefail the program that still writes then makes the whole line fail.
 found() { [ -n "$(grep "$@")" ]; }
 
+# The agent has to run with --query-socket "$WORKDIR/query.sock".
+query() { # words
+  python3 - "$WORKDIR/query.sock" "$*" <<-'EOF'
+	import socket, sys
+	s = socket.socket(socket.AF_UNIX)
+	s.connect(sys.argv[1])
+	s.sendall(sys.argv[2].encode() + b"\n")
+	s.shutdown(socket.SHUT_WR)
+	print(s.recv(65536).decode().strip())
+	EOF
+}
+
 # --- assertions -------------------------------------------------------------
 # Read the latest value of a named counter from an agent log (0 if absent).
 counter() {

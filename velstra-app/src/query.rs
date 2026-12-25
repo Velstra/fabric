@@ -32,6 +32,8 @@
 //! reload            → reconcile the validated local configuration in place
 //! reload-reset      → also invalidate the previous policy namespace's state
 //! expire-state <nat|firewall> <scan-limit> → reclaim expired state now (never gates traffic)
+//! port <name>       → `filtered` or `closed` once the link may go up; until then
+//!                     `waiting`, `down` or `missing`
 //! reconcile-links   → hook what appeared; `ok`, or `held-down: <link>…` naming
 //!                     the held links still down because their hooks are not
 //!                     in place (everything else reconciled)
@@ -201,6 +203,15 @@ async fn respond(
             match fw.reconcile_links() {
                 Err(e) => format!("error: reconciling packet hooks: {e:#}\n"),
                 Ok(()) => held_down_reply(&fw.dark_held_links()),
+            }
+        }
+        "port" => {
+            let [name] = args[..] else {
+                return "usage: port <interface>\n".into();
+            };
+            match firewall.lock().await.port_state(name) {
+                Ok(state) => format!("{}\n", state.as_str()),
+                Err(error) => format!("error: reading the state of {name}: {error:#}\n"),
             }
         }
         "status" => match firewall.lock().await.configuration_status() {

@@ -81,7 +81,32 @@ The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an 
 
 With a controller, the agent closes a guest's port as soon as the kernel reports its device, also while it starts or applies an update. The port opens once its policy, its addresses and both hooks are in place, within about 2 seconds if the configuration names it already. This needs a name that the agent knows as a guest's, see above. Any other port is closed when a configuration names it, and opens with its rules.
 
-Between the creation of the device and the hook a few milliseconds pass, and if no agent runs, more. So create the device first, and start the guest when `ip -details link show dev <port>` names an XDP program other than `velstra_closed`. The agent puts that one on last, so both directions are filtered then. If the hook of the other direction is missing, the port can have that program as well, but then it is down. The CNI plugin waits for it. If your `ip` prints only the number of the program, `bpftool prog show id <number>` has the name.
+The agent learns of a device only after it exists. If the link is up by then, the port is open until the agent has closed it. On a busy host we have seen that take half a second and more, and if no agent runs, it stays open. Only whoever creates the device can prevent that:
+
+1. Create the device and leave its link down.
+2. Ask the agent for the port, about every 0.1 seconds, until the answer is `filtered`. The agent filters a port while its link is down.
+3. Set the link up.
+4. Start the guest. Not earlier: Cloud Hypervisor sets the link of its tap up when it opens it, and so may a network script of QEMU.
+
+The agent answers on the socket that `--query-socket` names, one line for one request on each connection:
+
+```sh
+printf 'port tap-web\n' | socat - UNIX-CONNECT:/run/velstra/query.sock
+```
+
+| Answer | Meaning |
+| --- | --- |
+| `filtered` | The rules are in force in both directions. |
+| `closed` | Nothing passes in either direction, because no configuration names the port. It opens with its rules. The link may go up, but the guest has no network yet. |
+| `waiting` | The agent does not filter the port yet, or an update has failed. Leave the link down. |
+| `down` | The port cannot be filtered, and the agent has taken it down. |
+| `missing` | There is no such device. |
+
+`filtered` means the rules that the agent has. It does not tell whether a change made a moment ago at a controller has arrived. Only root can use the socket, and it can change the firewall as well, so put it into a directory with mode 0700. If the agent does not answer, leave the link down.
+
+On the target of a live migration the configuration names the port only once the guest has moved. Set `--guest-prefix` and wait for `closed` or `filtered` there, before the hypervisor that receives the guest starts.
+
+The CNI plugin follows this order. It looks at the program on the interface instead of asking the agent.
 
 If a guest's port cannot be filtered, for example because another program has the place of the hook, the agent takes the port down and logs an error. It brings the port up again once the hooks are on. The same happens to a port that has to be closed and cannot be. The other ports get their configuration meanwhile, and the status names the port. Only if taking it down fails as well, or if an interface of the host lacks its hook, the whole node stays closed until that works.
 

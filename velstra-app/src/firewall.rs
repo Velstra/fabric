@@ -812,6 +812,34 @@ impl Unfiltered {
     }
 }
 
+/// What stands between an interface and its traffic, for whoever holds the link
+/// down until something does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortState {
+    /// Its rules are in force in both directions.
+    Filtered,
+    /// Nothing passes in either direction, because it has no policy.
+    Closed,
+    /// Neither is so yet.
+    Waiting,
+    /// The agent took it down, because it can neither filter nor close it.
+    Down,
+    /// There is no such interface.
+    Missing,
+}
+
+impl PortState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Filtered => "filtered",
+            Self::Closed => "closed",
+            Self::Waiting => "waiting",
+            Self::Down => "down",
+            Self::Missing => "missing",
+        }
+    }
+}
+
 /// A loaded-and-attached Velstra firewall.
 ///
 /// Owns the [`Ebpf`] object and its interface links; dropping the firewall
@@ -1600,6 +1628,32 @@ impl Firewall {
             held: names(held).collect(),
             down,
         }
+    }
+
+    /// The state of the interface that has the name `name` now. A hook on an
+    /// earlier one with this name does not count.
+    pub fn port_state(&mut self, name: &str) -> Result<PortState> {
+        self.with_hooks(|_| ());
+        if is_gone(name) {
+            return Ok(PortState::Missing);
+        }
+        if lock(&self.guard).taken_down().contains(name) {
+            return Ok(PortState::Down);
+        }
+        let closed = (self.closed_ingress.get(name)).is_some_and(|(_, link)| link.is_current(name))
+            && (self.closed_egress.get(name)).is_some_and(|link| link.is_current(name));
+        if closed {
+            return Ok(PortState::Closed);
+        }
+        let is_hooked = (self.xdp_links.get(name)).is_some_and(|link| link.is_current(name))
+            && (self.egress_attached.get(name)).is_none_or(|link| link.is_current(name))
+            && !self.missing_hooks().iter().any(|(_, port)| port == name);
+        // After an update that failed, the maps may hold half of it.
+        let is_filtered = is_hooked && self.configuration_state()? == CONFIG_READY;
+        Ok(match is_filtered {
+            true => PortState::Filtered,
+            false => PortState::Waiting,
+        })
     }
 
     /// Leave every pinned hook attached and enforcing when this process exits,

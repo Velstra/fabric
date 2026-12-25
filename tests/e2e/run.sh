@@ -558,17 +558,6 @@ assert_frames() { # label arrive|refused name,name
   if [ -z "$wrong" ]; then ok "$1"; else bad "$1, not so:$wrong"; fi
 }
 
-query() { # words for the agent's query socket
-  python3 - "$WORKDIR/query.sock" "$*" <<-'EOF'
-	import socket, sys
-	s = socket.socket(socket.AF_UNIX)
-	s.connect(sys.argv[1])
-	s.sendall(sys.argv[2].encode() + b"\n")
-	s.shutdown(socket.SHUT_WR)
-	print(s.recv(65536).decode().strip())
-	EOF
-}
-
 # A frame that arrives in a tunnel is redirected into the tenant port, past the
 # port's TC egress hook. The rules for what leaves through the port have to hold
 # all the same, over IPv6 as over IPv4. The kernel's own VXLAN device is the far

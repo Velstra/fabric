@@ -36,6 +36,9 @@
   are in place, so that guests can be started after it. See
   [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).
 
+- **Whoever starts guests can ask whether a port is filtered.** `port <name>` on
+  the agent's `--query-socket` says when the link of a new device may go up. See
+  [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
 - **The agent keeps its last configuration on disk** (`--state-dir`) and applies
   it at its start, before a controller answers. `velstra forget-configuration`
   removes it. If it cannot be saved, the older one is removed as well and the
@@ -67,7 +70,8 @@
   `--guest-prefix` closes ports from the agent's start on. See [Ports without a
   policy](docs/agent.md#ports-without-a-policy).
 - **The CNI plugin waits until the rules of a pod are in force**, not only for a
-  program on its interface. Update it together with the agent.
+  program on its interface, and sets that interface up only then. Update it
+  together with the agent.
 - **`admin set` and `admin delete` go to the leader of a cluster**, which keeps the
   configuration on every member. It used to live in the memory of one
   controller, and was gone when that one stopped. A controller without a cluster

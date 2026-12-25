@@ -35,9 +35,11 @@ STATEFUL=true # one stateful policy is enough to give every port an egress hook
 declare -A NUMBER=()
 declare -A FLOOD=()
 declare -A CROWD=()
+declare -A HEARS=()
+declare -A SENDS=()
 
 # Its device exists only once the guest is sending already.
-guest() { # name
+guest() { # name [held: the link stays down on the side of the node]
   local name=$1 n=$((${#NUMBER[@]} + 1))
   NUMBER[$name]=$n
   ns_add "$name"
@@ -49,12 +51,27 @@ guest() { # name
   nse node ip addr add "10.7.$n.1/24" dev "tap-$name"
   nse "$name" ip addr add "10.7.$n.2/24" dev eth0
   nse "$name" ip neigh replace "10.7.$n.1" dev eth0 lladdr "02:00:00:07:$(printf '%02x' "$n"):01"
-  nse node ip link set "tap-$name" up
+  [ "${2:-}" = held ] || nse node ip link set "tap-$name" up
   nse "$name" ip link set eth0 up
 }
 quiet() { # name...
   local name
   for name in "$@"; do kill "${FLOOD[$name]}" 2>/dev/null; done
+}
+# Somebody on the node sends to the guest as well, all the time.
+answered() { # name
+  local net="10.7.${NUMBER[$1]}"
+  ip netns exec "$1" python3 ./probe.py heard "$PORT" >"$WORKDIR/to-$1.txt" &
+  HEARS[$1]=$!
+  ip netns exec node python3 ./probe.py flood "$PORT" "$net.2" &
+  SENDS[$1]=$!
+  _AGENTS+=("${HEARS[$1]}" "${SENDS[$1]}")
+}
+release() { # name
+  local n=${NUMBER[$1]}
+  nse node ip link set "tap-$1" up
+  nse node ip neigh replace "10.7.$n.2" dev "tap-$1" \
+    lladdr "02:00:00:07:$(printf '%02x' "$n"):02"
 }
 
 listen() {
@@ -91,6 +108,7 @@ configure() { # interfaces [rules second-octet]
     for i in $(seq 1 "${2:-0}"); do printf '"10.%d.%d.0/24",\n' $((${3:-0} + i / 250)) $((i % 250)); done
     printf ']\n'
     printf '[[policy]]\nid = 9\negress_default_drop = true\n' # needs both hooks
+    printf '[[policy]]\nid = 10\ndefault_action = "drop"\negress_default_drop = true\n'
     for entry in $1; do
       printf '[[interface]]\nname = "tap-%s"\npolicy = %s\n' "${entry%:*}" "${entry#*:}"
     done
@@ -177,6 +195,77 @@ reserved() {
   report "a port with the prefix of guests" "$(longest "${open[@]}")"
   quiet b1 b2 b3 b4
 }
+
+# However quick the agent is, it learns of a device only after it exists. So who
+# creates one leaves the link down until the agent says that it may go up.
+held_down() {
+  section "new port — its link stays down until the agent has it"
+  local name wrong=() passed=()
+  agent_again TERM 0 --iface eth0 --guest-prefix 'tap-*' --query-socket "$WORKDIR/query.sock"
+  configure "let:8"
+  listen
+  nse node ip link add other type dummy
+  if port_is other waiting && port_is nothing missing; then
+    ok "the agent does not vouch for an interface that it does not filter"
+  else
+    bad "it says $(query port other) of one that it does not filter, $(query port nothing) of none"
+  fi
+  for name in k1 k2 k3 k4 k5 k6; do guest "$name" held; answered "$name"; done
+  for name in k1 k2 k3 k4 k5 k6; do wait_for 5 port_is "tap-$name" closed || wrong+=("$name"); done
+  # Nobody has configured these two when their links go up.
+  release k5
+  release k6
+  sleep 2
+  configure "let:8 k1:10 k2:10 k3:10 k4:8 k5:8"
+  for name in k1 k2 k3 k4; do
+    wait_for 10 port_is "tap-$name" filtered && is_down "$name" || wrong+=("$name")
+  done
+  if [ "${#wrong[@]}" = 0 ]; then
+    ok "the agent closes and filters a port while its link is down, and says so"
+  else
+    bad "not closed or not filtered while the link is down: ${wrong[*]}"
+  fi
+  for name in k1 k2 k3 k4; do release "$name"; done
+  wait_for 10 port_is tap-k5 filtered || bad "a port that was closed never gets its rules"
+  sleep 3
+  listened
+  for name in k1 k2 k3 k4 k5 k6; do
+    kill -TERM "${HEARS[$name]}"
+    wait "${HEARS[$name]}" 2>/dev/null
+    kill "${SENDS[$name]}"
+  done
+  for name in k1 k2 k3 k6; do
+    [ -z "$(last_of "$name")" ] || passed+=("from $name")
+    [ ! -s "$WORKDIR/to-$name.txt" ] || passed+=("to $name")
+  done
+  wrong=()
+  for name in k4 k5; do
+    [ "$(open_for "$name")" -gt 500 ] || wrong+=("from $name")
+    [ -s "$WORKDIR/to-$name.txt" ] || wrong+=("to $name")
+  done
+  if [ "${#wrong[@]}" -gt 0 ]; then
+    bad "nothing arrives where the policy lets it, so nothing here proves anything: ${wrong[*]}"
+  elif [ "${#passed[@]}" -gt 0 ]; then
+    bad "packets pass before the rules are there: ${passed[*]}"
+  else
+    ok "not one packet passes in either direction before the rules are there"
+  fi
+  # A new device with an old name.
+  nse node ip link del tap-k4
+  ns_add k7
+  nse node ip link add tap-k4 type veth peer name eth0 netns k7
+  if port_is tap-k4 filtered && ! rules_for k4; then
+    bad "the agent vouches for a device that it has not seen yet"
+  elif wait_for 10 port_is tap-k4 filtered && rules_for k4; then
+    ok "a new device with the name of an old one waits for its own filter"
+  else
+    bad "a new device with the name of an old one never gets its rules"
+  fi
+  nse node ip link del tap-k4
+  nse node ip link del other
+  quiet k1 k2 k3 k4 k5 k6
+}
+port_is() { [ "$(query port "$1")" = "$2" ]; }
 
 busy() {
   section "new port — while the agent is busy"
@@ -688,6 +777,7 @@ main() {
   one_by_one
   one_by_one_automatic
   reserved
+  held_down
   busy
   automatic
   restarted
