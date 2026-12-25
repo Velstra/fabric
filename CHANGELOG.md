@@ -215,9 +215,9 @@
   so is every VLAN above an interface that does not see the VLAN tags. The agent
   asks the driver whether it does, and learns it from the frames where the driver
   cannot say it, as on a veth.
-- **Two CPUs that handle a connection at once keep its two ends apart.** With
-  traffic in both directions the agent could take the end that answers for the one
-  that opened the connection.
+- **Who opened a connection stays true when several CPUs handle it at once.** With
+  traffic in both directions the agent could confuse the end that opened a
+  connection with the one that answers.
 - **The state that a port forward or service stores for the zone of its target
   admits the answers only.** The rules of that zone decide about everything else.
 - **The hooks of a VLAN persist across an agent restart.** With

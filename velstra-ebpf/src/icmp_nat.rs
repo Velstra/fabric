@@ -2,7 +2,6 @@
 //! processing within the kernel's per-call-chain stack limit.
 use aya_ebpf::{
     bindings::{TC_ACT_OK, TC_ACT_SHOT, xdp_action},
-    helpers::bpf_ktime_get_ns,
     macros::{classifier, xdp},
     programs::{TcContext, XdpContext},
 };
@@ -12,9 +11,9 @@ use velstra_common::{
 };
 
 use super::{
-    CONNTRACK, FW_FLOWS, IFACE_POLICY, MASQUERADE, O_IP_CSUM, O_IP_DST, O_IP_ID, O_IP_SRC, SCRATCH,
+    CONNTRACK, IFACE_POLICY, MASQUERADE, O_IP_CSUM, O_IP_DST, O_IP_ID, O_IP_SRC, SCRATCH,
     VELSTRA_PROGS, account_flow, account_masquerade_binding, bump, claim_masquerade_nat,
-    conntrack::{ct_control, ct_key4, ct_record, timeouts},
+    conntrack::{ct_control, ct_is_answer, ct_key4, ct_record},
     epoch, existing_napt_port, frag_nat, link_layer, masquerade_source_exempt, ptr_at,
 };
 
@@ -163,11 +162,7 @@ fn untranslated_icmp_allowed(ctx: &TcContext, index: u32, policy: u32, icmp: usi
         ctx.data_end(),
         icmp,
     );
-    let Some(state) = (unsafe { FW_FLOWS.get(&key) }) else {
-        return false;
-    };
-    state.reply == 1
-        && state.classify(ip_proto::ICMP, 0, unsafe { bpf_ktime_get_ns() }, timeouts()) == 1
+    ct_is_answer(&key, 0)
 }
 
 #[inline(always)]

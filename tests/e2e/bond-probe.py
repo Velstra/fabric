@@ -19,6 +19,7 @@
 import ctypes
 import json
 import multiprocessing
+import os
 import platform
 import socket
 import sys
@@ -206,6 +207,56 @@ def both(there, here, address, port, seconds, flows):
     print(sum(result.value for result in results))
 
 
+def listed(there, here, address, port, flows, path, config, new):
+    # The client of every flow and its server send as fast as they can, from
+    # processes of their own. After 15 seconds the agent gets the new configuration.
+    # How much the servers got before it, and how much from a second after it.
+    before, after, stop = (multiprocessing.Value("Q", 0) for _ in range(3))
+    changed = multiprocessing.Value("d", 0.0)
+
+    def send(sock):
+        while not stop.value:
+            for _ in range(100):
+                try:
+                    sock.send(b"x")
+                except OSError:
+                    pass
+
+    def receive(sock):
+        sock.settimeout(0.1)
+        while not stop.value:
+            try:
+                sock.recv(16)
+            except OSError:
+                continue
+            count = before if not changed.value else after
+            if count is before or time.monotonic() > changed.value + 1:
+                with count.get_lock():
+                    count.value += 1
+
+    workers = []
+    for number in range(int(flows)):
+        server = bound(here, address, int(port) + number, socket.SOCK_DGRAM)
+        sock = client(there, address, socket.SOCK_DGRAM)
+        sock.connect((address, int(port) + number))
+        sock.send(b"x")
+        server.settimeout(5)
+        server.connect(server.recvfrom(16)[1])
+        for what in ((send, sock), (send, server), (receive, server)):
+            workers.append(multiprocessing.Process(target=what[0], args=what[1:]))
+    for worker in workers:
+        worker.start()
+    time.sleep(15)
+    os.replace(new, config)
+    answer = query(path, "reload")
+    changed.value = time.monotonic()
+    time.sleep(6)
+    stop.value = 1
+    for worker in workers:
+        worker.join()
+    print(before.value, after.value, answer.strip()[:60])
+
+
 def hold(*pins):
     libc = ctypes.CDLL(None, use_errno=True)
     number = {"x86_64": 321, "aarch64": 280}[platform.machine()]
@@ -221,6 +272,7 @@ def hold(*pins):
 
 
 {
+    "listed": listed,
     "udp": udp,
     "tcp": tcp,
     "stream": stream,

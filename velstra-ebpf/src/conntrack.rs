@@ -533,31 +533,25 @@ fn own_dhcp_request(key: &mut FirewallKey, port: u32) {
 /// map layout. The caller records activity only after receiving true.
 #[inline(never)]
 pub(super) fn ct_is_routed_reply(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
-        return false;
-    };
-    state.is_routed_reply(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    matches!(key.proto, ip_proto::TCP | ip_proto::UDP) && ct_is_answer(key, control)
 }
 
 /// Whether the packet is live traffic in the responder's direction of its
 /// connection, i.e. one opened towards its source (DP-15: what an ingress-only
-/// blocklist lets a listed address send). Read-only, like [`ct_classify`].
+/// blocklist lets a listed address send). Judged on a copy that is known to be
+/// whole (see [`copy_entry`]): if there is none the answer is no.
 #[inline(never)]
 pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+    let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
         return false;
     };
-    state.is_answer(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    unsafe {
+        (*scratch).key = *key;
+        copy_entry(scratch) == Copied::Whole
+            && (*scratch)
+                .state
+                .is_answer(key.proto, control, bpf_ktime_get_ns(), timeouts())
+    }
 }
 
 /// Record an admitted packet. `port` is the interface it entered the host at,
@@ -597,17 +591,20 @@ enum Copied {
     Mixed,
 }
 
+/// Each failure needs another CPU to write the same connection meanwhile.
+const COPY_TRIES: u32 = 3;
+
 /// Copy the entry of the scratch slot's key to its state.
 ///
 /// An update puts a new element into the map and frees the old one, and the next
-/// update may reuse that at once, for the other direction of the same connection
-/// for example. A copy made meanwhile is a mixture, and publishing it would make
-/// the responder the initiator for good. So what the entry says must still be the
-/// same when it is looked up again. The time is not enough: both directions of a
-/// connection are written with the same one.
+/// update may reuse that at once: for the other direction of the same connection,
+/// or for another one. A copy made meanwhile is a mixture. It would misjudge the
+/// packet, and published it would make the responder the initiator for good. So
+/// what the entry says must still be the same when it is looked up again. The time
+/// is not enough: both directions of a connection are written with the same one.
 #[inline(always)]
 unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
-    for _ in 0..2 {
+    for _ in 0..COPY_TRIES {
         unsafe {
             let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
                 return Copied::Missing;
@@ -667,9 +664,14 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let copied = copy_entry(scratch);
+        let mut copied = copy_entry(scratch);
+        if copied == Copied::Missing {
+            // A lookup can miss an entry that is just being replaced, and a new
+            // one would say that this packet opened the connection.
+            copied = copy_entry(scratch);
+        }
         if copied == Copied::Mixed {
-            // Another CPU has just written this connection, twice in a row.
+            // Another CPU keeps writing this connection: leave it what it wrote.
             return StatePublication::NoChange;
         }
         let phase = if copied == Copied::Whole {

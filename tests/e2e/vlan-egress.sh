@@ -64,6 +64,56 @@ scenario_both_ways() {
 
 vlan_bonds() { ip link add velstrabond0 type bond 2>/dev/null && ip link del velstrabond0; }
 
+# A listed address may answer, not go on with what it opened. So who opened a
+# connection must stay true, however many CPUs handle it at once.
+listed_config() { # file, the blocklist of the zone
+  local port
+  cat >"$1" <<-EOF
+	default_action = "pass"
+	stateful = true
+	[[interface]]
+	name = "vp0"
+	policy = 1
+	[[interface]]
+	name = "vi0"
+	policy = 3
+	[[policy]]
+	id = 3
+	default_action = "pass"
+	stateful = true
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	blocklist = [$2]
+	blocklist_ingress_only = true
+	EOF
+  for port in 9300 9301 9302 9303; do
+    printf '[[policy.port_rule]]\nproto = "udp"\nport = %d\naction = "pass"\n' "$port" >>"$1"
+  done
+}
+
+scenario_listed_peer() {
+  local address before after reload
+  section "An address is listed while its connections are busy"
+  if ! have python3 || ! have ethtool; then skip "python3 or ethtool missing; skipping"; return; fi
+  vlan_topology vp0 off
+  for address in 10.73.1.1 fd73:1::1; do
+    listed_config "$WORKDIR/vlan.toml" ""
+    listed_config "$WORKDIR/listed.toml" '"10.73.1.2/32", "fd73:1::2/128"'
+    if ! vlan_agent --xdp-mode=native vp0 vi0; then bad "agent start"; continue; fi
+    read -r before after reload < <(python3 -B bond-probe.py listed vup vfw "$address" 9300 4 \
+      "$WORKDIR/vlan.sock" "$WORKDIR/vlan.toml" "$WORKDIR/listed.toml")
+    if [ "${before:-0}" -gt 10000 ] && [ "$reload" = ok ] && [ "$after" = 0 ]; then
+      ok "$address: nothing more arrives"
+    else
+      bad "$address: nothing more arrives [$before before, $after after, reload: $reload]"
+    fi
+    agent_stop
+  done
+  vlan_gone
+}
+
 vlan_topology() { # link, tag offload
   local i
   ns_add vfw; ns_add vup; ns_add vin
