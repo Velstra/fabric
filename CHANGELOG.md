@@ -32,6 +32,13 @@
   for that. Broadcast replication and the EVPN multihoming hooks are kept as
   well. Kubernetes: run `velstra release-datapath` on each node after removing
   the agent.
+- **The agent says which frames its XDP hooks cannot deliver.** Native XDP cannot
+  send to a VLAN, a bridge or a macvlan, as a port of an overlay segment or below
+  a tunnel. Generic XDP on a VLAN, a bond or a bridge cannot send on TCP segments
+  that the kernel has merged on the device below.
+  Both are in the log and the systemd status, on the query socket as `undelivered`
+  and in `hooks`, and the new counter `redirect_too_big` has the frames that were
+  too long. See [XDP mode](docs/agent.md#xdp-mode).
 - **The agent reports its readiness to systemd** (`Type=notify`) once its hooks
   are in place, so that guests can be started after it. See
   [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).

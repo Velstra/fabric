@@ -541,7 +541,30 @@ fn is_a(device: &std::path::Path, kind: &str) -> io::Result<bool> {
 fn strips_tags(iface: &str) -> io::Result<bool> {
     const ETHTOOL_GFLAGS: u32 = 0x25;
     const ETH_FLAG_RXVLAN: u32 = 1 << 8;
+    Ok(ethtool(iface, ETHTOOL_GFLAGS)? & ETH_FLAG_RXVLAN != 0)
+}
 
+/// Whether the kernel merges the TCP segments that the device receives, before a
+/// program in generic mode sees them.
+pub fn merges_segments(iface: &str) -> io::Result<bool> {
+    const ETHTOOL_GGRO: u32 = 0x2b;
+    const IFF_NAPI: u32 = 0x10;
+    // Every device has the setting. A tap acts on it only with this flag.
+    let flags = std::path::Path::new("/sys/class/net")
+        .join(iface)
+        .join("tun_flags");
+    if let Ok(flags) = std::fs::read_to_string(flags) {
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16);
+        if flags.is_ok_and(|flags| flags & IFF_NAPI == 0) {
+            return Ok(false);
+        }
+    }
+    Ok(ethtool(iface, ETHTOOL_GGRO)? != 0)
+}
+
+/// The answer to an ethtool command that has a number as its answer, 0 if the
+/// driver does not know it.
+fn ethtool(iface: &str, command: u32) -> io::Result<u32> {
     #[repr(C)]
     struct Value {
         command: u32,
@@ -558,10 +581,7 @@ fn strips_tags(iface: &str) -> io::Result<bool> {
     }
     // SAFETY: raw is a newly created descriptor nobody else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut value = Value {
-        command: ETHTOOL_GFLAGS,
-        data: 0,
-    };
+    let mut value = Value { command, data: 0 };
     // SAFETY: an all-zero ifreq is valid; the name fits with its final zero.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
     for (to, from) in request.ifr_name.iter_mut().zip(iface.bytes()) {
@@ -572,11 +592,11 @@ fn strips_tags(iface: &str) -> io::Result<bool> {
     let answer =
         unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCETHTOOL as _, &raw mut request) };
     if answer == 0 {
-        return Ok(value.data & ETH_FLAG_RXVLAN != 0);
+        return Ok(value.data);
     }
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
-        Some(libc::EOPNOTSUPP) => Ok(false),
+        Some(libc::EOPNOTSUPP) => Ok(0),
         _ => Err(error),
     }
 }

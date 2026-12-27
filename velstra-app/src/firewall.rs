@@ -52,6 +52,7 @@ use velstra_config::{
 use crate::{
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
+    redirect::Delivery,
 };
 
 mod closed;
@@ -2244,6 +2245,17 @@ impl Firewall {
         iface_policy
             .insert(ifindex, policy_id, 0)
             .with_context(|| format!("assigning {iface} to policy {policy_id}"))
+    }
+
+    /// Where frames can go, and in which mode they are taken there.
+    pub fn delivery(&self) -> Delivery {
+        let of = |wanted: XdpMode| {
+            (self.attached.iter())
+                .filter(|(name, mode)| *mode == wanted && self.xdp_links.contains_key(name))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Delivery::new(&self.applied, of(XdpMode::Driver), of(XdpMode::Skb))
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:

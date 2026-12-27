@@ -682,6 +682,286 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
   done
 }
 
+# A VLAN as a tenant's port. Unlike a veth or a card it has no transmit function
+# for XDP, so the kernel refuses a redirect to it from a native program.
+# Sets up the hosts and tenants, and the configuration vlan.toml.
+overlay_vlan_topology() { # veth|bond, what the underlay is
+  local ns dev umac csum="" far_mac="02:00:00:00:0b:02"
+  # The scenarios with this topology run one after the other.
+  for ns in ovh ovv ovl ovu; do ip netns del "$ns" 2>/dev/null || true; done
+  ns_add ovh # host (VTEP)
+  ns_add ovv # tenant VM behind the VLAN
+  ns_add ovl # tenant VM on the same host
+  ns_add ovu # remote VTEP, and the tenant VM behind it
+  veth_pair ovh trunk0 - ovv eth0 -
+  veth_pair ovh tap1 - ovl eth0 192.168.100.3/24
+  case "$1" in
+    veth) veth_pair ovh uplink0 10.20.0.1/24 ovu under0 10.20.0.2/24 ;;
+    bond)
+      bond_underlay
+      # Over these links nobody completes the checksum of the outer header, and
+      # in generic mode the kernel then drops the frame that was in the tunnel.
+      csum=noudpcsum
+      ;;
+  esac
+  # The program has to see the tag in the frame, and a native redirect into a
+  # veth needs NAPI on its far end.
+  for dev in "ovh trunk0" "ovv eth0" "ovl eth0" "ovu under0"; do
+    # shellcheck disable=SC2086 # two words
+    nse ${dev% *} ethtool -K ${dev#* } rxvlan off txvlan off gro on >/dev/null 2>&1
+  done
+  nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
+  nse ovv ip link add link eth0 name eth0.20 type vlan id 20
+  nse ovh ip link set trunk0.20 up
+  nse ovv ip link set eth0.20 up
+  nse ovv ip addr add 192.168.100.1/24 dev eth0.20
+  umac="$(nse ovu cat /sys/class/net/under0/address)"
+  # shellcheck disable=SC2086 # nothing, or one word
+  nse ovu ip link add vx0 address "$far_mac" mtu 1400 type vxlan id 5000 \
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0 $csum
+  nse ovu ip addr add 192.168.100.2/24 dev vx0
+  nse ovu ip link set vx0 up
+  _no_offload ovu vx0
+  local -A mac=([ovv]="$(nse ovv cat /sys/class/net/eth0.20/address)"
+    [ovl]="$(nse ovl cat /sys/class/net/eth0/address)" [ovu]="$far_mac")
+  local -A host=([ovv]=1 [ovu]=2 [ovl]=3) port=([ovv]=eth0.20 [ovl]=eth0 [ovu]=vx0)
+  local peer
+  for ns in ovv ovl ovu; do
+    for peer in ovv ovl ovu; do
+      [ "$ns" = "$peer" ] || nse "$ns" ip neigh replace "192.168.100.${host[$peer]}" \
+        lladdr "${mac[$peer]}" dev "${port[$ns]}"
+    done
+  done
+  cat >"$WORKDIR/vlan.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	[[policy]]
+	id = 7
+	name = "tenant"
+	default_action = "pass"
+	[[interface]]
+	name = "trunk0.20"
+	policy = 7
+	vni = 5000
+	bind_mac = "${mac[ovv]}"
+	[[interface]]
+	name = "tap1"
+	policy = 7
+	vni = 5000
+	bind_mac = "${mac[ovl]}"
+	[[mac_route]]
+	vni = 5000
+	mac = "$far_mac"
+	remote_vtep = "10.20.0.2"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+}
+
+# uplink0 is a bond of two links, under0 a bridge that has their other ends.
+bond_underlay() {
+  local i
+  nse ovh ip link add uplink0 type bond mode active-backup miimon 50
+  nse ovu ip link add under0 type bridge
+  for i in 0 1; do
+    veth_pair ovh "um$i" - ovu "us$i" -
+    nse ovh ip link set "um$i" down
+    nse ovh ip link set "um$i" master uplink0
+    nse ovh ip link set "um$i" up
+    nse ovu ip link set "us$i" master under0
+    # TCP crosses the wire in segments that the kernel has merged.
+    nse ovu ethtool -K "us$i" tx on sg on tso on gso on >/dev/null
+  done
+  nse ovh ip addr add 10.20.0.1/24 dev uplink0
+  nse ovu ip addr add 10.20.0.2/24 dev under0
+  nse ovh ip link set uplink0 up
+  nse ovu ip link set under0 up
+  nse ovu ethtool -K under0 tx on sg on tso on gso on >/dev/null 2>&1
+  # Strict source validation asks the routing, which answers a router.
+  nse ovh sysctl -qw net.ipv4.ip_forward=1
+}
+
+scenario_overlay_vlan_port() {
+  section "A VLAN as a tenant's port"
+  overlay_vlan_topology veth
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  # What a tenant sends tells the host which port it is behind.
+  nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+  nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+  assert_cmd "skb: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+  assert_cmd "skb: from another port to the VLAN and back" -- ping_answered ovl 192.168.100.1
+  assert_cmd "skb: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+  assert_cmd "skb: the agent knows of no frames that get lost" -- undelivered none
+  agent_stop
+  overlay_vlan_merged
+
+  overlay_vlan_agent auto --iface trunk0 --iface trunk0.20 || return
+  assert_cmd "auto: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+  assert_cmd "auto: native hooks do not reach the VLAN" -- not ping_answered ovu 192.168.100.1
+  assert_cmd "auto: the agent says whose frames get lost" -- undelivered "trunk0.20 tap1 uplink0"
+  assert_cmd "auto: its log says so too" -- \
+    within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
+  agent_stop
+
+  # The VLAN comes while the agent runs.
+  nse ovh ip link del trunk0.20
+  overlay_vlan_agent auto --iface trunk0 || return
+  assert_cmd "nothing gets lost while there is no VLAN" -- undelivered none
+  nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
+  nse ovh ip link set trunk0.20 up
+  assert_cmd "a running agent notices a new VLAN" -- within 15 undelivered "trunk0.20 tap1 uplink0"
+  agent_stop
+
+  # The tunnel over a VLAN: its interface is one that ports have to reach.
+  nse ovh ip link del trunk0.20
+  nse ovh ip link add link uplink0 name uplink0.10 type vlan id 10
+  nse ovh ip link set uplink0.10 up
+  sed -i 's/"uplink0"/"uplink0.10"/' "$WORKDIR/vlan.toml"
+  overlay_vlan_agent auto || return
+  assert_cmd "the agent says that a tunnel over a VLAN gets no frames" -- \
+    undelivered "uplink0.10 tap1"
+  assert_cmd "its log says so too" -- \
+    within 15 grep "Native XDP on tap1 cannot deliver to uplink0.10" "$LAST_LOG"
+  agent_stop
+}
+
+overlay_vlan_agent() { # mode [argument...]
+  local mode=$1
+  shift
+  VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface tap1 "$@" \
+    --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/query.sock" ||
+    { bad "agent start"; return 1; }
+}
+
+# A redirect takes no frame longer than the MTU, and the program on a VLAN sees the
+# TCP segments that the kernel has merged on the interface below. That one merges
+# nothing while it has a generic hook itself.
+overlay_vlan_merged() {
+  local snap
+  # A veth merges only what its peer sends in single segments.
+  nse ovv ethtool -K eth0 tso off gso off >/dev/null
+  nse ovh ethtool -K trunk0 gro on >/dev/null
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  nse ovv ping -c1 -W1 192.168.100.3 >/dev/null 2>&1
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP from the VLAN while trunk0 has a hook too" -- transfer ovv ovl 192.168.100.3
+  settle
+  assert_rose "$LAST_LOG" "$snap" redirect_too_big 0 "trunk0 merges nothing then" exact
+  assert_cmd "the agent warns of no merged segments" -- not merges trunk0.20 trunk0
+  agent_stop
+
+  overlay_vlan_agent skb --iface trunk0.20 || return
+  nse ovv ping -c1 -W1 192.168.100.3 >/dev/null 2>&1
+  assert_cmd "without that hook the agent names trunk0" -- merges trunk0.20 trunk0
+  assert_cmd "its log does too" -- within 15 grep \
+    "Generic XDP on trunk0.20 cannot send on the TCP segments that the kernel merges on trunk0" \
+    "$LAST_LOG"
+  snap="$(snapshot "$LAST_LOG")"
+  transfer ovv ovl 192.168.100.3
+  settle
+  assert_rose "$LAST_LOG" "$snap" redirect_too_big 10 "merged segments that got lost are counted"
+  nse ovh ethtool -K trunk0 gro off >/dev/null
+  assert_cmd "without merging TCP is fast" -- transfer ovv ovl 192.168.100.3
+  assert_cmd "the log says that it is over" -- \
+    within 15 grep "no device merges TCP segments" "$LAST_LOG"
+  agent_stop
+}
+
+# The hook of the underlay in generic mode sees merged segments. They must not
+# count as forged, or TCP crawls.
+scenario_overlay_vlan_bond() {
+  local snap bytes packets
+  section "A VLAN as a tenant's port, over a bond"
+  if ! ip link add velstrabond0 type bond 2>/dev/null; then
+    skip "no bonding driver; skipping"
+    return
+  fi
+  ip link del velstrabond0
+  overlay_vlan_topology bond
+  cat >>"$WORKDIR/vlan.toml" <<-EOF
+	[[policy]]
+	id = 8
+	name = "underlay"
+	default_action = "pass"
+	source_validation = "strict"
+	[[interface]]
+	name = "uplink0"
+	policy = 8
+	EOF
+  assert_cmd "the bond carries traffic before the agent starts" -- ping_answered ovu 10.20.0.1
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  assert_cmd "the agent knows of no frames that get lost" -- undelivered none
+  assert_cmd "from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP from the tunnel to the VLAN" -- transfer ovu ovv 192.168.100.1
+  assert_cmd "TCP from the VLAN into the tunnel" -- transfer ovv ovu 192.168.100.2
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP to the host over the bond" -- transfer ovu ovh 10.20.0.1
+  settle
+  bytes=$(($(counter "$LAST_LOG" rx_bytes) - $(counter "$snap" rx_bytes)))
+  packets=$(($(counter "$LAST_LOG" rx_packets) - $(counter "$snap" rx_packets)))
+  if [ "$packets" -gt 0 ] && [ $((bytes / packets)) -gt 1600 ]; then
+    ok "in merged segments [$((bytes / packets)) bytes on average]"
+  else
+    bad "in merged segments [$bytes bytes in $packets packets]"
+  fi
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+  # The validation is on: this source belongs to another interface.
+  nse ovu ip addr add 10.20.9.9/32 dev under0
+  nse ovh ip link add other type dummy
+  nse ovh ip link set other up
+  nse ovh ip route add 10.20.9.0/24 dev other
+  nse ovu ping -c3 -i 0.2 -W1 -I 10.20.9.9 10.20.0.1 >/dev/null 2>&1
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 3 "a forged source is refused" exact
+  agent_stop
+}
+undelivered() { [ "$(query undelivered)" = "$1" ]; }
+merges() { # interface device
+  query hooks | found "\"$1\":{[^}]*\"merges_segments\":\\[\"$2\"\\]"
+}
+not() { ! "$@"; }
+
+# 8 MB, which take about 0.1 s. Three seconds are far more than that on a busy
+# machine, and less than any transfer that waits for lost segments.
+transfer() { # from to address
+  local server status
+  nse "$2" timeout 10 python3 -c '
+import socket, sys
+with socket.create_server((sys.argv[1], 9100)) as server:
+    print("ready", flush=True)
+    peer, _ = server.accept()
+    left = 8_000_000
+    while left > 0 and (data := peer.recv(1 << 16)):
+        left -= len(data)
+    peer.sendall(b"x")
+sys.exit(left > 0)' "$3" >"$WORKDIR/transfer" &
+  server=$!
+  within 5 grep -q ready "$WORKDIR/transfer"
+  nse "$1" timeout 10 python3 -c '
+import socket, sys, time
+begin = time.monotonic()
+with socket.create_connection((sys.argv[1], 9100), 5) as sock:
+    sock.sendall(bytes(8_000_000))
+    answered = sock.recv(1) == b"x"
+took = time.monotonic() - begin
+sys.exit(not answered or took > 3)' "$3"
+  status=$?
+  wait "$server" && return "$status"
+}
+within() { # seconds command...
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.2
+  done
+}
+
 # A block at run time goes into every policy. If the table has no room for all
 # of them it is refused, and then nothing of it may stay behind: nobody would
 # lift it. Policy 0 comes first and takes the one free entry.
@@ -2167,7 +2447,8 @@ socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules block_without_room late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules overlay_vlan_port overlay_vlan_bond block_without_room
+  late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer both_ways source_validation
 )
 

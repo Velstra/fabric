@@ -44,6 +44,7 @@ mod portal;
 mod query;
 mod reclaim;
 mod recovery;
+mod redirect;
 mod route_lookup;
 mod routes;
 mod spb;
@@ -69,6 +70,7 @@ use crate::{
     controller_watch::{Backoff, ConfigFeed},
     firewall::{AttachMode, Firewall, Guard, GuestPorts, SharedGuard, Unfiltered},
     persist::Persist,
+    redirect::Found,
 };
 
 /// Velstra — a next-gen, eBPF/XDP software-defined networking stack.
@@ -999,6 +1001,9 @@ const READY_AT_THE_LATEST: Duration = Duration::from_secs(30);
 /// How often a configuration that could not be saved is tried again.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often to look for frames that cannot be delivered.
+const DELIVERY_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Tell the service manager once every interface is filtered, and what is not as
 /// it should be from then on. The loops above attach what the start could not.
 /// `lasting` says that the filters outlive the agent.
@@ -1007,7 +1012,23 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
     let mut saved = started;
     let mut ready = false;
     let mut before = None;
+    let mut looked = None::<tokio::time::Instant>;
+    let mut undelivered = Undelivered::default();
     loop {
+        if looked.is_none_or(|looked| looked.elapsed() >= DELIVERY_INTERVAL) {
+            looked = Some(tokio::time::Instant::now());
+            let delivery = firewall.lock().await.delivery();
+            let look = move || (delivery.unreachable(), delivery.merged());
+            match tokio::task::spawn_blocking(look).await {
+                Ok((unreachable, merged)) => undelivered.update(
+                    unreachable
+                        .inspect_err(|error| log::debug!("looking for lost frames: {error:#}"))
+                        .ok(),
+                    merged,
+                ),
+                Err(error) => log::debug!("looking for lost frames: {error}"),
+            }
+        }
         let (unfiltered, closed) = {
             let mut firewall = firewall.lock().await;
             let unfiltered = firewall.unfiltered_interfaces();
@@ -1016,6 +1037,9 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
+        for problem in undelivered.problems() {
+            status = format!("{status}. {problem}");
+        }
         let mut has_problem = false;
         if let Some(store) = &store {
             let mut store = locked(store);
@@ -1046,6 +1070,80 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
         }
         before = Some(status);
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Where a reader finds what to do about it.
+const DELIVERY_HELP: &str = "See docs/agent.md under \"XDP mode\"";
+
+/// How many interfaces a message names.
+const NAMED: usize = 5;
+
+/// The frames that the datapath cannot deliver, as last looked at.
+#[derive(Default)]
+struct Undelivered {
+    unreachable: Found,
+    merged: Found,
+}
+
+impl Undelivered {
+    /// Log what is new. `unreachable` is none if the kernel does not tell.
+    fn update(&mut self, unreachable: Option<Found>, merged: Found) {
+        if let Some(unreachable) = unreachable.filter(|found| *found != self.unreachable) {
+            match unreachable_problem(&unreachable) {
+                Some(problem) => warn!("{problem}. {DELIVERY_HELP}"),
+                None => info!("native XDP can deliver to every interface now"),
+            }
+            self.unreachable = unreachable;
+        }
+        if merged != self.merged {
+            match merged_problem(&merged) {
+                Some(problem) => warn!("{problem}. {DELIVERY_HELP}"),
+                None => info!("no device merges TCP segments for generic XDP now"),
+            }
+            self.merged = merged;
+        }
+    }
+
+    fn problems(&self) -> impl Iterator<Item = String> {
+        [
+            unreachable_problem(&self.unreachable),
+            merged_problem(&self.merged),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn unreachable_problem(found: &Found) -> Option<String> {
+    (!found.is_empty()).then(|| {
+        let from = found.values().flatten().collect();
+        let to = found.keys().collect();
+        format!(
+            "Native XDP on {} cannot deliver to {}",
+            listed(from),
+            listed(to)
+        )
+    })
+}
+
+fn merged_problem(found: &Found) -> Option<String> {
+    (!found.is_empty()).then(|| {
+        let from = found.keys().collect();
+        let devices = found.values().flatten().collect();
+        format!(
+            "Generic XDP on {} cannot send on the TCP segments that the kernel merges on {}",
+            listed(from),
+            listed(devices)
+        )
+    })
+}
+
+fn listed(names: BTreeSet<&String>) -> String {
+    let named = Vec::from_iter(names.iter().take(NAMED).map(|name| name.as_str())).join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
     }
 }
 
@@ -1368,5 +1466,47 @@ fn write_statistics(title: &str, stats: &firewall::Stats) {
         .write_all(table.as_bytes())
     {
         warn!("could not write datapath statistics: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found<const N: usize>(key: &str, values: [&str; N]) -> Found {
+        Found::from([(key.to_owned(), values.map(str::to_owned).into())])
+    }
+
+    #[test]
+    fn frames_that_get_lost_are_named_with_both_ends() {
+        assert_eq!(unreachable_problem(&Found::new()), None);
+        assert_eq!(merged_problem(&Found::new()), None);
+        assert_eq!(
+            unreachable_problem(&found("trunk.20", ["uplink", "tap1"])).unwrap(),
+            "Native XDP on tap1, uplink cannot deliver to trunk.20"
+        );
+        assert_eq!(
+            merged_problem(&found("trunk.20", ["trunk"])).unwrap(),
+            "Generic XDP on trunk.20 cannot send on the TCP segments that the kernel merges on trunk"
+        );
+    }
+
+    #[test]
+    fn a_long_list_is_cut() {
+        let from = ["tap1", "tap2", "tap3", "tap4", "tap5", "tap6", "tap7"];
+        assert_eq!(
+            unreachable_problem(&found("trunk.20", from)).unwrap(),
+            "Native XDP on tap1, tap2, tap3, tap4, tap5 and 2 more cannot deliver to trunk.20"
+        );
+    }
+
+    #[test]
+    fn what_the_kernel_does_not_tell_leaves_what_was_known() {
+        let mut undelivered = Undelivered::default();
+        undelivered.update(Some(found("trunk.20", ["tap1"])), Found::new());
+        undelivered.update(None, found("tap2", ["tap2"]));
+        assert_eq!(undelivered.problems().count(), 2);
+        undelivered.update(Some(Found::new()), Found::new());
+        assert_eq!(undelivered.problems().count(), 0);
     }
 }
