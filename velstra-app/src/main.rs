@@ -19,11 +19,13 @@ mod conntrack_sync;
 mod controller_client;
 mod controller_watch;
 mod dplog;
+mod egress_vlans;
 mod firewall;
 mod flow_revocation;
 mod flows;
 mod flowspec;
 mod ha;
+mod hook_order;
 mod host_inventory;
 mod ipfix;
 mod link_index;
@@ -47,6 +49,7 @@ mod routes;
 mod spb;
 mod state_tables;
 mod wren;
+mod xdp_devices;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1271,6 +1274,7 @@ async fn config_attach_loop(firewall: Arc<Mutex<Firewall>>, mode: AttachMode) {
         let _hold = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockHold);
         fw.reconcile_config_interfaces(&present, mode);
         fw.attach_waiting_primaries();
+        fw.follow_vlan_tags();
     }
 }
 

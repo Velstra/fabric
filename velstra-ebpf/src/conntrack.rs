@@ -395,7 +395,9 @@ fn scratch_key4(key: &mut FirewallKey, flow: &FlowKey) {
     key._pad = [0; 2];
 }
 
-/// 0 = untracked/expired, 1 = valid tracked packet, 2 = invalid transition.
+/// For a packet that has just come in: 0 = untracked/expired, 1 = valid tracked
+/// packet, 2 = invalid transition. Untracked is also what the rules have not
+/// judged the sender of ([`FirewallState::initiator_unjudged`]).
 /// A denied packet never refreshes a connection's idle timeout.
 /// Classification is read-only: observing one expired direction does not own
 /// either map key. The reverse direction can be newer, and another CPU may
@@ -439,7 +441,12 @@ pub(super) fn ct_wanted(key: &FirewallKey, port: u32) -> bool {
 
 #[inline(always)]
 fn classify(key: &FirewallKey, control: u8, egress: u32) -> u8 {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+    let mut state = unsafe { FW_FLOWS.get(key) };
+    if egress == 0 && state.is_some_and(|state| state.initiator_unjudged()) {
+        // Not on the word of an element that is being reused, see `copy_entry`.
+        state = unsafe { FW_FLOWS.get(key) }.filter(|state| !state.initiator_unjudged());
+    }
+    let Some(state) = state else {
         // DP-37: scans and malformed flag combinations never belong to a
         // connection. Port zero marks a non-first fragment (no TCP header).
         if key.proto == ip_proto::TCP
@@ -526,31 +533,25 @@ fn own_dhcp_request(key: &mut FirewallKey, port: u32) {
 /// map layout. The caller records activity only after receiving true.
 #[inline(never)]
 pub(super) fn ct_is_routed_reply(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
-        return false;
-    };
-    state.is_routed_reply(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    matches!(key.proto, ip_proto::TCP | ip_proto::UDP) && ct_is_answer(key, control)
 }
 
 /// Whether the packet is live traffic in the responder's direction of its
 /// connection, i.e. one opened towards its source (DP-15: what an ingress-only
-/// blocklist lets a listed address send). Read-only, like [`ct_classify`].
+/// blocklist lets a listed address send). Judged on a copy that is known to be
+/// whole (see [`copy_entry`]): if there is none the answer is no.
 #[inline(never)]
 pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+    let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
         return false;
     };
-    state.is_answer(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    unsafe {
+        (*scratch).key = *key;
+        copy_entry(scratch) == Copied::Whole
+            && (*scratch)
+                .state
+                .is_answer(key.proto, control, bpf_ktime_get_ns(), timeouts())
+    }
 }
 
 /// Record an admitted packet. `port` is the interface it entered the host at,
@@ -583,6 +584,77 @@ pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8, port: u32) -> StatePu
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Missing,
+    Whole,
+    Mixed,
+}
+
+/// Each failure needs another CPU to write the same connection meanwhile.
+const COPY_TRIES: u32 = 3;
+
+/// Copy the entry of the scratch slot's key to its state.
+///
+/// An update puts a new element into the map and frees the old one, and the next
+/// update may reuse that at once: for the other direction of the same connection,
+/// or for another one. A copy made meanwhile is a mixture. It would misjudge the
+/// packet, and published it would make the responder the initiator for good. So
+/// what the entry says must still be the same when it is looked up again. The role
+/// is safe because `reply` itself is compared. The time proves nothing about it:
+/// it is taken before the write, and both directions are written with the same one.
+#[inline(always)]
+unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
+    for _ in 0..COPY_TRIES {
+        unsafe {
+            let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            // Keep this fixed-size map-to-scratch copy as scalar stores. The
+            // aggregate assignment becomes an overlap-checking byte loop with
+            // some BPF backends, multiplying verifier paths in this caller.
+            let state = &raw mut (*scratch).state;
+            core::ptr::write_volatile(&raw mut (*state).last_seen_ns, old.last_seen_ns);
+            core::ptr::write_volatile(&raw mut (*state).age_ns, old.age_ns);
+            core::ptr::write_volatile(&raw mut (*state).phase, old.phase);
+            core::ptr::write_volatile(&raw mut (*state).reply, old.reply);
+            core::ptr::write_volatile(&raw mut (*state).acks[0], old.acks[0]);
+            core::ptr::write_volatile(&raw mut (*state).acks[1], old.acks[1]);
+            core::ptr::write_volatile(&raw mut (*state).windows[0], old.windows[0]);
+            core::ptr::write_volatile(&raw mut (*state).windows[1], old.windows[1]);
+            core::ptr::write_volatile(&raw mut (*state).track, old.track);
+            let Some(now) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            if core::ptr::read_volatile(&raw const now.last_seen_ns)
+                == core::ptr::read_volatile(&raw const (*state).last_seen_ns)
+                && core::ptr::read_volatile(&raw const now.reply)
+                    == core::ptr::read_volatile(&raw const (*state).reply)
+                && core::ptr::read_volatile(&raw const now.track)
+                    == core::ptr::read_volatile(&raw const (*state).track)
+            {
+                return Copied::Whole;
+            }
+        }
+    }
+    Copied::Mixed
+}
+
+/// `track` of the other direction's entry, zero if it has none. `None` if another
+/// CPU is writing it, see [`copy_entry`].
+#[inline(always)]
+unsafe fn reverse_track(scratch: *mut Scratch) -> Option<u32> {
+    let read = || unsafe {
+        FW_FLOWS
+            .get(&(*scratch).reverse)
+            .map_or(FirewallState::receiver_track(0), |state| {
+                core::ptr::read_volatile(&raw const state.track)
+            })
+    };
+    let track = read();
+    (track == read()).then_some(track)
+}
+
 #[inline(always)]
 unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> StatePublication {
     // The callers own this CPU's scratch slot and initialize its key first.
@@ -593,21 +665,17 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let phase = if let Some(old) = FW_FLOWS.get(&(*scratch).key) {
-            // Keep this fixed-size map-to-scratch copy as scalar stores. The
-            // aggregate assignment becomes an overlap-checking byte loop with
-            // some BPF backends, multiplying verifier paths in this caller.
-            // Volatile stores constrain code generation, not synchronization:
-            // this is still the same non-atomic snapshot of the four fields.
-            core::ptr::write_volatile(&raw mut (*scratch).state.last_seen_ns, old.last_seen_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.age_ns, old.age_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.phase, old.phase);
-            core::ptr::write_volatile(&raw mut (*scratch).state.reply, old.reply);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[0], old.acks[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[1], old.acks[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[0], old.windows[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[1], old.windows[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.track, old.track);
+        let mut copied = copy_entry(scratch);
+        if copied == Copied::Missing {
+            // A lookup can miss an entry that is just being replaced, and a new
+            // one would say that this packet opened the connection.
+            copied = copy_entry(scratch);
+        }
+        if copied == Copied::Mixed {
+            // Another CPU keeps writing this connection: leave it what it wrote.
+            return StatePublication::NoChange;
+        }
+        let phase = if copied == Copied::Whole {
             if !(*scratch).state.expired(proto, now, timeouts()) {
                 (*scratch).state.next_phase(proto, control)
             } else {
@@ -643,6 +711,7 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
                 .state
                 .track_segment(old_phase, control, segment.ack, segment.window);
         }
+        (*scratch).state.track = (*scratch).state.judged_track(port != 0, opened);
         (*scratch).state.last_seen_ns = now;
         (*scratch).state.age_ns = 0;
         (*scratch).reverse_state = (*scratch).state.reverse();
@@ -653,9 +722,9 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
         } else if opened {
             FirewallState::receiver_track(0)
         } else {
-            match FW_FLOWS.get(&(*scratch).reverse) {
-                Some(reverse) => reverse.track,
-                None => FirewallState::receiver_track(0),
+            match reverse_track(scratch) {
+                Some(track) => track,
+                None => return StatePublication::NoChange,
             }
         };
         (*scratch).reverse_state.track =
@@ -673,7 +742,8 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
 }
 
 /// NAT knows the policy on which a reply will arrive. Seed that direction as
-/// waiting for a response, never as an already established TCP connection.
+/// waiting for a response, never as an already established TCP connection. That
+/// policy has not judged the client, so the pair admits nothing but the replies.
 #[inline(never)]
 pub(super) fn ct_seed_reply(flow: &FlowKey, control: u8) -> StatePublication {
     if FirewallState::new(flow.proto, control, 0).is_none() {
@@ -701,6 +771,7 @@ pub(super) fn ct_seed_reply(flow: &FlowKey, control: u8) -> StatePublication {
             age_ns: 0,
             phase: FirewallState::NEW,
             reply: 1,
+            track: FirewallState::TRACK_OPENED_LEAVING,
             ..FirewallState::UNTRACKED
         };
         (*scratch).reverse_state = (*scratch).state.reverse();

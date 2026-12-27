@@ -78,7 +78,7 @@ fn set_framing(framing: u32) -> bool {
 
 #[inline(always)]
 pub fn enter_xdp(ctx: &XdpContext) -> bool {
-    if !raw_ip(ctx.ingress_ifindex() as u32) {
+    if !raw_ip(crate::ingress::ifindex()) {
         return set_framing(ETHERNET);
     }
     // A frame that arrived Ethernet-shaped (see `framing_of`) is left as it

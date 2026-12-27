@@ -1,4 +1,4 @@
-//! The number of an interface.
+//! The number of an interface, and what a VLAN is made of.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,7 +8,10 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use velstra_common::vlan_tag;
+
+use crate::host_inventory::attributes;
 
 use crate::host_inventory::Interface;
 
@@ -170,6 +173,82 @@ fn with_ioctl(name: &str) -> io::Result<u32> {
 }
 
 fn with_netlink(name: &str) -> io::Result<u32> {
+    // The rest of a longer answer is not needed.
+    let mut answer = [0; 2 * ATTRIBUTES];
+    index(ask(name, &mut answer)?)
+}
+
+/// A VLAN, the interface it is on and the tag it puts on what it sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vlan {
+    pub index: u32,
+    pub below: u32,
+    /// See [`vlan_tag`].
+    pub tag: u32,
+}
+
+/// The VLAN `name`. `None` if it is something else, does not exist, or is on an
+/// interface of another network namespace. Waits for RTNL, see [`if_nametoindex`].
+pub(crate) fn vlan(name: &str) -> Result<Option<Vlan>> {
+    let mut answer = vec![0; 32 * 1024];
+    let answer = ask(name, &mut answer).and_then(|answer| Ok((index(answer)?, answer)));
+    match answer {
+        Ok((index, answer)) => {
+            parse_vlan(index, answer).with_context(|| format!("reading the VLAN {name:?}"))
+        }
+        Err(error) if interface_missing(&error) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("looking up interface {name:?}")),
+    }
+}
+
+fn parse_vlan(index: u32, answer: &[u8]) -> Result<Option<Vlan>> {
+    const NESTED: u16 = 0x3fff;
+    const IFLA_VLAN_ID: u16 = 1;
+    const IFLA_VLAN_PROTOCOL: u16 = 5;
+
+    let length = u32::from_ne_bytes(answer[..4].try_into()?) as usize;
+    ensure!(
+        (ATTRIBUTES..=answer.len()).contains(&length),
+        "incomplete answer about a link"
+    );
+    let (mut below, mut elsewhere, mut is_vlan) = (None, false, false);
+    let (mut id, mut protocol) = (None, None);
+    attributes(&answer[ATTRIBUTES..length], |kind, value| {
+        match kind & NESTED {
+            libc::IFLA_LINK => below = Some(u32::from_ne_bytes(value.try_into()?)),
+            libc::IFLA_LINK_NETNSID => elsewhere = true,
+            libc::IFLA_LINKINFO => attributes(value, |kind, value| {
+                match kind & NESTED {
+                    libc::IFLA_INFO_KIND => is_vlan = value == b"vlan\0",
+                    libc::IFLA_INFO_DATA if is_vlan => attributes(value, |kind, value| {
+                        match kind & NESTED {
+                            IFLA_VLAN_ID => id = Some(u16::from_ne_bytes(value.try_into()?)),
+                            IFLA_VLAN_PROTOCOL => {
+                                protocol = Some(u16::from_be_bytes(value.try_into()?));
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?,
+                    _ => {}
+                }
+                Ok(())
+            })?,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if !is_vlan || elsewhere {
+        return Ok(None);
+    }
+    let (Some(below), Some(id), Some(protocol)) = (below, id, protocol) else {
+        bail!("the answer lacks its tag or the interface below");
+    };
+    let tag = vlan_tag(protocol, id);
+    Ok(Some(Vlan { index, below, tag }))
+}
+
+fn ask<'a>(name: &str, answer: &'a mut [u8]) -> io::Result<&'a [u8]> {
     // SAFETY: socket takes no pointers.
     let raw = unsafe {
         libc::socket(
@@ -195,9 +274,7 @@ fn with_netlink(name: &str) -> io::Result<u32> {
             )
         }
     })?;
-    // The kernel has answered when send returns, so nothing can block here. The rest
-    // of a longer answer is not needed.
-    let mut answer = [0; 2 * ATTRIBUTES];
+    // The kernel has answered when send returns, so nothing can block here.
     let received = transfer(|| {
         // SAFETY: the buffer is writable for its whole length.
         unsafe {
@@ -209,7 +286,7 @@ fn with_netlink(name: &str) -> io::Result<u32> {
             )
         }
     })?;
-    index(&answer[..received])
+    Ok(&answer[..received])
 }
 
 pub(crate) fn transfer(mut call: impl FnMut() -> isize) -> io::Result<usize> {
@@ -383,5 +460,55 @@ mod tests {
         ] {
             assert_eq!(index(wrong).unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend((4 + value.len() as u16).to_ne_bytes());
+        bytes.extend(kind.to_ne_bytes());
+        bytes.extend(value);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        bytes
+    }
+
+    fn vlan_answer(kind: &[u8], more: &[u8]) -> Vec<u8> {
+        let data = [
+            attribute(1, &20u16.to_ne_bytes()),
+            attribute(5, &0x88a8u16.to_be_bytes()),
+        ];
+        let info = [attribute(1, kind), attribute(2, &data.concat())];
+        let mut answer = vec![0; ATTRIBUTES];
+        answer.extend(attribute(libc::IFLA_LINK, &3u32.to_ne_bytes()));
+        answer.extend(attribute(libc::IFLA_LINKINFO | 0x8000, &info.concat()));
+        answer.extend(more);
+        let length = (answer.len() as u32).to_ne_bytes();
+        answer[..4].copy_from_slice(&length);
+        answer
+    }
+
+    #[test]
+    fn a_vlan_is_read_with_its_tag_and_what_is_below() {
+        let vlan = Vlan {
+            index: 7,
+            below: 3,
+            tag: 0x88a8_0014,
+        };
+        let answer = vlan_answer(b"vlan\0", &[]);
+        assert_eq!(parse_vlan(7, &answer).unwrap(), Some(vlan));
+        assert!(parse_vlan(7, &answer[..answer.len() - 4]).is_err());
+        assert_eq!(
+            parse_vlan(7, &vlan_answer(b"macvlan\0", &[])).unwrap(),
+            None
+        );
+        // The number of an interface says nothing in another namespace.
+        let elsewhere = attribute(libc::IFLA_LINK_NETNSID, &0u32.to_ne_bytes());
+        let elsewhere = vlan_answer(b"vlan\0", &elsewhere);
+        assert_eq!(parse_vlan(7, &elsewhere).unwrap(), None);
+    }
+
+    #[test]
+    fn what_is_no_vlan_is_none() {
+        assert_eq!(vlan("lo").unwrap(), None);
+        assert_eq!(vlan("~~missing~~").unwrap(), None);
     }
 }

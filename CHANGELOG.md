@@ -187,6 +187,10 @@
   mode.** The kernel hands a generic hook TCP segments it has merged. The route
   lookup for the source was given their length and answered that they exceed the
   MTU, and the agent dropped them as forged (`dropped_spoofed`).
+- **IPv6 Neighbor Discovery works with source validation.** Packets from a
+  global address to a multicast or link-local one were dropped as forged, so a
+  neighbour could not resolve the address of the box. Their source is now
+  checked like that of any other packet.
 - **TCP between Kubernetes pods.** Pods left the checksum of a packet to the
   network card, but on the way through the overlay nothing computes it, so
   transfers ran at a few Mbit/s. In controller mode `velstra-cni` now makes the
@@ -200,6 +204,40 @@
   only grow, so on a host that had started enough guests the agent could no
   longer apply its configuration. It blocked all traffic, and did not start
   again after a restart.
+
+- **The policy of a bond holds in native XDP mode.** The kernel runs the program
+  on the members of a bond and names the member as the incoming interface. What
+  is configured for the bond (policy, source validation, address translation,
+  the fence of a high-availability standby) was looked up under the member and
+  not found, and the global policy applied. The agent now assigns the members to
+  their bond before it attaches and follows members that join and leave. A frame
+  from a device that is not assigned is dropped. The agent warns if a device
+  strips the VLAN tags its VLANs are told apart by. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **An interface below one with a policy can get its own.** The kernel refuses an
+  XDP program below another. A VLAN's parent that was configured after the VLAN
+  stayed without its ingress hook, also after later attempts. The agent now
+  attaches in the order of the interfaces and puts the programs above back
+  afterwards. Meanwhile these interfaces drop what they receive. See
+  [An interface that gets its policy later](docs/agent.md#an-interface-that-gets-its-policy-later).
+- **TCP over a VLAN works if the interface below has a policy as well.** What
+  leaves over a VLAN passes the egress hook of the VLAN and then that of the
+  interface below. The second one judged and tracked it once more, dropped
+  segments it knew no connection for, and masqueraded the packet if that was
+  configured for the interface. It now leaves alone what the hook of the VLAN
+  has judged. A VLAN without a policy of its own is judged below as before, and
+  so is every VLAN above an interface that does not see the VLAN tags. The agent
+  asks the driver whether it does, and learns it from the frames where the driver
+  cannot say it, as on a veth.
+- **Who opened a connection stays true when several CPUs handle it at once.** With
+  traffic in both directions the agent could confuse the end that opened a
+  connection with the one that answers.
+- **The state that a port forward or service stores for the zone of its target
+  admits the answers only.** The rules of that zone decide about everything else.
+- **The hooks of a VLAN persist across an agent restart.** With
+  `[state] persist = true` the agent could not pin the hooks of an interface with
+  a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
+  not hold until the next agent had attached.
 
 - **A tenant port's policy covers traffic into the guest again.**
   - A security group or network with `default_action = drop` refused only what
@@ -255,6 +293,16 @@
 - A block at run time that the blocklist table has no room for leaves nothing
   behind. Policies written before the table was full kept the entry, and nothing
   lifted it.
+
+- A stateful zone that tracks a connection because it left through one of the
+  zone's interfaces admits its answers only. Packets of the side that opened it
+  are judged by the rules when they come in through an interface of the zone.
+  **Before upgrading:** if a device behind one interface of a zone sends packets
+  of a connection back into the same zone, for example a proxy or an inspection
+  device, the side that opened the connection now needs a rule that admits it.
+- An interface that a configuration adds has its hooks when the configuration
+  comes into force, not only at the next look at the host's interfaces, up to
+  two seconds later.
 
 ## [0.6.0] — 2026-12-17
 

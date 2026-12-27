@@ -144,6 +144,13 @@ pub const fn is_vlan_tag(ethertype: u16) -> bool {
     matches!(ethertype, 0x8100 | 0x88a8 | 0x9100)
 }
 
+/// A VLAN tag as one number: its EtherType and, without the priority bits, the
+/// VLAN that its control field names.
+#[inline(always)]
+pub const fn vlan_tag(ethertype: u16, control: u16) -> u32 {
+    (ethertype as u32) << 16 | (control & 0xfff) as u32
+}
+
 /// Whether a frame may carry IP where the classifier does not look for it:
 /// behind VLAN tags. `outer` is its EtherType, `inner` the one behind as many
 /// tags as the caller took off. A tag that is still there may hide anything.
@@ -1070,7 +1077,7 @@ pub struct PortNumber {
 
 impl PortNumber {
     /// The largest number connection state has room for.
-    pub const MAX: u32 = u32::MAX >> 5;
+    pub const MAX: u32 = u32::MAX >> 6;
 }
 
 /// Enforce the source MAC on this port.
@@ -1190,6 +1197,14 @@ mod tests {
 
     /// The DP-36 case: a bare IPv4 packet from 8.0.64.0/12 whose destination's
     /// first two octets equal `len - 14` read as a framed one before.
+    #[test]
+    fn a_vlan_tag_does_not_depend_on_the_priority() {
+        assert_eq!(vlan_tag(0x8100, 20), 0x8100_0014);
+        assert_eq!(vlan_tag(0x8100, 0xf014), vlan_tag(0x8100, 20));
+        assert_ne!(vlan_tag(0x88a8, 20), vlan_tag(0x8100, 20));
+        assert_ne!(vlan_tag(0x8100, 0), 0);
+    }
+
     #[test]
     fn ip_behind_vlan_tags_is_hidden_and_nothing_else_is() {
         for tag in [0x8100, 0x88a8, 0x9100] {

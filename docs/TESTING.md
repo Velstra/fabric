@@ -42,6 +42,10 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Ingress policy | `fw_pass`, `fw_default_drop`, `fw_icmp`, `fw_port`, `fw_blocklist_v4`, `fw_blocklist_v6`, `source_validation` |
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `routing_egress`, `lb` |
 | Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `overlay_port_rules`, `overlay_vlan_port`, `overlay_vlan_bond`, `block_without_room`, `local_mac_learn` |
+| Interfaces that are hooked later | `late_ingress`, `running_connections` |
+| Bonds and their VLANs | `bond` |
+| Interfaces hooked below others | `hook_order` |
+| What leaves over a VLAN | `vlan_egress` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |
 | EVPN multihoming | `evpn_multihoming`, `evpn_aliasing` |
 

@@ -7,6 +7,7 @@
 //! the redirect works to every interface.
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -106,32 +107,33 @@ impl Paths {
 pub struct Modes {
     preference: AttachMode,
     paths: Paths,
-    /// The interfaces that no native program can send to.
-    unreachable: BTreeSet<String>,
+    /// The interfaces that no native program can send to. The kernel is asked once
+    /// the first interface needs a mode.
+    unreachable: OnceCell<BTreeSet<String>>,
 }
 
 impl Modes {
-    pub fn read(cfg: &RuntimeConfig, preference: AttachMode) -> Self {
-        let paths = match preference {
-            AttachMode::Auto => Paths::of(cfg),
-            _ => Paths::default(),
-        };
-        // Many drivers can be sent to only while they run a program themselves,
-        // and most of these are about to get theirs.
-        let unreachable =
-            without(&paths.ends(), RUNS_PROGRAMS | TRANSMITS).unwrap_or_else(|error| {
-                log::warn!("not known what native XDP can deliver to: {error:#}");
-                BTreeSet::new()
-            });
+    pub fn new(cfg: &RuntimeConfig, preference: AttachMode) -> Self {
         Self {
             preference,
-            paths,
-            unreachable,
+            paths: match preference {
+                AttachMode::Auto => Paths::of(cfg),
+                _ => Paths::default(),
+            },
+            unreachable: OnceCell::new(),
         }
     }
 
     pub fn of(&self, name: &str) -> AttachMode {
-        match (self.unreachable.iter()).find(|to| self.paths.lead(name, to)) {
+        // Many drivers can be sent to only while they run a program themselves,
+        // and most of these are about to get theirs.
+        let unreachable = self.unreachable.get_or_init(|| {
+            without(&self.paths.ends(), RUNS_PROGRAMS | TRANSMITS).unwrap_or_else(|error| {
+                log::warn!("not known what native XDP can deliver to: {error:#}");
+                BTreeSet::new()
+            })
+        });
+        match unreachable.iter().find(|to| self.paths.lead(name, to)) {
             Some(to) => {
                 log::info!(
                     "{name}: XDP is to run in generic mode, native XDP cannot deliver to {to}"
@@ -395,7 +397,7 @@ mod tests {
         Modes {
             preference: AttachMode::Auto,
             paths: paths(text),
-            unreachable: BTreeSet::from([unreachable.to_owned()]),
+            unreachable: BTreeSet::from([unreachable.to_owned()]).into(),
         }
     }
 
