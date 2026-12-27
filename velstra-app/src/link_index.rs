@@ -11,9 +11,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use velstra_common::vlan_tag;
 
-use crate::host_inventory::attributes;
-
-use crate::host_inventory::Interface;
+use crate::host_inventory::{Interface, attributes};
 
 /// Of `struct nlmsghdr`. `struct ifinfomsg` follows, as long as that.
 const HEADER: usize = 16;
