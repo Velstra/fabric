@@ -605,15 +605,15 @@ const COPY_TRIES: u32 = 3;
 /// is safe because `reply` itself is compared. The time proves nothing about it:
 /// it is taken before the write, and both directions are written with the same one.
 ///
-/// A lookup can also miss an entry that is just being replaced, so it is missing
-/// only if the last try did not find it either.
+/// A lookup can also miss an entry that is just being replaced, and a new one
+/// would say that this packet opened the connection. So it is missing only if no
+/// try has found it.
 #[inline(always)]
 unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
     let mut copied = Copied::Missing;
     for _ in 0..COPY_TRIES {
         unsafe {
             let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
-                copied = Copied::Missing;
                 continue;
             };
             // Keep this fixed-size map-to-scratch copy as scalar stores. The
