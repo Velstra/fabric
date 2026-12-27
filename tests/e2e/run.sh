@@ -860,6 +860,15 @@ scenario_overlay_vlan_bond() {
   settle
   assert_rose "$LAST_LOG" "$snap" dropped_spoofed 3 "a forged source is refused" exact
   agent_stop
+  # In generic mode the policy of the bond would judge the frames of its VLANs.
+  nse ovh ip link add link uplink0 name uplink0.30 type vlan id 30
+  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 \
+    --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  assert_cmd "a bond with a VLAN keeps its native hook, and the agent says what gets lost" -- \
+    within 15 undelivered "trunk0.20 uplink0"
+  assert_cmd "the log says why" -- grep "uplink0: not put into generic mode" "$LAST_LOG"
+  agent_stop
 }
 is_generic() { nse "$1" ip -d link show "$2" | found xdpgeneric; }
 undelivered() { [ "$(query undelivered)" = "$1" ]; }

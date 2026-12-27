@@ -488,6 +488,28 @@ fn missed_tags(iface: &str, hook: Hook) -> Result<Vec<String>> {
     Ok(texts)
 }
 
+/// A VLAN above `iface` whose tags the program sees only in native mode. Generic
+/// mode takes the frames of a bond after the kernel has taken out the tag.
+pub fn vlan_hidden_in_generic_mode(iface: &str) -> Result<Option<String>> {
+    if members(iface)?.is_empty() || is_vlan(iface)? {
+        return Ok(None);
+    }
+    // Also one on a bridge that the bond is a port of.
+    let mut left = vec![iface.to_owned()];
+    let mut seen = BTreeSet::new();
+    while let Some(name) = left.pop() {
+        for above in crate::hook_order::linked(&name, "upper_")? {
+            if is_vlan(&above)? {
+                return Ok(Some(above));
+            }
+            if seen.insert(above.clone()) {
+                left.push(above);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn carries_vlans(iface: &str) -> bool {
     !vlans_above(iface).is_empty()
 }

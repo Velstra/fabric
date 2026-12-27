@@ -35,8 +35,9 @@
 - **A VLAN can be a port of an overlay segment with `--xdp-mode auto`.** Native
   XDP cannot send to a VLAN, a bridge or a macvlan, so frames for it got lost.
   Interfaces whose frames can go there now get their hook in generic mode, which
-  is slower. The mode of a hook that is already there does not change. The agent
-  then says which frames get lost, in its log, its systemd status and as
+  is slower. The mode of a hook that is already there does not change, and a bond
+  with VLANs stays native, because generic mode hides their tags. The agent then
+  says which frames get lost, in its log, its systemd status and as
   `undelivered` on the query socket. See [XDP mode](docs/agent.md#xdp-mode).
 - **The agent reports its readiness to systemd** (`Type=notify`) once its hooks
   are in place, so that guests can be started after it. See

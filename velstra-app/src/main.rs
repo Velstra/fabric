@@ -1083,9 +1083,8 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
     }
 }
 
-const DELIVERY_HELP: &str = "Only generic mode can, and a hook keeps its mode: stop the agent, \
-     run `velstra release-datapath` and start it with `--xdp-mode auto` or `skb`. Nothing filters \
-     this node in between";
+const DELIVERY_HELP: &str = "Only generic mode can, and a running agent changes no mode. What to \
+     do is in docs/agent.md under \"XDP mode\"";
 
 /// How many interfaces a message names.
 const NAMED: usize = 5;

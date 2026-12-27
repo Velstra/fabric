@@ -110,6 +110,8 @@ pub struct Modes {
     /// The interfaces that no native program can send to. The kernel is asked once
     /// the first interface needs a mode.
     unreachable: OnceCell<BTreeSet<String>>,
+    /// The VLAN whose tags the program would no longer see in generic mode.
+    hidden_vlan: fn(&str) -> Result<Option<String>>,
 }
 
 impl Modes {
@@ -121,6 +123,7 @@ impl Modes {
                 _ => Paths::default(),
             },
             unreachable: OnceCell::new(),
+            hidden_vlan: crate::xdp_devices::vlan_hidden_in_generic_mode,
         }
     }
 
@@ -133,15 +136,24 @@ impl Modes {
                 BTreeSet::new()
             })
         });
-        match unreachable.iter().find(|to| self.paths.lead(name, to)) {
-            Some(to) => {
+        let Some(to) = unreachable.iter().find(|to| self.paths.lead(name, to)) else {
+            return self.preference;
+        };
+        // Lost frames are reported. Frames that another policy judges are not.
+        let kept = match (self.hidden_vlan)(name) {
+            Ok(None) => {
                 log::info!(
                     "{name}: XDP is to run in generic mode, native XDP cannot deliver to {to}"
                 );
-                AttachMode::Skb
+                return AttachMode::Skb;
             }
-            None => self.preference,
-        }
+            Ok(Some(vlan)) => {
+                format!("the policy of {name} would then judge the frames of {vlan} as well")
+            }
+            Err(error) => format!("it is not known which VLANs are above it: {error:#}"),
+        };
+        log::warn!("{name}: not put into generic mode for frames to {to}: {kept}");
+        self.preference
     }
 }
 
@@ -398,7 +410,18 @@ mod tests {
             preference: AttachMode::Auto,
             paths: paths(text),
             unreachable: BTreeSet::from([unreachable.to_owned()]).into(),
+            hidden_vlan: |_| Ok(None),
         }
+    }
+
+    #[test]
+    fn an_interface_that_would_lose_sight_of_a_vlan_keeps_its_mode() {
+        let mut modes = modes(VNI, "port.20");
+        modes.hidden_vlan = |name| Ok((name == "uplink").then(|| "uplink.30".to_owned()));
+        assert_eq!(modes.of("uplink"), AttachMode::Auto);
+        assert_eq!(modes.of("port"), AttachMode::Skb);
+        modes.hidden_vlan = |_| anyhow::bail!("no answer");
+        assert_eq!(modes.of("port"), AttachMode::Auto);
     }
 
     #[test]

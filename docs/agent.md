@@ -141,7 +141,7 @@ The next agent on the node knows which ports were taken down, and brings them up
 
 With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP. Native XDP cannot send to every interface: a VLAN, a bridge or a macvlan has no driver that takes its frames, and the kernel drops them. In generic mode they arrive. This matters if such an interface is a port of an overlay segment, the underlay of one, or the `out_iface` of a `[[route]]`.
 
-So `auto` attaches in generic mode where frames can go to such an interface. If a VLAN is a port of a segment, these are the other ports of the segment and the underlay. The agent needs kernel 6.3 to find that out. It decides when it attaches a hook, and never changes the mode of one that is there. If such an interface comes later, or the hooks are those of an earlier agent, frames to it get lost, and the agent says so:
+So `auto` attaches in generic mode where frames can go to such an interface. If a VLAN is a port of a segment, these are the other ports of the segment and the underlay. The agent needs kernel 6.3 to find that out. It decides when it attaches a hook, and does not change the mode of one that is there, unless it has to take the hook off because an interface below gets one. If such an interface comes later, or the hooks are those of an earlier agent, frames to it get lost, and the agent says so:
 
 - in its log and its systemd status: `Native XDP on uplink0 cannot deliver to trunk0.20`,
 - on the query socket: `undelivered` answers `trunk0.20 uplink0`, or `none`. If the kernel does not tell, the answer is an error.
@@ -149,6 +149,8 @@ So `auto` attaches in generic mode where frames can go to such an interface. If 
 Then stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between. With `--xdp-mode driver` or a kernel before 6.3, use `--xdp-mode skb`.
 
 Open: a change of the mode without that gap, and a measurement of what generic mode costs on the underlay. It is slower, and it applies to all traffic that arrives at the interface. If you need native XDP there, give the segment a port without a VLAN.
+
+**A bond with VLANs stays native.** In generic mode the kernel has taken the VLAN tags out before the program sees a frame, so the policy of the bond would judge the frames of all its VLANs, with source validation, routes and port forwards. `auto` therefore keeps such a bond in native mode, says so in the log and reports the lost frames as above. Two ways out: give the segment a port that is no VLAN, or leave the bond without VLANs of its own. `--xdp-mode skb` delivers the frames as well, but then what [Bonds and VLANs](#bonds-and-vlans) says about bonds in generic mode holds. This is about bonds that have native XDP. One without it runs in generic mode in any case. A VLAN that is added while the bond already runs in generic mode does not change the mode; the agent warns about the tags.
 
 ### While no agent runs
 
