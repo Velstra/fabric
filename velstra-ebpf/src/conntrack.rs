@@ -532,8 +532,17 @@ fn own_dhcp_request(key: &mut FirewallKey, port: u32) {
 /// existing direction/phase/age metadata, never creates an exemption or changes
 /// map layout. The caller records activity only after receiving true.
 #[inline(never)]
-pub(super) fn ct_is_routed_reply(key: &FirewallKey, control: u8) -> bool {
-    matches!(key.proto, ip_proto::TCP | ip_proto::UDP) && ct_is_answer(key, control)
+pub(super) fn ct_is_routed_reply4(flow: &FlowKey, control: u8) -> bool {
+    if !matches!(flow.proto, ip_proto::TCP | ip_proto::UDP) {
+        return false;
+    }
+    let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    unsafe {
+        scratch_key4(&mut (*scratch).key, flow);
+        is_answer(scratch, control)
+    }
 }
 
 /// Whether the packet is live traffic in the responder's direction of its
@@ -547,10 +556,21 @@ pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
     };
     unsafe {
         (*scratch).key = *key;
+        is_answer(scratch, control)
+    }
+}
+
+/// [`ct_is_answer`] for the key in the scratch slot.
+#[inline(always)]
+unsafe fn is_answer(scratch: *mut Scratch, control: u8) -> bool {
+    unsafe {
         copy_entry(scratch, false) == Copied::Whole
-            && (*scratch)
-                .state
-                .is_answer(key.proto, control, bpf_ktime_get_ns(), timeouts())
+            && (*scratch).state.is_answer(
+                (*scratch).key.proto,
+                control,
+                bpf_ktime_get_ns(),
+                timeouts(),
+            )
     }
 }
 

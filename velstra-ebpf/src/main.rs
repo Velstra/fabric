@@ -82,7 +82,7 @@ mod telemetry;
 use aya_log_ebpf::info;
 use conntrack::{
     ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_dhcp_answer, ct_is_answer,
-    ct_is_routed_reply, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
+    ct_is_routed_reply4, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
     ct_router_open, ct_seed_reply, ct_synproxy_acked, ct_verify_reset,
 };
 use network_types::{
@@ -3273,18 +3273,23 @@ fn claim_legacy_napt(
     0
 }
 
+/// [`routed_reply`] for a packet that answers no routed connection.
+const NO_ROUTED_REPLY: i32 = -1;
+
 /// What to do with a packet that answers a routed connection: it leaves as it is.
-/// `None` for any other packet.
-#[inline(always)]
-fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> Option<i32> {
-    let key = FirewallKey::ipv4(*flow);
-    if !ct_is_routed_reply(&key, control) {
-        return None;
+///
+/// [`masquerade_egress`] asks twice. Not inlined, and the key is built in the
+/// scratch slot: with one on its stack for each question, that function and those
+/// it calls need more than the 512 bytes the kernel allows.
+#[inline(never)]
+fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> i32 {
+    if !ct_is_routed_reply4(flow, control) {
+        return NO_ROUTED_REPLY;
     }
-    if ct_record(&key, control, 0).failed() {
+    if ct_record_wire4(flow, control, 0).failed() {
         bump(Counter::FirewallStateWriteFailed);
         bump(Counter::EgressDropped);
-        return Some(TC_ACT_SHOT as i32);
+        return TC_ACT_SHOT as i32;
     }
     // Its later fragments leave untranslated too: record the identity.
     let (src, dst) = (
@@ -3293,7 +3298,7 @@ fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> 
     );
     let meta = frag_nat::meta(flow.proto, frag_nat::HOOK_EGRESS, fragment_word, ip_id, 0);
     frag_nat::note_first(src, dst, meta, src, dst);
-    Some(TC_ACT_OK as i32)
+    TC_ACT_OK as i32
 }
 
 /// Phase 4b **masquerade** (source NAT + NAPT). A packet leaving a masquerade
@@ -3375,7 +3380,8 @@ fn masquerade_egress(
     // a peer RST. Keep intentional HA WireGuard VIP translation unchanged.
     if !local_wg {
         let flow = FlowKey::new(policy_id, src_addr, dst_addr, src_port, dst_port, proto);
-        if let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id) {
+        let verdict = routed_reply(&flow, control, fragment_word, ip_id);
+        if verdict != NO_ROUTED_REPLY {
             return Ok(verdict);
         }
     }
@@ -3459,12 +3465,11 @@ fn masquerade_egress(
     }
     // A lookup can miss an entry that is just being replaced. Asked again only
     // here, where a connection gets its first binding: a reply must not get one.
-    if wan_port == 0
-        && !local_wg
-        && proto == ip_proto::UDP
-        && let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id)
-    {
-        return Ok(verdict);
+    if wan_port == 0 && !local_wg && proto == ip_proto::UDP {
+        let verdict = routed_reply(&flow, control, fragment_word, ip_id);
+        if verdict != NO_ROUTED_REPLY {
+            return Ok(verdict);
+        }
     }
     if wan_port == 0 {
         let result = if standalone {
