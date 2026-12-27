@@ -679,6 +679,84 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
   done
 }
 
+# A VLAN as a tenant's port. Unlike a veth or a card it has no transmit function
+# for XDP, so the kernel refuses a redirect to it from a native program.
+scenario_overlay_vlan_port() {
+  section "A VLAN as a tenant's port"
+  ns_add ovh # host (VTEP)
+  ns_add ovv # tenant VM behind the VLAN
+  ns_add ovl # tenant VM on the same host
+  ns_add ovu # remote VTEP, and the tenant VM behind it
+  veth_pair ovh trunk0 - ovv eth0 -
+  veth_pair ovh tap1 - ovl eth0 192.168.100.3/24
+  veth_pair ovh uplink0 10.20.0.1/24 ovu under0 10.20.0.2/24
+  local mode ns dev umac far_mac="02:00:00:00:0b:02"
+  # The program has to see the tag in the frame, and a native redirect into a
+  # veth needs NAPI on its far end.
+  for dev in "ovh trunk0" "ovv eth0" "ovl eth0" "ovu under0"; do
+    # shellcheck disable=SC2086 # two words
+    nse ${dev% *} ethtool -K ${dev#* } rxvlan off txvlan off gro on >/dev/null 2>&1
+  done
+  nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
+  nse ovv ip link add link eth0 name eth0.20 type vlan id 20
+  nse ovh ip link set trunk0.20 up
+  nse ovv ip link set eth0.20 up
+  nse ovv ip addr add 192.168.100.1/24 dev eth0.20
+  umac="$(nse ovu cat /sys/class/net/under0/address)"
+  nse ovu ip link add vx0 address "$far_mac" mtu 1400 type vxlan id 5000 \
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0
+  nse ovu ip addr add 192.168.100.2/24 dev vx0
+  nse ovu ip link set vx0 up
+  _no_offload ovu vx0
+  local -A mac=([ovv]="$(nse ovv cat /sys/class/net/eth0.20/address)"
+    [ovl]="$(nse ovl cat /sys/class/net/eth0/address)" [ovu]="$far_mac")
+  local -A host=([ovv]=1 [ovu]=2 [ovl]=3) port=([ovv]=eth0.20 [ovl]=eth0 [ovu]=vx0)
+  local peer
+  for ns in ovv ovl ovu; do
+    for peer in ovv ovl ovu; do
+      [ "$ns" = "$peer" ] || nse "$ns" ip neigh replace "192.168.100.${host[$peer]}" \
+        lladdr "${mac[$peer]}" dev "${port[$ns]}"
+    done
+  done
+  cat >"$WORKDIR/vlan.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	[[policy]]
+	id = 7
+	name = "tenant"
+	default_action = "pass"
+	[[interface]]
+	name = "trunk0.20"
+	policy = 7
+	vni = 5000
+	bind_mac = "${mac[ovv]}"
+	[[interface]]
+	name = "tap1"
+	policy = 7
+	vni = 5000
+	bind_mac = "${mac[ovl]}"
+	[[mac_route]]
+	vni = 5000
+	mac = "$far_mac"
+	remote_vtep = "10.20.0.2"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+  for mode in skb auto; do
+    VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface trunk0 \
+      --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" || { bad "agent start"; return; }
+    # What a tenant sends tells the host which port it is behind.
+    nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+    nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+    assert_cmd "$mode: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+    assert_cmd "$mode: from another port to the VLAN and back" -- ping_answered ovl 192.168.100.1
+    assert_cmd "$mode: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+    agent_stop
+  done
+}
+
 # A block at run time goes into every policy. If the table has no room for all
 # of them it is refused, and then nothing of it may stay behind: nobody would
 # lift it. Policy 0 comes first and takes the one free entry.
@@ -1582,7 +1660,7 @@ PY
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules overlay_vlan_port block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing
 )
 
