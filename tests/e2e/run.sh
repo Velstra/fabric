@@ -785,38 +785,92 @@ bond_underlay() {
 
 scenario_overlay_vlan_port() {
   section "A VLAN as a tenant's port"
-  local mode
   overlay_vlan_topology veth
-  for mode in skb auto; do
-    VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface trunk0 \
-      --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
-      --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
-    # What a tenant sends tells the host which port it is behind.
-    nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
-    nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
-    assert_cmd "$mode: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
-    assert_cmd "$mode: from another port to the VLAN and back" -- ping_answered ovl 192.168.100.1
-    assert_cmd "$mode: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
-    assert_cmd "$mode: the agent knows of no frames that get lost" -- undelivered none
-    agent_stop
-  done
-  # The hooks are native by the time the VLAN appears, and they stay so.
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  # What a tenant sends tells the host which port it is behind.
+  nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+  nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
+  assert_cmd "skb: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+  assert_cmd "skb: from another port to the VLAN and back" -- ping_answered ovl 192.168.100.1
+  assert_cmd "skb: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+  assert_cmd "skb: the agent knows of no frames that get lost" -- undelivered none
+  agent_stop
+  overlay_vlan_merged
+
+  overlay_vlan_agent auto --iface trunk0 --iface trunk0.20 || return
+  assert_cmd "auto: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+  assert_cmd "auto: native hooks do not reach the VLAN" -- not ping_answered ovu 192.168.100.1
+  assert_cmd "auto: the agent says whose frames get lost" -- undelivered "trunk0.20 tap1 uplink0"
+  assert_cmd "auto: its log says so too" -- \
+    within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
+  agent_stop
+
+  # The VLAN comes while the agent runs.
   nse ovh ip link del trunk0.20
-  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 --iface tap1 \
-    --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/query.sock" ||
-    { bad "agent start"; return; }
+  overlay_vlan_agent auto --iface trunk0 || return
   assert_cmd "nothing gets lost while there is no VLAN" -- undelivered none
   nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
   nse ovh ip link set trunk0.20 up
-  assert_cmd "a running agent says whose frames for a new VLAN get lost" -- \
-    within 15 undelivered "trunk0.20 tap1 uplink0"
+  assert_cmd "a running agent notices a new VLAN" -- within 15 undelivered "trunk0.20 tap1 uplink0"
+  agent_stop
+
+  # The tunnel over a VLAN: its interface is one that ports have to reach.
+  nse ovh ip link del trunk0.20
+  nse ovh ip link add link uplink0 name uplink0.10 type vlan id 10
+  nse ovh ip link set uplink0.10 up
+  sed -i 's/"uplink0"/"uplink0.10"/' "$WORKDIR/vlan.toml"
+  overlay_vlan_agent auto || return
+  assert_cmd "the agent says that a tunnel over a VLAN gets no frames" -- \
+    undelivered "uplink0.10 tap1"
   assert_cmd "its log says so too" -- \
-    within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
+    within 15 grep "Native XDP on tap1 cannot deliver to uplink0.10" "$LAST_LOG"
   agent_stop
 }
 
-# With `auto` the VLAN puts the hook of the underlay into generic mode, and that
-# one sees merged segments. They must not count as forged, or TCP crawls.
+overlay_vlan_agent() { # mode [argument...]
+  local mode=$1
+  shift
+  VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface tap1 "$@" \
+    --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/query.sock" ||
+    { bad "agent start"; return 1; }
+}
+
+# A redirect takes no frame longer than the MTU, and the program on a VLAN sees the
+# TCP segments that the kernel has merged on the interface below. That one merges
+# nothing while it has a generic hook itself.
+overlay_vlan_merged() {
+  local snap
+  # A veth merges only what its peer sends in single segments.
+  nse ovv ethtool -K eth0 tso off gso off >/dev/null
+  nse ovh ethtool -K trunk0 gro on >/dev/null
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  nse ovv ping -c1 -W1 192.168.100.3 >/dev/null 2>&1
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP from the VLAN while trunk0 has a hook too" -- transfer ovv ovl 192.168.100.3
+  settle
+  assert_rose "$LAST_LOG" "$snap" redirect_too_big 0 "trunk0 merges nothing then" exact
+  assert_cmd "the agent warns of no merged segments" -- not merges trunk0.20 trunk0
+  agent_stop
+
+  overlay_vlan_agent skb --iface trunk0.20 || return
+  nse ovv ping -c1 -W1 192.168.100.3 >/dev/null 2>&1
+  assert_cmd "without that hook the agent names trunk0" -- merges trunk0.20 trunk0
+  assert_cmd "its log does too" -- within 15 grep \
+    "Generic XDP on trunk0.20 cannot send on the TCP segments that the kernel merges on trunk0" \
+    "$LAST_LOG"
+  snap="$(snapshot "$LAST_LOG")"
+  transfer ovv ovl 192.168.100.3
+  settle
+  assert_rose "$LAST_LOG" "$snap" redirect_too_big 10 "merged segments that got lost are counted"
+  nse ovh ethtool -K trunk0 gro off >/dev/null
+  assert_cmd "without merging TCP is fast" -- transfer ovv ovl 192.168.100.3
+  assert_cmd "the log says that it is over" -- \
+    within 15 grep "no device merges TCP segments" "$LAST_LOG"
+  agent_stop
+}
+
+# The hook of the underlay in generic mode sees merged segments. They must not
+# count as forged, or TCP crawls.
 scenario_overlay_vlan_bond() {
   local snap bytes packets
   section "A VLAN as a tenant's port, over a bond"
@@ -837,10 +891,7 @@ scenario_overlay_vlan_bond() {
 	policy = 8
 	EOF
   assert_cmd "the bond carries traffic before the agent starts" -- ping_answered ovu 10.20.0.1
-  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 \
-    --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
-    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
-  assert_cmd "the hook of the bond is generic" -- is_generic ovh uplink0
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
   assert_cmd "the agent knows of no frames that get lost" -- undelivered none
   assert_cmd "from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
   snap="$(snapshot "$LAST_LOG")"
@@ -868,18 +919,12 @@ scenario_overlay_vlan_bond() {
   settle
   assert_rose "$LAST_LOG" "$snap" dropped_spoofed 3 "a forged source is refused" exact
   agent_stop
-  # In generic mode the policy of the bond would judge the frames of its VLANs.
-  nse ovh ip link add link uplink0 name uplink0.30 type vlan id 30
-  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 \
-    --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
-    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
-  assert_cmd "a bond with a VLAN keeps its native hook, and the agent says what gets lost" -- \
-    within 15 undelivered "trunk0.20 uplink0"
-  assert_cmd "the log says why" -- grep "uplink0: not put into generic mode" "$LAST_LOG"
-  agent_stop
 }
-is_generic() { nse "$1" ip -d link show "$2" | found xdpgeneric; }
 undelivered() { [ "$(query undelivered)" = "$1" ]; }
+merges() { # interface device
+  query hooks | found "\"$1\":{[^}]*\"merges_segments\":\\[\"$2\"\\]"
+}
+not() { ! "$@"; }
 
 # 8 MB, which take about 0.1 s. Three seconds are far more than that on a busy
 # machine, and less than any transfer that waits for lost segments.

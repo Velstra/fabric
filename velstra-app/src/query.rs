@@ -15,7 +15,9 @@
 //! undelivered       → frames that native XDP cannot deliver: per line the
 //!                     interface they are for and those they come from, or `none`
 //! stats             → the per-CPU counter table, summed
-//! hooks             → per interface: XDP native, generic or none, and why (JSON)
+//! hooks             → per interface: XDP native, generic or none, and why (JSON).
+//!                     `merges_segments` names devices whose merged TCP segments a
+//!                     generic hook cannot send on
 //! capacity          → observed raw state-map occupancy and 80% pressure status (JSON)
 //! ha-status         → actual forwarding authority and standby replica freshness
 //! firewall-states   → complete active firewall-state table
@@ -222,10 +224,8 @@ async fn respond(
             Err(error) => format!("error: reading configuration state: {error:#}\n"),
         },
         "undelivered" => {
-            let (paths, native) = firewall.lock().await.native_paths();
-            let lost =
-                tokio::task::spawn_blocking(move || crate::redirect::undelivered(&paths, &native));
-            match lost
+            let delivery = firewall.lock().await.delivery();
+            match tokio::task::spawn_blocking(move || delivery.unreachable())
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|found| found)
@@ -266,7 +266,18 @@ async fn respond(
             .map(|name| format!("{name}\n"))
             .collect(),
         // Not part of `status`: what reads that compares the whole answer.
-        "hooks" => format!("{}\n", firewall.lock().await.hooks()),
+        "hooks" => {
+            let (mut hooks, delivery) = {
+                let firewall = firewall.lock().await;
+                (firewall.hooks(), firewall.delivery())
+            };
+            // Without an answer the hooks are still worth telling.
+            let merged = tokio::task::spawn_blocking(move || delivery.merged()).await;
+            for (name, devices) in merged.unwrap_or_default() {
+                hooks[name]["merges_segments"] = Vec::from_iter(devices).into();
+            }
+            format!("{hooks}\n")
+        }
         "capacity" => format!("{}\n", crate::capacity::query(firewall.clone()).await),
         "firewall-states" => {
             let fw = firewall.lock().await;

@@ -475,11 +475,16 @@ pub enum Counter {
     /// was for has a policy that can refuse something, and the rules and the
     /// blocklist cannot be asked about it. Reason subset of EgressDropped.
     EgressTaggedDropped = 60,
+    /// The kernel refused to send a frame on to another interface, because it is
+    /// longer than the MTU there. Mostly TCP segments that the kernel had merged
+    /// before the program saw them in generic mode. Counted on top of the reason
+    /// the frame was sent on for, and only above 1280 bytes.
+    RedirectTooBig = 61,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 61;
+    pub const COUNT: u32 = 62;
 
     /// The array index of this counter.
     #[inline]
@@ -546,6 +551,7 @@ impl Counter {
             58 => Counter::EsBumDelivered,
             59 => Counter::OverlayAliased,
             60 => Counter::EgressTaggedDropped,
+            61 => Counter::RedirectTooBig,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -623,6 +629,7 @@ impl Counter {
             Counter::EsBumDelivered => "es_bum_delivered",
             Counter::OverlayAliased => "overlay_aliased",
             Counter::EgressTaggedDropped => "egress_tagged_dropped",
+            Counter::RedirectTooBig => "redirect_too_big",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1467,7 +1474,9 @@ mod tests {
         assert_eq!(Counter::OverlayAliased.index(), 59);
         assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
         assert_eq!(Counter::EgressTaggedDropped.index(), 60);
-        assert_eq!(Counter::COUNT, 61);
+        assert_eq!(Counter::RedirectTooBig.index(), 61);
+        assert_eq!(Counter::RedirectTooBig.label(), "redirect_too_big");
+        assert_eq!(Counter::COUNT, 62);
     }
 
     #[test]

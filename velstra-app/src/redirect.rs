@@ -1,13 +1,17 @@
-//! Which interfaces native XDP cannot deliver to.
+//! Which frames the datapath cannot deliver.
 //!
 //! The datapath hands a frame to another interface with a redirect. If it runs in
 //! the driver of the interface where the frame arrived, the driver of the other one
 //! has to have a function for that, and those of VLANs, bridges and macvlans have
-//! none: the kernel drops the frame without a word to the program. In generic mode
-//! the redirect works to every interface.
+//! none: the kernel drops the frame without a word to the program.
+//!
+//! In generic mode the redirect works to every interface, but not for every frame:
+//! it takes none that is longer than the MTU of the other interface. The program on
+//! a VLAN, a bond or a bridge gets such frames, because the kernel has merged TCP
+//! segments on the device below. It merges none on a device that has a program in
+//! generic mode itself.
 
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -17,9 +21,10 @@ use anyhow::{Context, Result, ensure};
 use velstra_config::RuntimeConfig;
 
 use crate::{
-    firewall::AttachMode,
+    hook_order::linked,
     host_inventory::attributes,
     link_index::{if_nametoindex, transfer},
+    xdp_devices::merges_segments,
 };
 
 /// Of `struct nlmsghdr` and `struct genlmsghdr`.
@@ -34,8 +39,6 @@ const FAMILY_NAME: u16 = 2;
 const GET_DEVICE: u8 = 1;
 const DEVICE_INDEX: u16 = 1;
 const DEVICE_FEATURES: u16 = 3;
-/// `NETDEV_XDP_ACT_BASIC`: the driver can run XDP programs.
-const RUNS_PROGRAMS: u64 = 1;
 /// `NETDEV_XDP_ACT_NDO_XMIT`: a redirect in native mode can go there.
 const TRANSMITS: u64 = 1 << 2;
 
@@ -103,98 +106,100 @@ impl Paths {
     }
 }
 
-/// The mode for each interface that gets its hook now.
-pub struct Modes {
-    preference: AttachMode,
+/// Which hooks of a running agent send frames where. Its questions go to the kernel,
+/// so do not hold the lock of the firewall meanwhile.
+#[derive(Debug)]
+pub struct Delivery {
     paths: Paths,
-    /// The interfaces that no native program can send to. The kernel is asked once
-    /// the first interface needs a mode.
-    unreachable: OnceCell<BTreeSet<String>>,
-    /// The VLAN whose tags the program would no longer see in generic mode.
-    hidden_vlan: fn(&str) -> Result<Option<String>>,
+    native: BTreeSet<String>,
+    generic: BTreeSet<String>,
+    /// [`lowest`], or what a test takes for it.
+    below: fn(&str) -> BTreeSet<String>,
 }
 
-impl Modes {
-    pub fn new(cfg: &RuntimeConfig, preference: AttachMode) -> Self {
+/// Interfaces, each with others that belong to it.
+pub type Found = BTreeMap<String, BTreeSet<String>>;
+
+impl Delivery {
+    pub fn new(cfg: &RuntimeConfig, native: BTreeSet<String>, generic: BTreeSet<String>) -> Self {
         Self {
-            preference,
-            paths: match preference {
-                AttachMode::Auto => Paths::of(cfg),
-                _ => Paths::default(),
-            },
-            unreachable: OnceCell::new(),
-            hidden_vlan: crate::xdp_devices::vlan_hidden_in_generic_mode,
+            paths: Paths::of(cfg),
+            native,
+            generic,
+            below: lowest,
         }
     }
 
-    pub fn of(&self, name: &str) -> AttachMode {
-        // Many drivers can be sent to only while they run a program themselves,
-        // and most of these are about to get theirs.
-        let unreachable = self.unreachable.get_or_init(|| {
-            without(&self.paths.ends(), RUNS_PROGRAMS | TRANSMITS).unwrap_or_else(|error| {
-                log::warn!("not known what native XDP can deliver to: {error:#}");
-                BTreeSet::new()
+    /// The interfaces that native XDP cannot send to, each with those whose frames
+    /// can go there and get lost.
+    pub fn unreachable(&self) -> Result<Found> {
+        let ends = self.paths.ends();
+        if self.native.is_empty() || ends.is_empty() {
+            return Ok(Found::new());
+        }
+        let devices = devices().context("reading the XDP features of the interfaces")?;
+        Ok(self.sources_of(|name| {
+            (if_nametoindex(name).ok())
+                .and_then(|index| devices.get(&index))
+                .is_some_and(|features| features & TRANSMITS == 0)
+        }))
+    }
+
+    fn sources_of(&self, is_unreachable: impl Fn(&str) -> bool) -> Found {
+        let sources = |to: &str| {
+            (self.native.iter())
+                .filter(|from| self.paths.lead(from, to))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        (self.paths.ends().into_iter())
+            .filter(|to| is_unreachable(to))
+            .map(|to| (to.to_owned(), sources(to)))
+            .filter(|(_, from)| !from.is_empty())
+            .collect()
+    }
+
+    /// The interfaces in generic mode whose frames go to others, each with the
+    /// devices that merge segments for it.
+    pub fn merged(&self) -> Found {
+        self.merged_by(|device| {
+            // One that went away merges nothing.
+            merges_segments(device).unwrap_or_else(|error| {
+                log::debug!("asking {device} whether it merges segments: {error}");
+                false
             })
-        });
-        let Some(to) = unreachable.iter().find(|to| self.paths.lead(name, to)) else {
-            return self.preference;
-        };
-        // Lost frames are reported. Frames that another policy judges are not.
-        let kept = match (self.hidden_vlan)(name) {
-            Ok(None) => {
-                log::info!(
-                    "{name}: XDP is to run in generic mode, native XDP cannot deliver to {to}"
-                );
-                return AttachMode::Skb;
-            }
-            Ok(Some(vlan)) => {
-                format!("the policy of {name} would then judge the frames of {vlan} as well")
-            }
-            Err(error) => format!("it is not known which VLANs are above it: {error:#}"),
-        };
-        log::warn!("{name}: not put into generic mode for frames to {to}: {kept}");
-        self.preference
+        })
+    }
+
+    fn merged_by(&self, merges: impl Fn(&str) -> bool) -> Found {
+        let ends = self.paths.ends();
+        (self.generic.iter())
+            .filter(|from| ends.iter().any(|to| self.paths.lead(from, to)))
+            .map(|from| {
+                let mut devices = (self.below)(from);
+                devices.retain(|device| !self.generic.contains(device) && merges(device));
+                (from.clone(), devices)
+            })
+            .filter(|(_, devices)| !devices.is_empty())
+            .collect()
     }
 }
 
-/// Which frames of a running agent get lost: per interface that cannot be sent to,
-/// those of `native` whose frames can go there. Asks the kernel, so do not hold the
-/// lock of the firewall meanwhile.
-pub fn undelivered(
-    paths: &Paths,
-    native: &BTreeSet<String>,
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    if native.is_empty() {
-        return Ok(BTreeMap::new());
+/// What `iface` receives through: the devices below it that have none below
+/// themselves, or itself.
+fn lowest(iface: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut left = vec![iface.to_owned()];
+    while let Some(name) = left.pop() {
+        let below = linked(&name, "lower_").unwrap_or_default();
+        if below.is_empty() {
+            found.insert(name);
+        } else if seen.insert(name) {
+            left.extend(below);
+        }
     }
-    let sources = |to: &String| {
-        (native.iter())
-            .filter(|from| paths.lead(from, to))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-    };
-    let lost = (without(&paths.ends(), TRANSMITS)?.into_iter())
-        .map(|to| (sources(&to), to))
-        .filter(|(from, _)| !from.is_empty())
-        .map(|(from, to)| (to, from));
-    Ok(lost.collect())
-}
-
-/// Those of `names` whose driver certainly has none of `features`.
-fn without(names: &BTreeSet<&str>, features: u64) -> Result<BTreeSet<String>> {
-    if names.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let devices = devices().context("reading the XDP features of the interfaces")?;
-    let lacks = |name: &str| {
-        (if_nametoindex(name).ok())
-            .and_then(|index| devices.get(&index))
-            .is_some_and(|has| has & features == 0)
-    };
-    Ok((names.iter())
-        .filter(|name| lacks(name))
-        .map(|name| (*name).to_owned())
-        .collect())
+    found
 }
 
 /// The XDP features of every device in this network namespace.
@@ -395,7 +400,9 @@ mod tests {
         out_iface = "uplink"
     "#;
 
-    fn paths(text: &str) -> Paths {
+    const HOOKED: [&str; 5] = ["port", "port.20", "other", "plain", "uplink"];
+
+    fn delivery(text: &str) -> Delivery {
         let file = std::env::temp_dir().join(format!(
             "velstra-redirect-{}-{:?}",
             std::process::id(),
@@ -404,45 +411,24 @@ mod tests {
         std::fs::write(&file, text).unwrap();
         let config = velstra_config::load_file(&file);
         std::fs::remove_file(file).unwrap();
-        Paths::of(&config.unwrap())
+        let hooked = || HOOKED.map(str::to_owned).into();
+        Delivery::new(&config.unwrap(), hooked(), hooked())
     }
 
-    fn modes(text: &str, unreachable: &str) -> Modes {
-        Modes {
-            preference: AttachMode::Auto,
-            paths: paths(text),
-            unreachable: BTreeSet::from([unreachable.to_owned()]).into(),
-            hidden_vlan: |_| Ok(None),
-        }
-    }
-
-    #[test]
-    fn an_interface_that_would_lose_sight_of_a_vlan_keeps_its_mode() {
-        let mut modes = modes(VNI, "port.20");
-        modes.hidden_vlan = |name| Ok((name == "uplink").then(|| "uplink.30".to_owned()));
-        assert_eq!(modes.of("uplink"), AttachMode::Auto);
-        assert_eq!(modes.of("port"), AttachMode::Skb);
-        modes.hidden_vlan = |_| anyhow::bail!("no answer");
-        assert_eq!(modes.of("port"), AttachMode::Auto);
+    fn found<const N: usize>(key: &str, values: [&str; N]) -> Found {
+        Found::from([(key.to_owned(), values.map(str::to_owned).into())])
     }
 
     #[test]
     fn a_port_is_reached_from_its_segment_and_from_the_tunnel() {
-        let modes = modes(VNI, "port.20");
-        for name in ["port", "uplink"] {
-            assert_eq!(modes.of(name), AttachMode::Skb, "{name}");
-        }
-        for name in ["other", "plain", "port.20", "unknown"] {
-            assert_eq!(modes.of(name), AttachMode::Auto, "{name}");
-        }
+        let lost = delivery(VNI).sources_of(|name| name == "port.20");
+        assert_eq!(lost, found("port.20", ["port", "uplink"]));
     }
 
     #[test]
     fn an_underlay_is_reached_from_the_segments_that_have_a_route() {
-        let modes = modes(VNI, "uplink");
-        assert_eq!(modes.of("port"), AttachMode::Skb);
-        assert_eq!(modes.of("other"), AttachMode::Auto);
-        assert_eq!(modes.of("plain"), AttachMode::Auto);
+        let lost = delivery(VNI).sources_of(|name| name == "uplink");
+        assert_eq!(lost, found("uplink", ["port", "port.20"]));
     }
 
     #[test]
@@ -454,19 +440,33 @@ mod tests {
             via_mac = "02:00:00:00:00:03"
             src_mac = "02:00:00:00:00:04"
         "#;
-        let modes = modes(&format!("{VNI}{route}"), "lan.5");
-        assert_eq!(modes.of("plain"), AttachMode::Skb);
-        assert_eq!(modes.of("unknown"), AttachMode::Skb);
+        let lost = delivery(&format!("{VNI}{route}")).sources_of(|name| name == "lan.5");
+        assert_eq!(lost, found("lan.5", HOOKED));
     }
 
     #[test]
-    fn nothing_is_asked_without_paths() {
-        assert!(paths("").ends().is_empty());
-        assert!(
-            undelivered(&paths(VNI), &BTreeSet::new())
-                .unwrap()
-                .is_empty()
-        );
+    fn nothing_gets_lost_without_paths_or_hooks() {
+        assert!(delivery("").sources_of(|_| true).is_empty());
+        assert!(delivery("").merged_by(|_| true).is_empty());
+        let mut unhooked = delivery(VNI);
+        unhooked.native.clear();
+        unhooked.generic.clear();
+        assert!(unhooked.unreachable().unwrap().is_empty());
+        assert!(unhooked.merged_by(|_| true).is_empty());
+    }
+
+    #[test]
+    fn merged_segments_matter_where_frames_go_to_another_interface() {
+        let mut delivery = delivery(VNI);
+        // No device merges below a program of its own.
+        assert!(delivery.merged_by(|_| true).is_empty());
+        delivery.below = |iface| [format!("below-{iface}")].into();
+        // "other" is alone in its segment, "plain" is in none.
+        let merged = delivery.merged_by(|_| true);
+        let from: Vec<_> = merged.keys().map(String::as_str).collect();
+        assert_eq!(from, ["port", "port.20", "uplink"]);
+        let merged = delivery.merged_by(|device| device == "below-uplink");
+        assert_eq!(merged, found("uplink", ["below-uplink"]));
     }
 
     fn message(kind: u16, body: &[u8]) -> Vec<u8> {

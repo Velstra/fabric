@@ -27,11 +27,10 @@ use aya::{
 use log::{info, warn};
 
 use crate::{
-    firewall::{InterfaceLink, attach_with_fallback},
+    firewall::{AttachMode, InterfaceLink, attach_with_fallback},
     link_index::if_nametoindex,
     persist::Persist,
     port_numbers::KernelPortNumbers,
-    redirect::Modes,
     xdp_devices,
 };
 
@@ -88,7 +87,7 @@ pub struct Hooks<'a> {
     pub devices: &'a xdp_devices::Shared,
     pub numbers: &'a mut KernelPortNumbers,
     pub persist: Option<&'a Persist>,
-    pub modes: &'a Modes,
+    pub mode: AttachMode,
     /// The interfaces the configuration names.
     pub configured: BTreeSet<String>,
 }
@@ -267,7 +266,7 @@ impl Hooks<'_> {
         let (mode, link) = attach_with_fallback(
             program,
             iface,
-            self.modes.of(iface),
+            self.mode,
             self.persist,
             held,
             Some(&mut *self.numbers),

@@ -51,12 +51,7 @@ mod state_tables;
 mod wren;
 mod xdp_devices;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand};
@@ -74,6 +69,7 @@ use crate::{
     controller_watch::{Backoff, ConfigFeed},
     firewall::{AttachMode, Firewall, Guard, GuestPorts, SharedGuard, Unfiltered},
     persist::Persist,
+    redirect::Found,
 };
 
 /// Velstra — a next-gen, eBPF/XDP software-defined networking stack.
@@ -1004,7 +1000,7 @@ const READY_AT_THE_LATEST: Duration = Duration::from_secs(30);
 /// How often a configuration that could not be saved is tried again.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How often to look for frames that native XDP cannot deliver.
+/// How often to look for frames that cannot be delivered.
 const DELIVERY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Tell the service manager once every interface is filtered, and what is not as
@@ -1016,27 +1012,20 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
     let mut ready = false;
     let mut before = None;
     let mut looked = None::<tokio::time::Instant>;
-    let mut undelivered = BTreeMap::new();
+    let mut undelivered = Undelivered::default();
     loop {
         if looked.is_none_or(|looked| looked.elapsed() >= DELIVERY_INTERVAL) {
             looked = Some(tokio::time::Instant::now());
-            let (paths, native) = firewall.lock().await.native_paths();
-            let look = move || redirect::undelivered(&paths, &native);
-            match tokio::task::spawn_blocking(look)
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|found| found)
-            {
-                Ok(found) if found != undelivered => {
-                    undelivered = found;
-                    match undelivery(&undelivered) {
-                        Some(problem) => warn!("{problem}. {DELIVERY_HELP}"),
-                        None => info!("native XDP can deliver to every interface now"),
-                    }
-                }
-                Ok(_) => {}
-                // The log has it from the start already, where it decides something.
-                Err(error) => log::debug!("looking for undelivered frames: {error:#}"),
+            let delivery = firewall.lock().await.delivery();
+            let look = move || (delivery.unreachable(), delivery.merged());
+            match tokio::task::spawn_blocking(look).await {
+                Ok((unreachable, merged)) => undelivered.update(
+                    unreachable
+                        .inspect_err(|error| log::debug!("looking for lost frames: {error:#}"))
+                        .ok(),
+                    merged,
+                ),
+                Err(error) => log::debug!("looking for lost frames: {error}"),
             }
         }
         let (unfiltered, closed) = {
@@ -1047,7 +1036,7 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
-        if let Some(problem) = undelivery(&undelivered) {
+        for problem in undelivered.problems() {
             status = format!("{status}. {problem}");
         }
         let mut has_problem = false;
@@ -1083,30 +1072,78 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
     }
 }
 
-const DELIVERY_HELP: &str = "Only generic mode can, and a running agent changes no mode. What to \
-     do is in docs/agent.md under \"XDP mode\"";
+/// Where a reader finds what to do about it.
+const DELIVERY_HELP: &str = "See docs/agent.md under \"XDP mode\"";
 
 /// How many interfaces a message names.
 const NAMED: usize = 5;
 
-/// What [`redirect::undelivered`] found, in words.
-fn undelivery(found: &BTreeMap<String, BTreeSet<String>>) -> Option<String> {
-    let list = |names: &mut dyn ExactSizeIterator<Item = &String>| {
-        let more = names.len().saturating_sub(NAMED);
-        let named = Vec::from_iter(names.take(NAMED).map(String::as_str)).join(", ");
-        match more {
-            0 => named,
-            more => format!("{named} and {more} more"),
+/// The frames that the datapath cannot deliver, as last looked at.
+#[derive(Default)]
+struct Undelivered {
+    unreachable: Found,
+    merged: Found,
+}
+
+impl Undelivered {
+    /// Log what is new. `unreachable` is none if the kernel does not tell.
+    fn update(&mut self, unreachable: Option<Found>, merged: Found) {
+        if let Some(unreachable) = unreachable.filter(|found| *found != self.unreachable) {
+            match unreachable_problem(&unreachable) {
+                Some(problem) => warn!("{problem}. {DELIVERY_HELP}"),
+                None => info!("native XDP can deliver to every interface now"),
+            }
+            self.unreachable = unreachable;
         }
-    };
-    let from = found.values().flatten().collect::<BTreeSet<_>>();
+        if merged != self.merged {
+            match merged_problem(&merged) {
+                Some(problem) => warn!("{problem}. {DELIVERY_HELP}"),
+                None => info!("no device merges TCP segments for generic XDP now"),
+            }
+            self.merged = merged;
+        }
+    }
+
+    fn problems(&self) -> impl Iterator<Item = String> {
+        [
+            unreachable_problem(&self.unreachable),
+            merged_problem(&self.merged),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn unreachable_problem(found: &Found) -> Option<String> {
     (!found.is_empty()).then(|| {
+        let from = found.values().flatten().collect();
+        let to = found.keys().collect();
         format!(
             "Native XDP on {} cannot deliver to {}",
-            list(&mut from.into_iter()),
-            list(&mut found.keys())
+            listed(from),
+            listed(to)
         )
     })
+}
+
+fn merged_problem(found: &Found) -> Option<String> {
+    (!found.is_empty()).then(|| {
+        let from = found.keys().collect();
+        let devices = found.values().flatten().collect();
+        format!(
+            "Generic XDP on {} cannot send on the TCP segments that the kernel merges on {}",
+            listed(from),
+            listed(devices)
+        )
+    })
+}
+
+fn listed(names: BTreeSet<&String>) -> String {
+    let named = Vec::from_iter(names.iter().take(NAMED).map(|name| name.as_str())).join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
 }
 
 fn status_line(unfiltered: &Unfiltered, closed: &BTreeSet<String>, lasting: bool) -> String {
@@ -1435,24 +1472,40 @@ fn write_statistics(title: &str, stats: &firewall::Stats) {
 mod tests {
     use super::*;
 
+    fn found<const N: usize>(key: &str, values: [&str; N]) -> Found {
+        Found::from([(key.to_owned(), values.map(str::to_owned).into())])
+    }
+
     #[test]
     fn frames_that_get_lost_are_named_with_both_ends() {
-        assert_eq!(undelivery(&BTreeMap::new()), None);
-        let from = ["uplink", "tap1"].map(str::to_owned);
-        let found = BTreeMap::from([("trunk.20".to_owned(), BTreeSet::from(from))]);
+        assert_eq!(unreachable_problem(&Found::new()), None);
+        assert_eq!(merged_problem(&Found::new()), None);
         assert_eq!(
-            undelivery(&found).unwrap(),
+            unreachable_problem(&found("trunk.20", ["uplink", "tap1"])).unwrap(),
             "Native XDP on tap1, uplink cannot deliver to trunk.20"
+        );
+        assert_eq!(
+            merged_problem(&found("trunk.20", ["trunk"])).unwrap(),
+            "Generic XDP on trunk.20 cannot send on the TCP segments that the kernel merges on trunk"
         );
     }
 
     #[test]
     fn a_long_list_is_cut() {
-        let from = (1..=7).map(|n| format!("tap{n}")).collect::<BTreeSet<_>>();
-        let found = BTreeMap::from([("trunk.20".to_owned(), from)]);
+        let from = ["tap1", "tap2", "tap3", "tap4", "tap5", "tap6", "tap7"];
         assert_eq!(
-            undelivery(&found).unwrap(),
+            unreachable_problem(&found("trunk.20", from)).unwrap(),
             "Native XDP on tap1, tap2, tap3, tap4, tap5 and 2 more cannot deliver to trunk.20"
         );
+    }
+
+    #[test]
+    fn what_the_kernel_does_not_tell_leaves_what_was_known() {
+        let mut undelivered = Undelivered::default();
+        undelivered.update(Some(found("trunk.20", ["tap1"])), Found::new());
+        undelivered.update(None, found("tap2", ["tap2"]));
+        assert_eq!(undelivered.problems().count(), 2);
+        undelivered.update(Some(Found::new()), Found::new());
+        assert_eq!(undelivered.problems().count(), 0);
     }
 }
