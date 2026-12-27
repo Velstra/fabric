@@ -81,7 +81,7 @@ The agent never closes an `--iface`, the `--underlay-iface`, the underlay of an 
 
 With a controller, the agent closes a guest's port as soon as the kernel reports its device, also while it starts or applies an update. The port opens once its policy, its addresses and both hooks are in place, within about 2 seconds if the configuration names it already. This needs a name that the agent knows as a guest's, see above. Any other port is closed when a configuration names it, and opens with its rules.
 
-The agent learns of a device only after it exists. If the link is up by then, the port is open until the agent has closed it. On a busy host we have seen that take half a second and more, and if no agent runs, it stays open. Only whoever creates the device can prevent that:
+The agent learns of a device only after it exists. If the link is up by then, the port is open until the agent has closed it. On an idle host that takes milliseconds, on a busy one we have seen almost 2 seconds, and if no agent runs, it stays open. Only whoever creates the device can prevent that:
 
 1. Create the device and leave its link down.
 2. Ask the agent for the port, about every 0.1 seconds, until the answer is `filtered`. The agent filters a port while its link is down.
