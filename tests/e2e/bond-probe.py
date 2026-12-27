@@ -22,6 +22,7 @@ import multiprocessing
 import os
 import platform
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -270,6 +271,41 @@ def listed(there, here, kind, path, command, *addresses):
     print(before.value, after.value, answer[:60])
 
 
+def half(there, here, address, path, table):
+    # The client opens a connection. Then the entry for what its server sends is
+    # gone, as if a full table had evicted it, and the server sends first. Prints
+    # how many entries were removed, whether both still get through, and how many
+    # of five packets of the client arrive after a reload.
+    def passes(source, target):
+        source.send(b"x")
+        try:
+            return bool(target.recv(16))
+        except OSError:
+            return False
+
+    server = bound(here, address, 9300, socket.SOCK_DGRAM)
+    sock = client(there, address, socket.SOCK_DGRAM)
+    for end in (server, sock):
+        end.settimeout(1)
+    sock.connect((address, 9300))
+    sock.send(b"x")
+    server.connect(server.recvfrom(16)[1])
+    works = passes(server, sock)
+    entries = subprocess.run(
+        ["bpftool", "-j", "map", "dump", "id", table], check=True, capture_output=True
+    ).stdout
+    removed = 0
+    for entry in json.loads(entries):
+        key = bytes(int(byte, 16) for byte in entry["key"])
+        if key[40] == socket.IPPROTO_UDP and int.from_bytes(key[36:38], "little") == 9300:
+            command = ["bpftool", "map", "delete", "id", table, "key", "hex"]
+            subprocess.run(command + [f"{byte:02x}" for byte in key], check=True)
+            removed += 1
+    works = works and passes(server, sock) and passes(sock, server)
+    query(path, "reload")
+    print(removed, "ok" if works else "broken", sum(passes(sock, server) for _ in range(5)))
+
+
 def hold(*pins):
     libc = ctypes.CDLL(None, use_errno=True)
     number = {"x86_64": 321, "aarch64": 280}[platform.machine()]
@@ -286,6 +322,7 @@ def hold(*pins):
 
 {
     "listed": listed,
+    "half": half,
     "udp": udp,
     "tcp": tcp,
     "stream": stream,

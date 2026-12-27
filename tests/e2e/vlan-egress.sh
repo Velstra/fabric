@@ -116,6 +116,23 @@ scenario_listed_peer() {
       agent_stop
     done
   done
+  if have bpftool; then
+    # Removed, works, arrived after the listing.
+    for how in 10.73.1.1 fd73:1::1; do
+      listed_config ""
+      if ! vlan_agent --xdp-mode=native vp0 vi0; then bad "agent start"; continue; fi
+      listed_config '"10.73.1.2/32", "fd73:1::2/128"'
+      answer=$(python3 -B bond-probe.py half vup vfw "$how" "$WORKDIR/vlan.sock" "$(agent_map FW_FLOWS)")
+      if [ "$answer" = "1 ok 0" ]; then
+        ok "$how, the state of the answers was lost: nothing more arrives"
+      else
+        bad "$how, the state of the answers was lost: nothing more arrives [$answer]"
+      fi
+      agent_stop
+    done
+  else
+    skip "bpftool missing; not removing state"
+  fi
   vlan_gone
 }
 

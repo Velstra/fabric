@@ -694,6 +694,14 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
             }
             (*scratch).state.phase = phase;
         } else if FirewallState::is_opener(proto, control) {
+            if copied == Copied::Missing
+                && FW_FLOWS
+                    .get(&(*scratch).reverse)
+                    .is_some_and(|other| other.opened_against(proto, now, timeouts()))
+            {
+                // The next packet of the other end writes both entries again.
+                return StatePublication::NoChange;
+            }
             (*scratch).state.phase = FirewallState::NEW;
             (*scratch).state.reply = 0;
             (*scratch).state.acks = [0; 2];

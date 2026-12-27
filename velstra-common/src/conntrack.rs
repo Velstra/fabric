@@ -371,6 +371,17 @@ impl FirewallState {
             && self.is_answer(proto, control, now, timeouts)
     }
 
+    /// Asked of the other direction's entry when a packet has none of its own:
+    /// whether that entry is the live record that the other end opened the
+    /// connection. Then the packet opens nothing. A lookup can miss an entry that
+    /// is just being replaced, and a full table can evict one of the two.
+    ///
+    /// Never for TCP, where only a SYN opens a connection.
+    #[inline(always)]
+    pub fn opened_against(&self, proto: u8, now: u64, timeouts: ConntrackTimeouts) -> bool {
+        proto != ip_proto::TCP && self.reply & 1 == 0 && !self.expired(proto, now, timeouts)
+    }
+
     /// The packet is valid live traffic in the **responder's** direction: the
     /// connection was opened by the other side, towards the packet's source.
     /// What an ingress-only blocklist lets a listed address send (DP-15).
@@ -885,6 +896,20 @@ mod tests {
         assert!(!track(&judged, false, false).initiator_unjudged());
         // A connection that came in was judged from the start.
         assert!(!track(&new, true, true).initiator_unjudged());
+    }
+
+    #[test]
+    fn a_packet_that_misses_its_entry_opens_nothing_while_the_other_end_is_the_opener() {
+        const T: ConntrackTimeouts = ConntrackTimeouts::DEFAULT;
+        let opener = FirewallState::new(ip_proto::UDP, 0, 1).unwrap();
+        assert!(opener.opened_against(ip_proto::UDP, 2, T));
+        // The entry of an answering end does not say otherwise: this packet is the
+        // opener's own.
+        assert!(!opener.reverse().opened_against(ip_proto::UDP, 2, T));
+        // A connection that has gone idle is over, and TCP opens with a SYN only.
+        let idle = opener.timeout_ns(ip_proto::UDP, T) + 1;
+        assert!(!opener.opened_against(ip_proto::UDP, idle, T));
+        assert!(!opener.opened_against(ip_proto::TCP, 2, T));
     }
 
     #[test]
