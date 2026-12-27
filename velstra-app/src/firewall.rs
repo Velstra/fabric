@@ -52,6 +52,7 @@ use velstra_config::{
 use crate::{
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
+    redirect::{Modes, Paths},
 };
 
 mod closed;
@@ -1368,12 +1369,14 @@ impl Firewall {
         let (mut closed_ingress, mut closed_egress) = held_guard.take_closed();
         let mut attached = Vec::with_capacity(present.len());
         let mut xdp_links = BTreeMap::new();
+        let modes = Modes::read(cfg, mode);
         for iface in &present {
             if xdp_links.contains_key(iface) {
                 continue;
             }
             let held = closed_ingress.remove(iface);
             let numbers = Some(&mut numbers);
+            let mode = modes.of(iface);
             let (chosen, link) =
                 attach_with_fallback(program, iface, mode, persist.as_ref(), held, numbers)?;
             xdp_links.insert(iface.clone(), link);
@@ -1387,6 +1390,7 @@ impl Firewall {
             }
             let held = closed_ingress.remove(&iface);
             let numbers = Some(&mut numbers);
+            let mode = modes.of(&iface);
             match attach_with_fallback(program, &iface, mode, persist.as_ref(), held, numbers) {
                 Ok((chosen, link)) => {
                     xdp_links.insert(iface.clone(), link);
@@ -1775,7 +1779,7 @@ impl Firewall {
         self.with_hooks(|fw| {
             for iface in fw.primary.clone() {
                 if if_nametoindex(&iface).is_ok() && !fw.xdp_links.contains_key(&iface) {
-                    fw.attach_iface(&iface, fw.attach_mode, 0)?;
+                    fw.attach_iface(&iface, fw.mode_of(&iface), 0)?;
                 }
             }
             Ok(())
@@ -1815,7 +1819,7 @@ impl Firewall {
             let configured = self.applied.interfaces.iter().any(|i| i.name == name);
             match if_nametoindex(&name) {
                 Ok(_) if configured => {}
-                Ok(_) => match self.attach_iface(&name, self.attach_mode, 0) {
+                Ok(_) => match self.attach_iface(&name, self.mode_of(&name), 0) {
                     Ok(chosen) => {
                         log::info!("attached primary interface {name} ({chosen:?})");
                         let desired = self.applied.clone();
@@ -2065,6 +2069,24 @@ impl Firewall {
             .with_context(|| format!("assigning {iface} to policy {policy_id}"))
     }
 
+    /// The mode for `name`, if it gets its hook now.
+    fn mode_of(&self, name: &str) -> AttachMode {
+        Modes::read(&self.applied, self.attach_mode).of(name)
+    }
+
+    /// Where frames can go, and the interfaces with a hook in native mode. See
+    /// [`crate::redirect::undelivered`].
+    pub fn native_paths(&self) -> (Paths, BTreeSet<String>) {
+        let native = (self.attached.iter())
+            .filter(|(name, mode)| *mode == XdpMode::Driver && self.xdp_links.contains_key(name))
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        match native.is_empty() {
+            true => (Paths::default(), native),
+            false => (Paths::of(&self.applied), native),
+        }
+    }
+
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
         let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
         let program: &mut Xdp = self
@@ -2128,13 +2150,17 @@ impl Firewall {
             warn!("egress hooks of new interfaces failed: {error:#}");
         }
         let found = !candidates.is_empty();
+        let modes = found.then(|| Modes::read(&applied, self.attach_mode));
         for (name, policy) in candidates {
             // Closed is better than half a policy, and that better than none.
             let is_ready = !without_policy.contains(&name) && !self.unhooked.contains(&name);
             if !is_ready && self.closed_ingress.contains_key(&name) {
                 continue;
             }
-            match self.attach_iface(&name, self.attach_mode, policy) {
+            let mode = modes
+                .as_ref()
+                .map_or(self.attach_mode, |modes| modes.of(&name));
+            match self.attach_iface(&name, mode, policy) {
                 Ok(chosen) => log::info!("auto-attached {name} -> policy {policy} ({chosen:?})"),
                 Err(e) => warn!("auto-attach {name} failed: {e:#}"),
             }
@@ -2197,11 +2223,15 @@ impl Firewall {
             .filter(|i| !self.unhooked.contains(&i.name))
             .cloned()
             .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let modes = Modes::read(&self.applied, mode);
         for port in missing {
             let ResolvedInterface {
                 name, policy, vni, ..
             } = port;
-            match self.attach_xdp(&name, mode) {
+            match self.attach_xdp(&name, modes.of(&name)) {
                 Ok(chosen) => {
                     self.config_attached
                         .insert(name.clone(), self.xdp_links[&name].ifindex);

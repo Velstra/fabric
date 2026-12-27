@@ -190,7 +190,10 @@ fn aligned(length: usize) -> Result<usize> {
 }
 
 /// Structural validation includes unknown attributes, which remain extensible.
-fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn attributes(
+    mut bytes: &[u8],
+    mut visit: impl FnMut(u16, &[u8]) -> Result<()>,
+) -> Result<()> {
     while !bytes.is_empty() {
         ensure!(bytes.len() >= 4, "truncated netlink attribute header");
         let length = usize::from(u16_at(bytes, 0));

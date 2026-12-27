@@ -746,14 +746,38 @@ scenario_overlay_vlan_port() {
 	EOF
   for mode in skb auto; do
     VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface trunk0 \
-      --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" || { bad "agent start"; return; }
+      --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
+      --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
     # What a tenant sends tells the host which port it is behind.
     nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
     nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
     assert_cmd "$mode: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
     assert_cmd "$mode: from another port to the VLAN and back" -- ping_answered ovl 192.168.100.1
     assert_cmd "$mode: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+    assert_cmd "$mode: the agent knows of no frames that get lost" -- undelivered none
     agent_stop
+  done
+  # The hooks are native by the time the VLAN appears, and they stay so.
+  nse ovh ip link del trunk0.20
+  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 --iface tap1 \
+    --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/query.sock" ||
+    { bad "agent start"; return; }
+  assert_cmd "nothing gets lost while there is no VLAN" -- undelivered none
+  nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
+  nse ovh ip link set trunk0.20 up
+  assert_cmd "a running agent says whose frames for a new VLAN get lost" -- \
+    within 15 undelivered "trunk0.20 tap1 uplink0"
+  assert_cmd "its log says so too" -- \
+    within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
+  agent_stop
+}
+undelivered() { [ "$(query undelivered)" = "$1" ]; }
+within() { # seconds command...
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.2
   done
 }
 

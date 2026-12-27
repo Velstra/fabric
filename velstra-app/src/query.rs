@@ -12,6 +12,8 @@
 //!
 //! ```text
 //! status            → readiness and the last configuration error
+//! undelivered       → frames that native XDP cannot deliver: per line the
+//!                     interface they are for and those they come from, or `none`
 //! stats             → the per-CPU counter table, summed
 //! capacity          → observed raw state-map occupancy and 80% pressure status (JSON)
 //! ha-status         → actual forwarding authority and standby replica freshness
@@ -218,6 +220,25 @@ async fn respond(
             Ok(status) => status,
             Err(error) => format!("error: reading configuration state: {error:#}\n"),
         },
+        "undelivered" => {
+            let (paths, native) = firewall.lock().await.native_paths();
+            let lost =
+                tokio::task::spawn_blocking(move || crate::redirect::undelivered(&paths, &native));
+            match lost
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|found| found)
+            {
+                Ok(lost) if lost.is_empty() => "none\n".into(),
+                Ok(lost) => (lost.iter())
+                    .map(|(to, from)| {
+                        let from = Vec::from_iter(from.iter().map(String::as_str)).join(" ");
+                        format!("{to} {from}\n")
+                    })
+                    .collect(),
+                Err(error) => format!("error: {error:#}\n"),
+            }
+        }
         "stats" => {
             let fw = firewall.lock().await;
             match fw.read_stats() {

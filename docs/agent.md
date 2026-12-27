@@ -112,11 +112,24 @@ If a guest's port cannot be filtered, for example because another program has th
 
 The next agent on the node knows which ports were taken down, and brings them up once it can filter them. It does not know that after a reboot, with `--persist false` or without a bpffs. An agent without a controller leaves them down as well, and its status does not name them. If a port stays down for that reason, or if you do not start an agent any more, run `ip link set <port> up`. The agent cannot tell whether somebody else wants the port down in the meantime: it brings it up all the same.
 
+### XDP mode
+
+With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP. Native XDP cannot send to every interface: a VLAN, a bridge or a macvlan has no driver that takes its frames, and the kernel drops them. In generic mode they arrive. This matters if such an interface is a port of an overlay segment, the underlay of one, or the `out_iface` of a `[[route]]`.
+
+So `auto` attaches in generic mode where frames can go to such an interface. If a VLAN is a port of a segment, these are the other ports of the segment and the underlay. The agent needs kernel 6.3 to find that out. It decides when it attaches a hook, and never changes the mode of one that is there. If such an interface comes later, or the hooks are those of an earlier agent, frames to it get lost, and the agent says so:
+
+- in its log and its systemd status: `Native XDP on uplink0 cannot deliver to trunk0.20`,
+- on the query socket: `undelivered` answers `trunk0.20 uplink0`, or `none`. If the kernel does not tell, the answer is an error.
+
+Then stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between. With `--xdp-mode driver` or a kernel before 6.3, use `--xdp-mode skb`.
+
+Open: a change of the mode without that gap, and a measurement of what generic mode costs on the underlay. It is slower, and it applies to all traffic that arrives at the interface. If you need native XDP there, give the segment a port without a VLAN.
+
 ### While no agent runs
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.
 
-An XDP hook that is taken over keeps its attach mode. To change `--xdp-mode`, run `velstra release-datapath` between two agents.
+An XDP hook that is taken over keeps its attach mode. To change `--xdp-mode`, or for the reason in [XDP mode](#xdp-mode), run `velstra release-datapath` between two agents.
 
 This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning, its status says that nothing filters the node once it stops, and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it, and a second one with `--controller` ends. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
 

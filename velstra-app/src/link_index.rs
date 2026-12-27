@@ -212,7 +212,7 @@ fn with_netlink(name: &str) -> io::Result<u32> {
     index(&answer[..received])
 }
 
-fn transfer(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+pub(crate) fn transfer(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     loop {
         if let Ok(length) = usize::try_from(call()) {
             return Ok(length);
