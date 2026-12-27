@@ -430,31 +430,25 @@ pub(super) fn ct_classify(key: &FirewallKey, control: u8) -> u8 {
 /// map layout. The caller records activity only after receiving true.
 #[inline(never)]
 pub(super) fn ct_is_routed_reply(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
-        return false;
-    };
-    state.is_routed_reply(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    matches!(key.proto, ip_proto::TCP | ip_proto::UDP) && ct_is_answer(key, control)
 }
 
 /// Whether the packet is live traffic in the responder's direction of its
 /// connection, i.e. one opened towards its source (DP-15: what an ingress-only
-/// blocklist lets a listed address send). Read-only, like [`ct_classify`].
+/// blocklist lets a listed address send). Judged on a copy that is known to be
+/// whole (see [`copy_entry`]): if there is none the answer is no.
 #[inline(never)]
 pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
-    let Some(state) = (unsafe { FW_FLOWS.get(key) }) else {
+    let Some(scratch) = CT_SCRATCH.get_ptr_mut(0) else {
         return false;
     };
-    state.is_answer(
-        key.proto,
-        control,
-        unsafe { bpf_ktime_get_ns() },
-        timeouts(),
-    )
+    unsafe {
+        (*scratch).key = *key;
+        copy_entry(scratch) == Copied::Whole
+            && (*scratch)
+                .state
+                .is_answer(key.proto, control, bpf_ktime_get_ns(), timeouts())
+    }
 }
 
 #[inline(never)]
@@ -485,6 +479,61 @@ pub(super) fn ct_record_wire4(flow: &FlowKey, control: u8) -> StatePublication {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Missing,
+    Whole,
+    Mixed,
+}
+
+/// Each failure needs another CPU to write the same connection meanwhile.
+const COPY_TRIES: u32 = 3;
+
+/// Copy the entry of the scratch slot's key to its state.
+///
+/// An update puts a new element into the map and frees the old one, and the next
+/// update may reuse that at once: for the other direction of the same connection,
+/// or for another one. A copy made meanwhile is a mixture. It would misjudge the
+/// packet, and published it would make the responder the initiator for good. So
+/// what the entry says must still be the same when it is looked up again. The time
+/// is not enough: both directions of a connection are written with the same one.
+#[inline(always)]
+unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
+    for _ in 0..COPY_TRIES {
+        unsafe {
+            let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            // Keep this fixed-size map-to-scratch copy as scalar stores. The
+            // aggregate assignment becomes an overlap-checking byte loop with
+            // some BPF backends, multiplying verifier paths in this caller.
+            let state = &raw mut (*scratch).state;
+            core::ptr::write_volatile(&raw mut (*state).last_seen_ns, old.last_seen_ns);
+            core::ptr::write_volatile(&raw mut (*state).age_ns, old.age_ns);
+            core::ptr::write_volatile(&raw mut (*state).phase, old.phase);
+            core::ptr::write_volatile(&raw mut (*state).reply, old.reply);
+            core::ptr::write_volatile(&raw mut (*state).acks[0], old.acks[0]);
+            core::ptr::write_volatile(&raw mut (*state).acks[1], old.acks[1]);
+            core::ptr::write_volatile(&raw mut (*state).windows[0], old.windows[0]);
+            core::ptr::write_volatile(&raw mut (*state).windows[1], old.windows[1]);
+            core::ptr::write_volatile(&raw mut (*state).track, old.track);
+            let Some(now) = FW_FLOWS.get(&(*scratch).key) else {
+                return Copied::Missing;
+            };
+            if core::ptr::read_volatile(&raw const now.last_seen_ns)
+                == core::ptr::read_volatile(&raw const (*state).last_seen_ns)
+                && core::ptr::read_volatile(&raw const now.reply)
+                    == core::ptr::read_volatile(&raw const (*state).reply)
+                && core::ptr::read_volatile(&raw const now.track)
+                    == core::ptr::read_volatile(&raw const (*state).track)
+            {
+                return Copied::Whole;
+            }
+        }
+    }
+    Copied::Mixed
+}
+
 #[inline(always)]
 unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication {
     // The two callers own this CPU's scratch slot and initialize its key first.
@@ -492,21 +541,17 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8) -> StatePublication
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let phase = if let Some(old) = FW_FLOWS.get(&(*scratch).key) {
-            // Keep this fixed-size map-to-scratch copy as scalar stores. The
-            // aggregate assignment becomes an overlap-checking byte loop with
-            // some BPF backends, multiplying verifier paths in this caller.
-            // Volatile stores constrain code generation, not synchronization:
-            // this is still the same non-atomic snapshot of the four fields.
-            core::ptr::write_volatile(&raw mut (*scratch).state.last_seen_ns, old.last_seen_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.age_ns, old.age_ns);
-            core::ptr::write_volatile(&raw mut (*scratch).state.phase, old.phase);
-            core::ptr::write_volatile(&raw mut (*scratch).state.reply, old.reply);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[0], old.acks[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.acks[1], old.acks[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[0], old.windows[0]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.windows[1], old.windows[1]);
-            core::ptr::write_volatile(&raw mut (*scratch).state.track, old.track);
+        let mut copied = copy_entry(scratch);
+        if copied == Copied::Missing {
+            // A lookup can miss an entry that is just being replaced, and a new
+            // one would say that this packet opened the connection.
+            copied = copy_entry(scratch);
+        }
+        if copied == Copied::Mixed {
+            // Another CPU keeps writing this connection: leave it what it wrote.
+            return StatePublication::NoChange;
+        }
+        let phase = if copied == Copied::Whole {
             if !(*scratch).state.expired(proto, now, timeouts()) {
                 (*scratch).state.next_phase(proto, control)
             } else {

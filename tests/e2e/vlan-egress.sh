@@ -38,6 +38,61 @@ scenario_vlan_egress() {
   vlan_forged
 }
 
+# A listed address may answer, not go on with what it opened. So who opened a
+# connection must stay true, however many CPUs handle it at once.
+listed_config() { # the blocklist of the zone
+  local port proto
+  cat >"$WORKDIR/vlan.toml" <<-EOF
+	default_action = "pass"
+	stateful = true
+	[[interface]]
+	name = "vp0"
+	policy = 1
+	[[interface]]
+	name = "vi0"
+	policy = 3
+	[[policy]]
+	id = 3
+	default_action = "pass"
+	stateful = true
+	[[policy]]
+	id = 1
+	default_action = "drop"
+	stateful = true
+	blocklist = [$1]
+	blocklist_ingress_only = true
+	EOF
+  for port in 9300 9301 9302 9303; do
+    for proto in udp tcp; do
+      printf '[[policy.port_rule]]\nproto = "%s"\nport = %d\naction = "pass"\n' "$proto" "$port"
+    done
+  done >>"$WORKDIR/vlan.toml"
+}
+
+scenario_listed_peer() {
+  local kind how probe before after answer
+  section "An address is listed while its connections are busy"
+  if ! have python3 || ! have ethtool; then skip "python3 or ethtool missing; skipping"; return; fi
+  vlan_topology vp0 off
+  for kind in udp tcp; do
+    for how in reload block; do
+      listed_config ""
+      if ! vlan_agent --xdp-mode=native vp0 vi0; then bad "agent start"; continue; fi
+      listed_config '"10.73.1.2/32", "fd73:1::2/128"'
+      [ "$how" = reload ] && probe=reload || probe="block 10.73.1.2/32 60;block fd73:1::2/128 60"
+      read -r before after answer < <(python3 -B bond-probe.py listed vup vfw "$kind" \
+        "$WORKDIR/vlan.sock" "$probe" 10.73.1.1 fd73:1::1)
+      if [ "${before:-0}" -gt 1000 ] && [ "$after" = 0 ] && [[ "$answer" == ok || "$answer" == blocked* ]]; then
+        ok "$kind, $how: nothing more arrives"
+      else
+        bad "$kind, $how: nothing more arrives [$before before, $after after: $answer]"
+      fi
+      agent_stop
+    done
+  done
+  vlan_gone
+}
+
 vlan_topology() { # link, tag offload
   local i
   ns_add vfw; ns_add vup; ns_add vin

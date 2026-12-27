@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- **Who opened a connection stays true when several CPUs handle it at once.** With
+  traffic in both directions the agent could confuse the end that opened a
+  connection with the one that answers.
 - **Configured interfaces that do not exist no longer slow each update down.** The
   kernel started `modprobe` whenever the agent asked for such a name, and the agent
   waited for it while no packet passed. With a hundred names that took seconds.

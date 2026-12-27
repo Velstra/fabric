@@ -878,7 +878,7 @@ ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_blocklist_v6
   egress_blocklist routing lb overlay_arp overlay_nd overlay_encap overlay_mac_fdb
   overlay_port_rules large_index
-  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn bond hook_order vlan_egress
+  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn bond hook_order vlan_egress listed_peer
 )
 
 main() {
