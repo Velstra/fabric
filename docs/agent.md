@@ -84,7 +84,7 @@ With a controller, the agent closes a guest's port as soon as the kernel reports
 The agent learns of a device only after it exists. If the link is up by then, the port is open until the agent has closed it. On an idle host that takes milliseconds, on a busy one we have seen almost 2 seconds, and if no agent runs, it stays open. Only whoever creates the device can prevent that:
 
 1. Create the device and leave its link down.
-2. Ask the agent for the port, about every 0.1 seconds, until the answer is `filtered`. The agent filters a port while its link is down.
+2. Ask the agent for the port, about every 0.1 seconds, until the answer is `filtered`, or `closed` if the guest may start without a network. The agent does both while the link is down. Give up after a time of your choice: a port that cannot be filtered stays `waiting`.
 3. Set the link up.
 4. Start the guest. Not earlier: Cloud Hypervisor sets the link of its tap up when it opens it, and so may a network script of QEMU.
 
@@ -98,8 +98,8 @@ printf 'port tap-web\n' | socat - UNIX-CONNECT:/run/velstra/query.sock
 | --- | --- |
 | `filtered` | The rules are in force in both directions. |
 | `closed` | Nothing passes in either direction, because no configuration names the port. It opens with its rules. The link may go up, but the guest has no network yet. |
-| `waiting` | The agent does not filter the port yet, or an update has failed. Leave the link down. |
-| `down` | The port cannot be filtered, and the agent has taken it down. |
+| `waiting: <reason>` | The port is not filtered yet, or not with its own policy. The reason is for people, so compare only the first word. Leave the link down. |
+| `down` | The port was up and cannot be filtered, so the agent has taken it down. |
 | `missing` | There is no such device. |
 
 `filtered` means the rules that the agent has. It does not tell whether a change made a moment ago at a controller has arrived. Only root can use the socket, and it can change the firewall as well, so put it into a directory with mode 0700. If the agent does not answer, leave the link down.

@@ -33,7 +33,7 @@
 //! reload-reset      → also invalidate the previous policy namespace's state
 //! expire-state <nat|firewall> <scan-limit> → reclaim expired state now (never gates traffic)
 //! port <name>       → `filtered` or `closed` once the link may go up; until then
-//!                     `waiting`, `down` or `missing`
+//!                     `waiting: <reason>`, `down` or `missing`
 //! reconcile-links   → hook what appeared; `ok`, or `held-down: <link>…` naming
 //!                     the held links still down because their hooks are not
 //!                     in place (everything else reconciled)
@@ -210,7 +210,7 @@ async fn respond(
                 return "usage: port <interface>\n".into();
             };
             match firewall.lock().await.port_state(name) {
-                Ok(state) => format!("{}\n", state.as_str()),
+                Ok(state) => format!("{state}\n"),
                 Err(error) => format!("error: reading the state of {name}: {error:#}\n"),
             }
         }
