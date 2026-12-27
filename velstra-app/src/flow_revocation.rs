@@ -11,7 +11,8 @@
 //! every connection the question its zone's ingress asked when it opened
 //! ([`velstra_common::opening_verdict_v4`]), against the tries as they were and
 //! as they are now. A connection ends when the old policy admitted its opening
-//! packet and the new one refuses it; every other connection stays.
+//! packet and the new one refuses it; every other connection stays. The one
+//! exception is a connection kept for a blocklist's sake, see below.
 //!
 //! An entry does not always say which hook opened it: one that a peer sent or an
 //! older agent wrote carries no such mark. The same tuple is tracked
@@ -32,7 +33,11 @@
 //! each of its packets, and does so because the entry says who opened the
 //! connection. Without the entry the next UDP packet from the other side would
 //! open it anew, and what the listed address sends would be answers. Once the
-//! address is off the list, the rules decide again.
+//! address is off the list, the rules decide again, also about a connection that
+//! the old rules did not admit any more.
+//!
+//! Not known here: a block at run time. It is not part of the policy and ends
+//! without a walk, so its connections are judged by the rules alone.
 //!
 //! The policy is published first, then the walk runs: a packet that races a
 //! deletion meets the new policy. Deletion is the one the expiry collector
