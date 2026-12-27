@@ -607,6 +607,37 @@ scenario_overlay_checksums() {
   sleep 1
   settle
   assert_ge "$LAST_LOG" overlay_drop_untrusted 2 "an address that is no peer's is refused as before"
+  if grep -q 'say so with `--underlay-checksums finished`' "$LAST_LOG"; then
+    ok "and the option that lifts this"
+  else
+    bad "and the option that lifts this"
+  fi
+  agent_stop
+
+  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- --iface card0.10 --iface porta --iface portb \
+    --underlay-checksums finished --query-socket "$WORKDIR/query.sock" \
+    --config "$dir/node.toml" || { bad "agent start"; exec 7>&-; return; }
+  count=$(grep -c frames "$dir/out")
+  echo "10.20.0.2 none" >&7
+  for i in $(seq 1 30); do
+    [ "$(grep -c frames "$dir/out")" -gt "$count" ] && break
+    sleep 0.1
+  done
+  answer=$(grep frames "$dir/out" | sed -n "$((count + 1))p")
+  case "$answer" in
+    "frames 0 "* | "") bad "the operator vouches for the underlay: the tap gets the frame ($answer)" ;;
+    *) ok "the operator vouches for the underlay: the tap gets the frame" ;;
+  esac
+  if grep -q 'arrive on card0.10 are unwrapped for every port' "$LAST_LOG"; then
+    ok "the log says at the start that nothing is checked on the interface"
+  else
+    bad "the log says at the start that nothing is checked on the interface"
+  fi
+  if query hooks | found 'arrive on card0.10 are unwrapped for every port'; then
+    ok "and so does the hooks query"
+  else
+    bad "and so does the hooks query"
+  fi
   # The agent holds the pipe as well, so the probe ends after it.
   exec 7>&-
   agent_stop
@@ -1628,7 +1659,8 @@ scenario_srv6_roundtrip() {
 	vni = 10000
 	behavior = "end.dt2u"
 	EOF
-  agent_start s6b -- --iface under0 --config "$WORKDIR/srv6-b.toml" \
+  # Host B hands the frame to its own stack, over a veth.
+  agent_start s6b -- --iface under0 --underlay-checksums finished --config "$WORKDIR/srv6-b.toml" \
     || { bad "agent B start"; return; }
   local logb="$LAST_LOG" pidb="$LAST_PID"
   agent_start s6a -- --iface tap0 --iface uplink0 --config "$WORKDIR/srv6-a.toml" \
@@ -2016,20 +2048,31 @@ scenario_evpn_multihoming() {
 	vni = 5000
 	EOF
 
-  agent_start mh1 -- --iface es0 --iface uplink0 --config "$WORKDIR/mh-pe1.toml" \
-    || { bad "PE1 agent start"; return; }
-  local log1="$LAST_LOG" pid1="$LAST_PID"
-  agent_start mh2 -- --iface es0 --iface lp0 --iface uplink0 --config "$WORKDIR/mh-pe2.toml" \
-    || { bad "PE2 agent start"; kill -TERM "$pid1" 2>/dev/null; return; }
-  local log2="$LAST_LOG"
-  settle
-
   # flood <ns> <dev> <target>: $n ARP requests, one a second (a ping's ARP
   # retries if arping is missing). Rising counters are asserted as lower bounds.
   flood() {
     nse "$1" timeout $((n + 3)) arping -c "$n" -I "$2" "$3" >/dev/null 2>&1 \
       || nse "$1" ping -c "$n" -W1 -I "$2" "$3" >/dev/null 2>&1 || true
   }
+
+  # 0. The PEs deliver through the bridge of the host, and a veth can leave a
+  #    checksum open. Unless the operator vouches for the underlay they drop that.
+  agent_start mh1 -- --iface es0 --iface uplink0 --config "$WORKDIR/mh-pe1.toml" \
+    || { bad "PE1 agent start"; return; }
+  flood mhr vx0 192.168.50.99
+  settle
+  assert_ge "$LAST_LOG" overlay_drop_checksum "$n" "without the option the DF drops and counts remote BUM"
+  assert_zero "$LAST_LOG" es_bum_delivered "and delivers none"
+  agent_stop
+
+  agent_start mh1 -- --iface es0 --iface uplink0 --underlay-checksums finished \
+    --config "$WORKDIR/mh-pe1.toml" || { bad "PE1 agent start"; return; }
+  local log1="$LAST_LOG" pid1="$LAST_PID"
+  agent_start mh2 -- --iface es0 --iface lp0 --iface uplink0 --underlay-checksums finished \
+    --config "$WORKDIR/mh-pe2.toml" || { bad "PE2 agent start"; kill -TERM "$pid1" 2>/dev/null; return; }
+  local log2="$LAST_LOG"
+  settle
+
   local s1 s2 rx
 
   # 1. Remote BUM: the DF delivers it onto the segment, the non-DF does not.
@@ -2264,10 +2307,10 @@ PY
   nse eac python3 -B "$WORKDIR/ea-sink.py" >/dev/null 2>&1 &
   _AGENTS+=("$!")
 
-  agent_start ea1 -- --iface es0 --iface uplink0 --config "$WORKDIR/ea-pe1.toml" \
+  agent_start ea1 -- --iface es0 --iface uplink0 --underlay-checksums finished --config "$WORKDIR/ea-pe1.toml" \
     || { bad "PE1 agent start"; return; }
   local log1="$LAST_LOG" pid1="$LAST_PID"
-  agent_start ea2 -- --iface es0 --iface uplink0 --config "$WORKDIR/ea-pe2.toml" \
+  agent_start ea2 -- --iface es0 --iface uplink0 --underlay-checksums finished --config "$WORKDIR/ea-pe2.toml" \
     --query-socket "$WORKDIR/ea-pe2.sock" \
     || { bad "PE2 agent start"; kill -TERM "$pid1" 2>/dev/null; return; }
   local log2="$LAST_LOG" pid2="$LAST_PID"

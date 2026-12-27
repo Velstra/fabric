@@ -22,7 +22,10 @@ use crate::{
     firewall::{InterfaceLink, attach_to_card},
     link_index::{if_nametoindex, xdp_programs},
     persist::{LinkRole, XdpModeName, detach_pinned, pinned_device},
-    xdp_devices::{self, checksums::Source},
+    xdp_devices::{
+        self,
+        checksums::{Open, Source, UnderlayChecksums, unwraps_all},
+    },
 };
 
 pub const PROGRAM: &str = "velstra_card";
@@ -102,6 +105,7 @@ impl Hooks<'_> {
 
     fn warn_about_tunnels(&mut self) {
         let mut warnings = BTreeMap::new();
+        let underlay = xdp_devices::lock(self.devices).underlay();
         for iface in (self.tunnels.iter()).filter(|iface| self.links.contains_key(*iface)) {
             let open = match xdp_devices::lock(self.devices).open_checksums(iface) {
                 Ok(open) if open.is_empty() => continue,
@@ -114,14 +118,8 @@ impl Hooks<'_> {
             let reasons: Vec<String> = (open.iter())
                 .map(|(device, source)| self.why_open(iface, device, *source))
                 .collect();
-            warnings.insert(
-                iface.clone(),
-                format!(
-                    "tunnel packets that arrive on {iface} reach veth ports only, the others are \
-                     dropped (overlay_drop_checksum), because they may lack a checksum: {}",
-                    reasons.join("; ")
-                ),
-            );
+            let reasons = reasons.join("; ");
+            warnings.insert(iface.clone(), about(iface, &open, underlay, &reasons));
         }
         for (iface, warning) in &warnings {
             if self.order.cards.warning(iface) != Some(warning) {
@@ -345,6 +343,28 @@ impl Hooks<'_> {
             warn!("{error:#}");
         }
     }
+}
+
+/// What it means that packets from a tunnel over `iface` may lack a checksum.
+fn about(iface: &str, open: &Open, underlay: UnderlayChecksums, reasons: &str) -> String {
+    if unwraps_all(open, underlay) {
+        return format!(
+            "tunnel packets that arrive on {iface} are unwrapped for every port, because \
+             `--underlay-checksums finished` says that they have finished checksums. The agent \
+             does not check that, and cannot: {reasons}"
+        );
+    }
+    let mut text = format!(
+        "tunnel packets that arrive on {iface} reach veth ports only, the others are dropped \
+         (overlay_drop_checksum), because they may lack a checksum: {reasons}"
+    );
+    if unwraps_all(open, UnderlayChecksums::Finished) {
+        text.push_str(
+            ". Multihoming and ports behind a bridge need them. If every sender on this underlay \
+             finishes its checksums, say so with `--underlay-checksums finished`",
+        );
+    }
+    text
 }
 
 /// Before it asks the driver, the kernel looks for other programs on the card and

@@ -2070,7 +2070,9 @@ mod tests {
         let guard =
             crate::firewall::Guard::new(mode, None, crate::firewall::GuestPorts::default(), &[]);
         let guard = crate::firewall::SharedGuard::new(guard.into());
-        let mut fw = Firewall::load_and_attach(&[], mode, &initial, false, &guard).unwrap();
+        let mut fw =
+            Firewall::load_and_attach(&[], mode, &initial, false, Default::default(), &guard)
+                .unwrap();
         let nat = fw.conntrack_handle().unwrap();
         let flows = fw.fw_flows_handle().unwrap();
         let synproxy = fw.syn_flows_handle().unwrap();

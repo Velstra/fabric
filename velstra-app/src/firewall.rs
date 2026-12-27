@@ -53,6 +53,7 @@ use crate::{
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
     redirect::Delivery,
+    xdp_devices::checksums::UnderlayChecksums,
 };
 
 mod closed;
@@ -1133,6 +1134,7 @@ impl Firewall {
         mode: AttachMode,
         cfg: &RuntimeConfig,
         egress: bool,
+        underlay: UnderlayChecksums,
         guard: &SharedGuard,
     ) -> Result<Self> {
         ensure_reader_barrier_supported()?;
@@ -1388,7 +1390,7 @@ impl Firewall {
             Some(persist) => inherited_interfaces(&ebpf, cfg, persist)?,
             None => Vec::new(),
         };
-        let xdp_devices = crate::xdp_devices::XdpDevices::open(&ebpf)?;
+        let xdp_devices = crate::xdp_devices::XdpDevices::open(&ebpf, underlay)?;
         crate::xdp_devices::follow(&xdp_devices)?;
         let program: &mut Xdp = ebpf
             .program_mut("velstra")

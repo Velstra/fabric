@@ -21,6 +21,16 @@ pub enum Source {
     Merging,
 }
 
+/// What the operator says about the interfaces that tunnel packets arrive on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum UnderlayChecksums {
+    /// Nothing: the agent goes by the device.
+    #[default]
+    Checked,
+    /// They deliver finished checksums only, whatever the device could do.
+    Finished,
+}
+
 /// The devices that may leave a checksum open.
 pub type Open = BTreeMap<String, Source>;
 
@@ -87,8 +97,21 @@ impl Look<'_> {
     }
 }
 
-pub fn bits(iface: &str, open: &Open) -> u32 {
-    let complete = if open.is_empty() { COMPLETE } else { 0 };
+/// Whether everything may be unwrapped that arrives over these devices. No sender
+/// can vouch for what the kernel of this host does when it merges.
+pub fn unwraps_all(open: &Open, underlay: UnderlayChecksums) -> bool {
+    match underlay {
+        UnderlayChecksums::Checked => open.is_empty(),
+        UnderlayChecksums::Finished => !open.values().any(|source| *source == Source::Merging),
+    }
+}
+
+pub fn bits(iface: &str, open: &Open, underlay: UnderlayChecksums) -> u32 {
+    let complete = if unwraps_all(open, underlay) {
+        COMPLETE
+    } else {
+        0
+    };
     let any = if is_veth(iface) { SENDS_ANY } else { 0 };
     complete | any
 }
@@ -266,6 +289,21 @@ mod tests {
         }
         assert!(source_of(&root.join("gone")).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_operator_vouches_for_the_devices_but_not_for_merging() {
+        let all = |sources: &[Source], underlay| {
+            let open = (sources.iter().enumerate()).map(|(n, source)| (n.to_string(), *source));
+            unwraps_all(&open.collect(), underlay)
+        };
+        let vouched = [Source::Card, Source::Virtual, Source::Judging];
+        assert!(all(&[], UnderlayChecksums::Checked));
+        assert!(!all(&vouched[..1], UnderlayChecksums::Checked));
+        assert!(all(&vouched, UnderlayChecksums::Finished));
+        let merging = [Source::Virtual, Source::Merging];
+        assert!(!all(&merging, UnderlayChecksums::Finished));
+        assert_eq!(UnderlayChecksums::default(), UnderlayChecksums::Checked);
     }
 
     #[test]

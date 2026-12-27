@@ -85,6 +85,7 @@ pub struct XdpDevices {
     covered: BTreeSet<u32>,
     /// Whether there are tunnels at all.
     has_tunnels: bool,
+    underlay: checksums::UnderlayChecksums,
 }
 
 /// The packets that each VLAN above an interface has received.
@@ -98,7 +99,7 @@ pub fn lock(devices: &Shared) -> MutexGuard<'_, XdpDevices> {
 
 impl XdpDevices {
     /// Through a handle of its own: attaching borrows the programs.
-    pub fn open(ebpf: &Ebpf) -> Result<Shared> {
+    pub fn open(ebpf: &Ebpf, underlay: checksums::UnderlayChecksums) -> Result<Shared> {
         let open = |name: &str| -> Result<HashMap<MapData, u32, u32>> {
             let Map::HashMap(data) = ebpf
                 .map(name)
@@ -125,6 +126,7 @@ impl XdpDevices {
             checksums_written: Table::new(),
             covered: BTreeSet::new(),
             has_tunnels: false,
+            underlay,
         })))
     }
 
@@ -306,6 +308,10 @@ impl XdpDevices {
         checksums::open(iface, &|name| self.is_covered(name))
     }
 
+    pub fn underlay(&self) -> checksums::UnderlayChecksums {
+        self.underlay
+    }
+
     fn runs_natively(&self, name: &str) -> bool {
         matches!(self.hooked.get(name), Some((Hook::Native, _)))
     }
@@ -322,7 +328,7 @@ impl XdpDevices {
         for (name, (_, seen)) in self.hooked.iter().filter(|_| self.has_tunnels) {
             let Some(index) = seen.index else { continue };
             let bits = match self.open_checksums(name) {
-                Ok(open) => checksums::bits(name, &open),
+                Ok(open) => checksums::bits(name, &open, self.underlay),
                 Err(error) => {
                     log::debug!("looking below {name}: {error}");
                     self.checksums_written.get(&index).copied().unwrap_or(0)

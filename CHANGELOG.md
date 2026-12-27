@@ -102,8 +102,11 @@
   or a VLAN on a virtio card, the agent puts a small program on the card, which
   makes its driver deliver finished ones. Where that is not possible, the packets
   are dropped and counted as `overlay_drop_checksum`, and the log and the `hooks`
-  query say why. This concerns tunnels that arrive on a veth or a tap, and virtio
-  cards with the hook in generic mode. See [Tunnels over virtual network
+  query say why. This concerns tunnels that arrive on a veth, a tap or a Xen or
+  vmxnet3 card, and virtio cards with the hook in generic mode: **multihoming and
+  ports of virtual machines or behind a bridge get no tunnel traffic there** until
+  the operator states with the new option `--underlay-checksums finished` that all
+  senders finish their checksums. See [Tunnels over virtual network
   cards](docs/agent.md#tunnels-over-virtual-network-cards).
 - **The agent no longer ends at its start because the kernel lists the interfaces
   late.** On a busy machine that can take longer than two seconds. The agent now

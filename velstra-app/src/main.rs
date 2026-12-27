@@ -71,6 +71,7 @@ use crate::{
     firewall::{AttachMode, Firewall, Guard, GuestPorts, SharedGuard, Unfiltered},
     persist::Persist,
     redirect::Found,
+    xdp_devices::checksums::UnderlayChecksums,
 };
 
 /// Velstra — a next-gen, eBPF/XDP software-defined networking stack.
@@ -239,6 +240,14 @@ struct RunArgs {
     /// XDP attach mode.
     #[arg(long, value_enum, default_value_t = AttachMode::Auto)]
     xdp_mode: AttachMode,
+
+    /// What you state about the interfaces that tunnel packets arrive on.
+    /// `finished`: every sender on them finishes its checksums, so the agent
+    /// unwraps for every port and does not check. Only for a virtual underlay on
+    /// which you control every sender. See "Tunnels over virtual network cards" in
+    /// docs/agent.md.
+    #[arg(long, value_enum, default_value_t = UnderlayChecksums::Checked)]
+    underlay_checksums: UnderlayChecksums,
 
     /// Also attach the **egress** firewall (a TC clsact hook) to each `--iface`.
     /// Filters host-originated / tap-bound traffic by destination and records
@@ -609,8 +618,14 @@ fn start(
         ha::prepare_guard(initial)?;
     }
     let ha_state = ha::State::new(initial.ha.clone())?;
-    let firewall =
-        Firewall::load_and_attach(&args.iface, args.xdp_mode, initial, args.egress, guard)?;
+    let firewall = Firewall::load_and_attach(
+        &args.iface,
+        args.xdp_mode,
+        initial,
+        args.egress,
+        args.underlay_checksums,
+        guard,
+    )?;
     Ok((firewall, ha_state))
 }
 

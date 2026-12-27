@@ -166,7 +166,7 @@ Give the segment a port, or the tunnel an interface, without a VLAN. If that is 
 - A program on a VLAN, a bond or a bridge gets TCP segments that the kernel has merged on the device below, and the kernel refuses to send on a frame that is longer than the MTU of the other interface. TCP through such a hook is very slow or stalls. A device with a generic hook of its own merges nothing. The agent changes no setting of the host, but it warns: `Generic XDP on trunk0.20 cannot send on the TCP segments that the kernel merges on trunk0`. The `hooks` query has the devices as `merges_segments`. Turn merging off there: `ethtool -K trunk0 gro off rx-gro-hw off`. The agent looks at `gro` only.
 - That does not help if the frames arrive large, because a sender on the same host, such as a container or a guest, leaves the cutting to its device. Turn it off at the sender: `ethtool -K eth0 tso off gso off`.
 - The program sees no VLAN tags on a bond. See [Bonds and VLANs](#bonds-and-vlans).
-- Tunnel traffic from a virtual link, such as a veth or a virtio card, can arrive without a finished checksum in the outer UDP header. Let a Linux peer send none (`ip link add ... type vxlan ... noudpcsum`). Traffic from a real wire has it.
+- Tunnel traffic from a virtual link, such as a veth or a virtio card, can arrive without a finished checksum in the outer UDP header. Let a Linux peer send none (`ip link add ... type vxlan ... noudpcsum`). Traffic from a real wire has it. The agent cannot see what a peer does, so ports that are not a veth need [an option as well](#tunnels-over-virtual-network-cards).
 
 The counter `redirect_too_big` has the frames that were longer than the MTU of the interface they were for, in both modes. It leaves out frames of up to 1280 bytes, so it misses some if that MTU is smaller. Frames that do not fit into the tunnel count as `overlay_too_big` instead.
 
@@ -180,13 +180,18 @@ A virtual network card can hand over a packet whose checksum is still to be fill
 | A virtio card with the agent's hook in native mode | Everything |
 | A bond or VLAN on a virtio card | Everything, once the agent has put a small program on the card |
 | A virtio card with the hook in generic mode, or one that takes no native program | What goes to a veth port |
-| A veth, a tap or another virtual device | What goes to a veth port |
+| A vmxnet3 card | Everything while `rx-checksum` is off (`ethtool -K DEVICE rx off`), otherwise what goes to a veth port |
+| A veth, a tap, a Xen or IBM virtual card, or another virtual device | What goes to a veth port |
 
-- **The program on the card lets every packet through.** While it is there, the driver turns the receive offloads off that would leave checksums open, which costs throughput. It goes when the agent ends or the tunnel is no longer configured. With persistence it stays together with the hook above it, and `velstra release-datapath` removes both. The agent replaces no program of somebody else: a native one does the same service, and with one in generic mode the packets are dropped.
+Only virtio cards, veths and taps are tested. The rest, hardware cards, their virtual functions and representors included, is from reading the source of Linux.
+
+- **The program on the card lets every packet through.** While it is there, the driver turns the receive offloads off that would leave checksums open, so receive offloads are partly off, which can cost throughput. It goes when the agent ends or the tunnel is no longer configured. With persistence it stays together with the hook above it, and `velstra release-datapath` removes both. The agent replaces no program of somebody else: a native one does the same service, and with one in generic mode the packets are dropped.
 - **Leave `rx-udp-gro-forwarding` off** on the card (`ethtool -k DEVICE`), which is the default. It makes the kernel merge datagrams and leave their checksum open. The agent notices the setting and drops these packets as long as it is on.
 - **If a driver refuses the program**, for example because the host offers no control of the offloads, the agent tries again only after a restart.
 
-The log and the `hooks` query name each interface this limits, and the reason. Multihoming and ports behind a bridge of the host need an interface that delivers finished checksums.
+The log and the `hooks` query name each interface this limits, and the reason.
+
+Multihoming and ports behind a bridge of the host need an interface that delivers finished checksums. If that is a virtual one and you control every sender on it, say so with `velstra run --underlay-checksums finished`. The agent then unwraps for every port and does not check. If a sender leaves a checksum open all the same, the port that gets the packet can fail. The agent logs a warning at each start, and the `hooks` query has it too. The option does not cover `rx-udp-gro-forwarding`, because that happens on this host, whatever the sender does.
 
 ### While no agent runs
 
@@ -203,6 +208,7 @@ Not covered:
 - A guest interface created while no agent runs has no filter until the agent is back. See [The port of a new guest](#the-port-of-a-new-guest).
 - The first start after an agent that kept nothing, for example one of an earlier version, finds nothing to take over. See [Upgrade from 0.6](#upgrade-from-06).
 - SPB ports (`[spb]`) are not kept.
+- Whether an interface [delivers finished checksums](#tunnels-over-virtual-network-cards) is not looked at again. Do not switch `rx-udp-gro-forwarding` on or add a virtio card to a bond meanwhile.
 
 ### An agent that was killed during an update
 
@@ -391,6 +397,14 @@ An agent whose controller is outdated logs `ignoring the config from ... for N s
 An agent that has received such a configuration refuses one without this information, for example from a controller of an earlier version. The information is on disk, so a restart does not change that. If you go back to such a version, stop each agent, run `velstra forget-configuration` and start it again. Guests' ports stay closed in between.
 
 ### Upgrade from 0.6
+
+**Before the upgrade, look at what tunnels arrive on.** On a veth, a tap or a Xen card, on a vmxnet3 card, and on a virtio card with the hook in generic mode, tunnel traffic now reaches veth ports only. Ports of virtual machines, multihoming and ports behind a bridge of the host get none there until you
+
+- let the hook of a virtio card run in native mode (`--xdp-mode auto`), if the card can,
+- switch `rx-checksum` off on a vmxnet3 card, or
+- set `--underlay-checksums finished`, if you control every sender. See [Tunnels over virtual network cards](#tunnels-over-virtual-network-cards).
+
+Pods are not affected, because their ports are veths.
 
 1. Replace the controllers one after the other, first those that do not lead. After each one, wait until its `admin list` shows the nodes and a leader.
 2. When all of them are replaced, check that `admin list` shows an ID for the cluster.
