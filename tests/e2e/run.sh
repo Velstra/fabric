@@ -681,16 +681,19 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
 
 # A VLAN as a tenant's port. Unlike a veth or a card it has no transmit function
 # for XDP, so the kernel refuses a redirect to it from a native program.
-scenario_overlay_vlan_port() {
-  section "A VLAN as a tenant's port"
+# Sets up the hosts and tenants, and the configuration vlan.toml.
+vlan_topology() { # veth|bond, what the underlay is
   ns_add ovh # host (VTEP)
   ns_add ovv # tenant VM behind the VLAN
   ns_add ovl # tenant VM on the same host
   ns_add ovu # remote VTEP, and the tenant VM behind it
   veth_pair ovh trunk0 - ovv eth0 -
   veth_pair ovh tap1 - ovl eth0 192.168.100.3/24
-  veth_pair ovh uplink0 10.20.0.1/24 ovu under0 10.20.0.2/24
-  local mode ns dev umac far_mac="02:00:00:00:0b:02"
+  case "$1" in
+    veth) veth_pair ovh uplink0 10.20.0.1/24 ovu under0 10.20.0.2/24 ;;
+    bond) bond_underlay ;;
+  esac
+  local ns dev umac far_mac="02:00:00:00:0b:02"
   # The program has to see the tag in the frame, and a native redirect into a
   # veth needs NAPI on its far end.
   for dev in "ovh trunk0" "ovv eth0" "ovl eth0" "ovu under0"; do
@@ -744,6 +747,35 @@ scenario_overlay_vlan_port() {
 	via_mac = "$umac"
 	out_iface = "uplink0"
 	EOF
+}
+
+# uplink0 is a bond of two links, under0 a bridge that has their other ends.
+bond_underlay() {
+  local i
+  nse ovh ip link add uplink0 type bond mode active-backup miimon 50
+  nse ovu ip link add under0 type bridge
+  for i in 0 1; do
+    veth_pair ovh "um$i" - ovu "us$i" -
+    nse ovh ip link set "um$i" down
+    nse ovh ip link set "um$i" master uplink0
+    nse ovh ip link set "um$i" up
+    nse ovu ip link set "us$i" master under0
+    # TCP crosses the wire in segments that the kernel has merged.
+    nse ovu ethtool -K "us$i" tx on sg on tso on gso on >/dev/null
+  done
+  nse ovh ip addr add 10.20.0.1/24 dev uplink0
+  nse ovu ip addr add 10.20.0.2/24 dev under0
+  nse ovh ip link set uplink0 up
+  nse ovu ip link set under0 up
+  nse ovu ethtool -K under0 tx on sg on tso on gso on >/dev/null 2>&1
+  # Strict source validation asks the routing, which answers a router.
+  nse ovh sysctl -qw net.ipv4.ip_forward=1
+}
+
+scenario_overlay_vlan_port() {
+  section "A VLAN as a tenant's port"
+  local mode
+  vlan_topology veth
   for mode in skb auto; do
     VELSTRA_E2E_XDP_MODE=$mode agent_start ovh -- --iface uplink0 --iface trunk0 \
       --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
@@ -771,7 +803,91 @@ scenario_overlay_vlan_port() {
     within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
   agent_stop
 }
+
+# With `auto` the VLAN puts the hook of the underlay into generic mode, and that
+# one sees merged segments. They must not count as forged, or TCP crawls.
+scenario_overlay_vlan_bond() {
+  local snap bytes packets
+  section "A VLAN as a tenant's port, over a bond"
+  if ! ip link add velstrabond0 type bond 2>/dev/null; then
+    skip "no bonding driver; skipping"
+    return
+  fi
+  ip link del velstrabond0
+  vlan_topology bond
+  cat >>"$WORKDIR/vlan.toml" <<-EOF
+	[[policy]]
+	id = 8
+	name = "underlay"
+	default_action = "pass"
+	source_validation = "strict"
+	[[interface]]
+	name = "uplink0"
+	policy = 8
+	EOF
+  assert_cmd "the bond carries traffic before the agent starts" -- ping_answered ovu 10.20.0.1
+  VELSTRA_E2E_XDP_MODE=auto agent_start ovh -- --iface uplink0 --iface trunk0 \
+    --iface trunk0.20 --iface tap1 --config "$WORKDIR/vlan.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  assert_cmd "the hook of the bond is generic" -- is_generic ovh uplink0
+  assert_cmd "the agent knows of no frames that get lost" -- undelivered none
+  assert_cmd "from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP from the tunnel to the VLAN" -- transfer ovu ovv 192.168.100.1
+  assert_cmd "TCP from the VLAN into the tunnel" -- transfer ovv ovu 192.168.100.2
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+  snap="$(snapshot "$LAST_LOG")"
+  assert_cmd "TCP to the host over the bond" -- transfer ovu ovh 10.20.0.1
+  settle
+  bytes=$(($(counter "$LAST_LOG" rx_bytes) - $(counter "$snap" rx_bytes)))
+  packets=$(($(counter "$LAST_LOG" rx_packets) - $(counter "$snap" rx_packets)))
+  if [ "$packets" -gt 0 ] && [ $((bytes / packets)) -gt 1600 ]; then
+    ok "in merged segments [$((bytes / packets)) bytes on average]"
+  else
+    bad "in merged segments [$bytes bytes in $packets packets]"
+  fi
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+  # The validation is on: this source belongs to another interface.
+  nse ovu ip addr add 10.20.9.9/32 dev under0
+  nse ovh ip link add other type dummy
+  nse ovh ip link set other up
+  nse ovh ip route add 10.20.9.0/24 dev other
+  nse ovu ping -c3 -i 0.2 -W1 -I 10.20.9.9 10.20.0.1 >/dev/null 2>&1
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 3 "a forged source is refused" exact
+  agent_stop
+}
+is_generic() { nse "$1" ip -d link show "$2" | found xdpgeneric; }
 undelivered() { [ "$(query undelivered)" = "$1" ]; }
+
+# 8 MB, which take about 0.1 s. Three seconds are far more than that on a busy
+# machine, and less than any transfer that waits for lost segments.
+transfer() { # from to address
+  local server status
+  nse "$2" timeout 10 python3 -c '
+import socket, sys
+with socket.create_server((sys.argv[1], 9100)) as server:
+    print("ready", flush=True)
+    peer, _ = server.accept()
+    left = 8_000_000
+    while left > 0 and (data := peer.recv(1 << 16)):
+        left -= len(data)
+    peer.sendall(b"x")
+sys.exit(left > 0)' "$3" >"$WORKDIR/transfer" &
+  server=$!
+  within 5 grep -q ready "$WORKDIR/transfer"
+  nse "$1" timeout 10 python3 -c '
+import socket, sys, time
+begin = time.monotonic()
+with socket.create_connection((sys.argv[1], 9100), 5) as sock:
+    sock.sendall(bytes(8_000_000))
+    answered = sock.recv(1) == b"x"
+took = time.monotonic() - begin
+sys.exit(not answered or took > 3)' "$3"
+  status=$?
+  wait "$server" && return "$status"
+}
 within() { # seconds command...
   local end=$((SECONDS + $1))
   shift
@@ -1781,7 +1897,8 @@ socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules overlay_vlan_port block_without_room srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_port_rules overlay_vlan_port overlay_vlan_bond block_without_room
+  srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing source_validation
 )
 
