@@ -225,6 +225,20 @@ held_down() {
   else
     bad "not closed or not filtered while the link is down: ${wrong[*]}"
   fi
+  local map index
+  map=$(agent_map IFACE_POLICY)
+  index=$(nse node cat /sys/class/net/tap-k1/ifindex)
+  index="$((index & 255)) $((index >> 8 & 255)) $((index >> 16 & 255)) 0"
+  # shellcheck disable=SC2086 # four bytes
+  bpftool map delete id "$map" key $index
+  if [ "$(query port tap-k1)" = "waiting: its policy is not in force" ]; then
+    ok "the agent does not vouch for a port that lost its policy"
+  else
+    bad "it says $(query port tap-k1) of a port without its policy"
+  fi
+  # shellcheck disable=SC2086
+  bpftool map update id "$map" key $index value 10 0 0 0
+  port_is tap-k1 filtered || bad "it says $(query port tap-k1) of a port with its policy"
   for name in k1 k2 k3 k4; do release "$name"; done
   wait_for 10 port_is tap-k5 filtered || bad "a port that was closed never gets its rules"
   sleep 3
@@ -265,7 +279,11 @@ held_down() {
   nse node ip link del other
   quiet k1 k2 k3 k4 k5 k6
 }
-port_is() { [ "$(query port "$1")" = "$2" ]; }
+port_is() { # name, answer without its reason
+  local answer
+  answer=$(query port "$1")
+  [ "${answer%%:*}" = "$2" ]
+}
 
 busy() {
   section "new port — while the agent is busy"

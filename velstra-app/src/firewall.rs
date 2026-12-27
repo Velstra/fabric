@@ -820,22 +820,22 @@ pub enum PortState {
     Filtered,
     /// Nothing passes in either direction, because it has no policy.
     Closed,
-    /// Neither is so yet.
-    Waiting,
+    /// Neither is so yet, for this reason.
+    Waiting(&'static str),
     /// The agent took it down, because it can neither filter nor close it.
     Down,
     /// There is no such interface.
     Missing,
 }
 
-impl PortState {
-    pub fn as_str(self) -> &'static str {
+impl std::fmt::Display for PortState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Filtered => "filtered",
-            Self::Closed => "closed",
-            Self::Waiting => "waiting",
-            Self::Down => "down",
-            Self::Missing => "missing",
+            Self::Filtered => f.write_str("filtered"),
+            Self::Closed => f.write_str("closed"),
+            Self::Waiting(reason) => write!(f, "waiting: {reason}"),
+            Self::Down => f.write_str("down"),
+            Self::Missing => f.write_str("missing"),
         }
     }
 }
@@ -1648,12 +1648,47 @@ impl Firewall {
         let is_hooked = (self.xdp_links.get(name)).is_some_and(|link| link.is_current(name))
             && (self.egress_attached.get(name)).is_none_or(|link| link.is_current(name))
             && !self.missing_hooks().iter().any(|(_, port)| port == name);
+        if !is_hooked {
+            let has_failed = self.unhooked.contains(name) || self.unclosed.contains(name);
+            return Ok(PortState::Waiting(match has_failed {
+                true => "it can be neither filtered nor closed, see the log of the agent",
+                false => "its filter is not in place",
+            }));
+        }
         // After an update that failed, the maps may hold half of it.
-        let is_filtered = is_hooked && self.configuration_state()? == CONFIG_READY;
-        Ok(match is_filtered {
+        if self.configuration_state()? != CONFIG_READY {
+            return Ok(PortState::Waiting("the last update failed"));
+        }
+        let in_force = self.policy_in_force(self.xdp_links[name].ifindex)?;
+        Ok(match self.policy_of(name) == Some(in_force) {
             true => PortState::Filtered,
-            false => PortState::Waiting,
+            false => PortState::Waiting("its policy is not in force"),
         })
+    }
+
+    /// The policy that `name` has to have, if it is to be filtered at all.
+    fn policy_of(&self, name: &str) -> Option<PolicyId> {
+        let named = (self.applied.interfaces.iter()).find(|port| port.name == name);
+        let automatic = || {
+            (self.guests.policy_of_unnamed(&self.applied)).filter(|_| self.guests.attaches(name))
+        };
+        let is_primary = || self.primary.iter().any(|primary| primary == name);
+        (named.map(|port| port.policy))
+            .or_else(automatic)
+            .or_else(|| is_primary().then_some(0))
+    }
+
+    /// The policy that the datapath applies to what this device receives.
+    fn policy_in_force(&self, ifindex: u32) -> Result<PolicyId> {
+        let policies: HashMap<_, u32, PolicyId> = HashMap::try_from(
+            self.ebpf
+                .map("IFACE_POLICY")
+                .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+        )?;
+        match policies.get(&ifindex, 0) {
+            Err(aya::maps::MapError::KeyNotFound) => Ok(0),
+            policy => policy.context("reading IFACE_POLICY"),
+        }
     }
 
     /// Leave every pinned hook attached and enforcing when this process exits,
