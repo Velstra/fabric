@@ -1212,7 +1212,8 @@ impl Firewall {
                 .set(0, CONFIG_UPDATING, 0)
                 .context("closing the initial datapath gate")?;
         }
-        let prepared = prepare_host_config(cfg)?;
+        // The hooks of an agent before stay in force meanwhile.
+        let prepared = prepare_host_config_from(cfg, crate::host_inventory::read_at_start)?;
         let plan = PolicyPlan::new(&ebpf, cfg, &prepared, false)?;
         let mut tries = crate::policy_tries::PolicyTries::default();
         // This object's ordinary packet programs have not been attached yet;
@@ -4765,7 +4766,16 @@ fn local_address_additions(
     Some(additions)
 }
 
+type ReadInterfaces = fn() -> Result<Vec<crate::host_inventory::Interface>>;
+
 fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
+    prepare_host_config_from(cfg, crate::host_inventory::read)
+}
+
+fn prepare_host_config_from(
+    cfg: &RuntimeConfig,
+    read: ReadInterfaces,
+) -> Result<PreparedHostConfig> {
     let _timing = timing::Span::start(timing::Phase::HostPrepare);
     let overlay = match cfg.overlay.as_ref() {
         Some(o) => {
@@ -4795,7 +4805,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
         }
         None => Srv6Config::DISABLED,
     };
-    let (ipv4, local, links) = observe_host(cfg)?;
+    let (ipv4, local, links) = observe_host(cfg, read)?;
     Ok(PreparedHostConfig {
         overlay,
         srv6,
@@ -4808,9 +4818,9 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
 
 type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
 
-fn observe_host(cfg: &RuntimeConfig) -> Result<HostView> {
+fn observe_host(cfg: &RuntimeConfig, read: ReadInterfaces) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
-    host_view(cfg, crate::host_inventory::read()?)
+    host_view(cfg, read()?)
 }
 
 /// What one host observation means for `cfg`: the configured interfaces' IPv4
