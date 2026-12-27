@@ -275,12 +275,12 @@ impl XdpDevices {
             .iter()
             .filter(|(device, interface)| wanted.get(device) != Some(interface))
         {
-            match self.map.remove(&device) {
-                Ok(()) | Err(MapError::KeyNotFound) => {}
-                Err(error) => {
-                    result = Err(error).context("removing a receiving device");
-                    continue;
-                }
+            // `remove` does not say of a missing entry that it is missing.
+            if let Err(error) = self.map.remove(&device)
+                && !matches!(self.map.get(&device, 0), Err(MapError::KeyNotFound))
+            {
+                result = Err(error).context("removing a receiving device");
+                continue;
             }
             self.written.remove(&device);
         }

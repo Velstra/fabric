@@ -259,9 +259,10 @@ impl Hooks<'_> {
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
-        let held = self.closed.remove(iface);
-        // Written down before the first packet reaches the program.
+        // Written down before the first packet reaches the program, and before what
+        // keeps the interface closed is taken.
         xdp_devices::lock(self.devices).attaching(iface)?;
+        let held = self.closed.remove(iface);
         let (mode, link) = attach_with_fallback(
             program,
             iface,
@@ -274,10 +275,15 @@ impl Hooks<'_> {
             xdp_devices::lock(self.devices).failed(iface, &error)?;
             Err(error)
         })?;
-        xdp_devices::lock(self.devices).attached(iface, !matches!(mode, XdpMode::Skb))?;
         self.links.insert(iface.to_owned(), link);
         self.attached.retain(|(name, _)| name != iface);
         self.attached.push((iface.to_owned(), mode));
+        let is_native = !matches!(mode, XdpMode::Skb);
+        if let Err(error) = xdp_devices::lock(self.devices).attached(iface, is_native) {
+            // Another interface can be the reason. The hook stays, and the next
+            // write of the table makes up for it.
+            warn!("{iface}: {error:#}");
+        }
         Ok(mode)
     }
 
