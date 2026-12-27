@@ -29,6 +29,17 @@ Name the bond with `--iface`, not its members. In native mode the kernel runs th
 - **Set a member down before you remove it from the bond.**
 - **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
 
+### Cards that get generic mode
+
+With `--xdp-mode auto` the agent uses generic mode on these cards, and on a bond with such a member, because a program in native mode would not see every frame or could not take it. With `--xdp-mode driver` it refuses them. The log names the reason.
+
+- **virtio without mergeable receive buffers.** The sixteenth character of `/sys/class/net/DEVICE/device/features` is `1` if the card has them. The host decides: with QEMU, `mrg_rxbuf=on` is the default.
+- **`hv_netvsc`** (Hyper-V) and **`vmxnet3`** (VMware), going by the source of the drivers. This is not tested.
+
+If such a card joins a bond whose program is in native mode, an agent with a configuration or a controller takes the bond to generic mode at its next look, within about two seconds. Until then the program may miss frames the card receives. An agent that has only `--iface` has to be restarted.
+
+Generic mode is slower. On a bond the program sees no VLAN tags in it, see [Bonds and VLANs](#bonds-and-vlans). Merged TCP segments can slow connections down in it.
+
 ### An interface that gets its policy later
 
 The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next agent removes it when the interface has its program.

@@ -623,6 +623,25 @@ impl AttachMode {
             AttachMode::Hw => &[XdpMode::Hardware],
         }
     }
+
+    /// The modes to try on `iface`: not the native one where that would not see
+    /// every frame.
+    pub(crate) fn candidates_on(self, iface: &str) -> Result<&'static [XdpMode]> {
+        match self {
+            AttachMode::Auto | AttachMode::Driver => {
+                self.without_native(iface, crate::native_xdp::unfit(iface))
+            }
+            AttachMode::Skb | AttachMode::Hw => Ok(self.candidates()),
+        }
+    }
+
+    fn without_native(self, iface: &str, unfit: Option<String>) -> Result<&'static [XdpMode]> {
+        match unfit {
+            None => Ok(self.candidates()),
+            Some(_) if self == AttachMode::Auto => Ok(AttachMode::Skb.candidates()),
+            Some(reason) => Err(anyhow!("no native XDP mode on {iface}: {reason}")),
+        }
+    }
 }
 
 /// An attachment owns its kernel link instead of leaving it in Aya's program
@@ -1666,6 +1685,32 @@ impl Firewall {
     }
 
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
+        self.ordered_hooks(mode).attach(iface)
+    }
+
+    /// A device can join a bond whose program is in native mode, and the kernel
+    /// puts the program on it without asking the agent.
+    fn leave_unfit_native(&mut self, mode: AttachMode) {
+        let native: Vec<String> = self
+            .attached
+            .iter()
+            .filter(|(name, chosen)| {
+                matches!(chosen, XdpMode::Driver) && self.xdp_links.contains_key(name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in native {
+            let Some(reason) = crate::native_xdp::unfit(&name) else {
+                continue;
+            };
+            warn!("{name} has to leave native XDP mode: {reason}");
+            if let Err(error) = self.ordered_hooks(mode).attach_anew(&name) {
+                warn!("attaching to {name} anew failed: {error:#}");
+            }
+        }
+    }
+
+    fn ordered_hooks(&mut self, mode: AttachMode) -> crate::hook_order::Hooks<'_> {
         crate::hook_order::Hooks {
             ebpf: &mut self.ebpf,
             links: &mut self.xdp_links,
@@ -1676,7 +1721,6 @@ impl Firewall {
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
         }
-        .attach(iface)
     }
 
     /// Attach the (already-loaded) program to one more interface and assign it a
@@ -1831,6 +1875,7 @@ impl Firewall {
             self.egress_attached.len(),
         );
         self.prune_stale_links();
+        self.leave_unfit_native(mode);
         let hooks_unchanged = hook_counts
             == (
                 self.xdp_links.len(),
@@ -6663,6 +6708,11 @@ pub(crate) fn attach_with_fallback(
     match attach_or_adopt(program, iface, mode, persist) {
         Ok((chosen, link)) => {
             lock(devices).attached(iface, !matches!(chosen, XdpMode::Skb))?;
+            if mode == AttachMode::Auto
+                && let Some(reason) = crate::native_xdp::unfit(iface)
+            {
+                warn!("{iface} has generic XDP mode, not the native one: {reason}");
+            }
             Ok((chosen, link))
         }
         Err(error) => {
@@ -6682,14 +6732,15 @@ fn attach_or_adopt(
     persist: Option<&crate::persist::Persist>,
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
     let ifindex = if_nametoindex(iface)?;
+    let candidates = mode.candidates_on(iface)?;
     let Some(persist) = persist else {
-        let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+        let (chosen, link) = attach_xdp_fresh(program, iface, candidates)?;
         return Ok((chosen, InterfaceLink::new(iface, ifindex, link)?));
     };
-    if let Some(adopted) = adopt_xdp(program, iface, ifindex, mode, persist)? {
+    if let Some(adopted) = adopt_xdp(program, iface, ifindex, candidates, persist)? {
         return Ok(adopted);
     }
-    let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    let (chosen, link) = attach_xdp_fresh(program, iface, candidates)?;
     let path = persist.link_path(crate::persist::LinkRole::Xdp(xdp_mode_name(chosen)), iface);
     match pin_link::<XdpLink>(link, &path) {
         Ok((link, pin)) => Ok((
@@ -6700,7 +6751,7 @@ fn attach_or_adopt(
             // The failed pin released the attachment; take one that at least
             // lives as long as this agent.
             warn!("{iface}: {error:#}; this XDP attachment will not survive the agent");
-            let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+            let (chosen, link) = attach_xdp_fresh(program, iface, candidates)?;
             Ok((chosen, InterfaceLink::new(iface, ifindex, link)?))
         }
     }
@@ -6709,10 +6760,10 @@ fn attach_or_adopt(
 fn attach_xdp_fresh(
     program: &mut Xdp,
     iface: &str,
-    mode: AttachMode,
+    candidates: &[XdpMode],
 ) -> Result<(XdpMode, XdpLink)> {
     let mut last_err = None;
-    for candidate in mode.candidates() {
+    for candidate in candidates {
         match program.attach(iface, *candidate) {
             Ok(id) => {
                 let link = program.take_link(id).context("owning XDP attachment")?;
@@ -6738,12 +6789,12 @@ fn adopt_xdp(
     program: &mut Xdp,
     iface: &str,
     ifindex: u32,
-    mode: AttachMode,
+    candidates: &[XdpMode],
     persist: &crate::persist::Persist,
 ) -> Result<Option<(XdpMode, InterfaceLink<XdpLink>)>> {
     for (name, path) in persist.xdp_pins(iface)? {
         let chosen = xdp_mode_of(name);
-        if mode.candidates().contains(&chosen) {
+        if candidates.contains(&chosen) {
             match swap_pinned::<XdpLink>(&path, |link| {
                 let id = program.attach_to_link(link)?;
                 Ok(program.take_link(id)?)
@@ -6816,7 +6867,7 @@ fn xdp_mode_name(mode: XdpMode) -> crate::persist::XdpModeName {
     }
 }
 
-fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
+pub(crate) fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
     use crate::persist::XdpModeName;
     match name {
         XdpModeName::Driver => XdpMode::Driver,
@@ -8269,6 +8320,12 @@ mod tests {
             &[XdpMode::Driver, XdpMode::Skb]
         );
         assert_eq!(AttachMode::Skb.candidates(), &[XdpMode::Skb]);
+        let unfit = || Some("a reason".to_owned());
+        assert_eq!(
+            AttachMode::Auto.without_native("eth0", unfit()).unwrap(),
+            &[XdpMode::Skb]
+        );
+        assert!(AttachMode::Driver.without_native("eth0", unfit()).is_err());
     }
 
     #[test]

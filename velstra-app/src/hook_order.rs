@@ -27,7 +27,7 @@ use aya::{
 use log::{info, warn};
 
 use crate::{
-    firewall::{AttachMode, InterfaceLink, attach_with_fallback},
+    firewall::{AttachMode, InterfaceLink, attach_with_fallback, xdp_mode_of},
     persist::Persist,
     xdp_devices,
 };
@@ -98,6 +98,17 @@ impl Hooks<'_> {
         result
     }
 
+    /// Take the program off `iface` and attach it again, in the mode that is
+    /// right now. What the interface receives in between is dropped, and goes on
+    /// being dropped if it gets no program.
+    pub fn attach_anew(&mut self, iface: &str) -> Result<XdpMode> {
+        if !self.order.is_closed(iface) {
+            self.close(iface)?;
+        }
+        self.detach(iface)?;
+        self.attach(iface)
+    }
+
     fn attach_in_order(&mut self, iface: &str) -> Result<XdpMode> {
         if self.links.get(iface).is_some_and(|l| l.is_current(iface))
             && let Some((_, mode)) = self.attached.iter().find(|(name, _)| name == iface)
@@ -111,6 +122,7 @@ impl Hooks<'_> {
             bail!("{iface} is a member of {bond}, whose program runs on its members already");
         }
         self.release_members(iface)?;
+        self.release_other_mode(iface)?;
         let refused = match self.attach_one(iface) {
             Ok(mode) => {
                 self.order.given_up.remove(iface);
@@ -165,6 +177,30 @@ impl Hooks<'_> {
             left.join(", ")
         );
         left.iter().try_for_each(|name| self.detach(name))
+    }
+
+    /// An earlier agent left its program on `iface` in a mode that is not to be
+    /// used now. The kernel takes none in another mode beside it.
+    fn release_other_mode(&mut self, iface: &str) -> Result<()> {
+        let Some(persist) = self.persist else {
+            return Ok(());
+        };
+        let pins = persist.xdp_pins(iface)?;
+        if pins.is_empty() {
+            return Ok(());
+        }
+        let modes = self.mode.candidates_on(iface)?;
+        if pins
+            .iter()
+            .all(|(name, _)| modes.contains(&xdp_mode_of(*name)))
+        {
+            return Ok(());
+        }
+        info!("{iface}: its program changes the mode; what it receives is dropped meanwhile");
+        if !self.order.is_closed(iface) {
+            self.close(iface)?;
+        }
+        self.detach(iface)
     }
 
     fn attach_below(&mut self, iface: &str, above: &[String]) -> Result<XdpMode> {
