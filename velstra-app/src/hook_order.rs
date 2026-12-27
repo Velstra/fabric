@@ -133,9 +133,9 @@ impl Hooks<'_> {
             bail!("{iface} is a member of {bond}, whose program runs on its members already");
         }
         // Before anything is interrupted for it.
-        self.mode.candidates_on(iface)?;
+        let modes = self.mode.candidates_on(iface)?;
         self.release_members(iface)?;
-        self.uncover_for(iface)?;
+        self.uncover_for(iface, modes)?;
         self.cover_cards_first(iface)?;
         let refused = match self.attach_one(iface) {
             Ok(mode) => {

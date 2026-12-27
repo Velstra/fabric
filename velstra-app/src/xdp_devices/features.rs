@@ -15,19 +15,45 @@ const NAME: usize = 32;
 /// Far more than there are. The kernel says how many it has.
 const MOST: usize = 1024;
 
+/// A setting by the name that `ethtool -k` has for it. Its number is the same for
+/// every device, so it is asked for once.
+struct Feature {
+    name: &'static str,
+    number: OnceLock<Option<usize>>,
+}
+
+impl Feature {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            number: OnceLock::new(),
+        }
+    }
+
+    /// Off as well if the kernel does not have it.
+    fn is_on(&self, iface: &str) -> io::Result<bool> {
+        let number = match self.number.get() {
+            Some(number) => *number,
+            None => {
+                let number = number_of(self.name, iface)?;
+                *self.number.get_or_init(|| number)
+            }
+        };
+        number.map_or(Ok(false), |number| is_on(iface, number))
+    }
+}
+
 /// Whether the kernel merges the UDP datagrams that `iface` receives, also those
 /// that are not for a socket of this host.
 pub fn merges_datagrams(iface: &str) -> io::Result<bool> {
-    // The same for every device. An old kernel does not have it.
-    static NUMBER: OnceLock<Option<usize>> = OnceLock::new();
-    let number = match NUMBER.get() {
-        Some(number) => *number,
-        None => *NUMBER.get_or_init({
-            let number = number_of("rx-udp-gro-forwarding", iface)?;
-            move || number
-        }),
-    };
-    number.map_or(Ok(false), |number| is_on(iface, number))
+    static MERGING: Feature = Feature::new("rx-udp-gro-forwarding");
+    MERGING.is_on(iface)
+}
+
+/// Whether `iface` judges the checksums of what it receives (`rx` for `ethtool`).
+pub fn judges_checksums(iface: &str) -> io::Result<bool> {
+    static JUDGING: Feature = Feature::new("rx-checksum");
+    JUDGING.is_on(iface)
 }
 
 fn number_of(feature: &str, iface: &str) -> io::Result<Option<usize>> {
@@ -105,6 +131,7 @@ mod tests {
         let on = number_of("loopback", "lo").unwrap().unwrap();
         assert!(is_on("lo", on).unwrap());
         assert!(!merges_datagrams("lo").unwrap());
+        assert!(judges_checksums("lo").unwrap());
         assert!(merges_datagrams("no-such-link").is_err());
     }
 }

@@ -588,6 +588,15 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
+/// The device that the pinned link at `path` is attached to. A pin is named after an
+/// interface, but its link follows the device.
+pub fn pinned_device(path: &Path) -> Result<u32> {
+    let link = aya::programs::links::PinnedLink::from_pin(path).context("opening the pin")?;
+    let link = aya::programs::links::FdLink::from(link);
+    let id = link.info().context("reading the pinned link")?.id();
+    Ok(link_facts(id)?.ifindex)
+}
+
 /// Remove one pin; one that is already gone is not an error.
 pub fn remove_pin(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {

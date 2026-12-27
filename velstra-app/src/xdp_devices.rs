@@ -263,25 +263,18 @@ impl XdpDevices {
         self.tags_due = true;
     }
 
-    /// Look at every interface again. If that fails the map stays as it is: not
-    /// having been able to look does not mean that a member is gone.
+    /// Look at every interface again. What is known of one that cannot be looked at
+    /// stays: that does not mean that a member is gone.
     fn refresh(&mut self) -> Result<()> {
-        let mut hooked = self.hooked.clone();
-        for (name, (_, seen)) in &mut hooked {
-            let now = see(name)?;
-            // The hook stays on a device that gets another name. The firewall
-            // follows it a moment later, see [`Self::rename`].
-            *seen = match seen.index.filter(|before| now.index != Some(*before)) {
-                Some(before) => match interface_name(before) {
-                    Some(name) => see(&name)?,
-                    None => now,
-                },
-                None => now,
-            };
+        let mut looked = Ok(());
+        for (name, (_, seen)) in &mut self.hooked {
+            match see_again(name, seen) {
+                Ok(now) => *seen = now,
+                Err(error) => looked = Err(error),
+            }
         }
-        self.hooked = hooked;
         self.tags_due = true;
-        self.write()
+        self.write().and(looked)
     }
 
     /// What fails does not keep the rest from being written.
@@ -500,6 +493,16 @@ fn table(hooked: &BTreeMap<String, (Hook, Seen)>) -> Table {
         .chain(themselves.map(|index| (index, index)))
         .chain(below(Hook::Native))
         .collect()
+}
+
+/// The hook stays on a device that gets another name. The firewall follows it a
+/// moment later, see [`XdpDevices::rename`].
+fn see_again(iface: &str, before: &Seen) -> Result<Seen> {
+    let now = see(iface)?;
+    match before.index.filter(|before| now.index != Some(*before)) {
+        Some(before) => interface_name(before).map_or(Ok(now), |name| see(&name)),
+        None => Ok(now),
+    }
 }
 
 fn see(iface: &str) -> Result<Seen> {

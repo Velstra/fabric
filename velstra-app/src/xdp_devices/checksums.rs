@@ -14,6 +14,8 @@ pub enum Source {
     /// A veth, a tap or another virtual device. They hand over what the sender
     /// left open, to a native program as well.
     Virtual,
+    /// A card whose driver marks a frame as open whose checksum it could not judge.
+    Judging,
     /// The kernel merges the datagrams it receives before a program in generic
     /// mode sees them, and leaves the checksum of what comes out open.
     Merging,
@@ -107,44 +109,69 @@ fn below(iface: &str) -> io::Result<Vec<String>> {
     Ok(found)
 }
 
-/// `None` for a card whose frames come off a wire, or as if they did.
-fn source(iface: &str) -> io::Result<Option<Source>> {
-    source_of(&device(iface))
-}
+/// Where the kernel lists devices that are hardware, or look like it. A device on
+/// any other bus belongs to a hypervisor: Xen's `vif`, IBM's `ibmveth` and Oracle's
+/// `vnet_port` are known to hand over open checksums, and others are not known.
+const HARDWARE: [&str; 9] = [
+    "pci",
+    "auxiliary",
+    "usb",
+    "platform",
+    "mdio_bus",
+    "spi",
+    "sdio",
+    "fsl-mc",
+    "bcma",
+];
 
-fn source_of(device: &Path) -> io::Result<Option<Source>> {
-    let driver = match std::fs::read_link(device.join("device/driver")) {
-        Ok(driver) => driver,
-        // Virtual devices have none.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Unless the whole device went away.
-            std::fs::metadata(device)?;
-            return Ok(Some(Source::Virtual));
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(match driver.file_name().and_then(|name| name.to_str()) {
-        Some("virtio_net") => Some(Source::Card),
-        // The cards of Xen and of IBM's hypervisor hand over open checksums too. It
-        // is not known that a native program would change that.
-        Some("vif" | "ibmveth") | None => Some(Source::Virtual),
-        Some(_) => None,
+/// `None` for a card whose frames come off a wire, or as if they did. This is from
+/// the kernel's source: only virtio cards are tested.
+fn source(iface: &str) -> io::Result<Option<Source>> {
+    Ok(match source_of(&device(iface))? {
+        Some(Source::Judging) if !super::features::judges_checksums(iface)? => None,
+        source => source,
     })
 }
 
-/// A veth is the only device that points to another one, has none below it and
-/// has no type. Both ends can have the same number, each in its namespace. Then
-/// the kernel is asked, which takes longer.
+fn source_of(device: &Path) -> io::Result<Option<Source>> {
+    let Some(driver) = name_behind(&device.join("device/driver"))? else {
+        // Virtual devices have none. Unless the whole device went away.
+        std::fs::metadata(device)?;
+        return Ok(Some(Source::Virtual));
+    };
+    let bus = name_behind(&device.join("device/subsystem"))?;
+    Ok(match (driver.as_str(), bus.as_deref()) {
+        ("virtio_net", _) => Some(Source::Card),
+        ("vmxnet3", _) => Some(Source::Judging),
+        ("hv_netvsc", _) => None,
+        (_, Some(bus)) if HARDWARE.contains(&bus) => None,
+        _ => Some(Source::Virtual),
+    })
+}
+
+/// The last part of what the link at `path` points to.
+fn name_behind(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_link(path) {
+        Ok(target) => Ok(target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Most devices are told apart without asking the kernel, which takes longer: a
+/// veth points to another device, has none below it and has no type.
 fn is_veth(iface: &str) -> bool {
     let device = device(iface);
     let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
-    let peer = read("iflink");
-    let may_be = !peer.is_empty()
+    !matches!(read("iflink").trim(), "" | "0")
         && !device.join("tun_flags").exists()
         && !device.join("device").exists()
         && !read("uevent").contains("DEVTYPE=")
-        && below(iface).is_ok_and(|lower| lower.is_empty());
-    may_be && (peer != read("ifindex") || crate::link_index::is_veth(iface).unwrap_or(false))
+        && below(iface).is_ok_and(|lower| lower.is_empty())
+        && crate::link_index::is_veth(iface).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -216,6 +243,29 @@ mod tests {
         assert_eq!(open("wide", &["eth1"]), merging);
         assert_eq!(open("wide", &["wide"]), []);
         assert_eq!(open("eth1", &[]), []);
+    }
+
+    #[test]
+    fn a_card_is_judged_by_its_driver_and_an_unknown_one_by_its_bus() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("velstra-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let of = |driver: &str, bus: &str| {
+            let device = root.join(format!("{driver}-{bus}"));
+            std::fs::create_dir_all(device.join("device")).unwrap();
+            symlink(root.join(driver), device.join("device/driver")).unwrap();
+            symlink(root.join(bus), device.join("device/subsystem")).unwrap();
+            source_of(&device).unwrap()
+        };
+        assert_eq!(of("ixgbe", "pci"), None);
+        assert_eq!(of("hv_netvsc", "vmbus"), None);
+        assert_eq!(of("virtio_net", "virtio"), Some(Source::Card));
+        assert_eq!(of("vmxnet3", "pci"), Some(Source::Judging));
+        for (driver, bus) in [("vif", "xen"), ("ibmveth", "vio"), ("new", "new")] {
+            assert_eq!(of(driver, bus), Some(Source::Virtual), "{driver}");
+        }
+        assert!(source_of(&root.join("gone")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

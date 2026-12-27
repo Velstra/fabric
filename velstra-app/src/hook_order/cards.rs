@@ -21,7 +21,7 @@ use super::{Hooks, above, is_bond, linked, uppers};
 use crate::{
     firewall::{InterfaceLink, attach_to_card},
     link_index::{if_nametoindex, xdp_programs},
-    persist::{LinkRole, detach_pinned},
+    persist::{LinkRole, XdpModeName, detach_pinned, pinned_device},
     xdp_devices::{self, checksums::Source},
 };
 
@@ -135,6 +135,12 @@ impl Hooks<'_> {
         if source == Source::Virtual {
             return format!("{device} is a virtual device");
         }
+        if source == Source::Judging {
+            return format!(
+                "{device} leaves checksums open that it cannot judge, `ethtool -K {device} rx off` \
+                 ends that"
+            );
+        }
         if source == Source::Merging {
             return format!(
                 "{device} merges the datagrams it receives, turn rx-udp-gro-forwarding off there"
@@ -164,10 +170,12 @@ impl Hooks<'_> {
     }
 
     /// Make room for a hook on `iface`: the kernel wants no program on it, nor on
-    /// the members of a bond.
-    pub(super) fn uncover_for(&mut self, iface: &str) -> Result<()> {
+    /// the members of a bond for one in native mode. The bond may still have the
+    /// generic one of an earlier agent, which goes on relying on those below it.
+    pub(super) fn uncover_for(&mut self, iface: &str, modes: &[XdpMode]) -> Result<()> {
         let mut cards = BTreeSet::from([iface.to_owned()]);
-        if is_bond(iface) {
+        let is_native = modes.contains(&XdpMode::Driver) && !self.takes_over_generic(iface)?;
+        if is_native && is_bond(iface) {
             cards.extend(linked(iface, "lower_")?);
         }
         for card in cards {
@@ -176,6 +184,17 @@ impl Hooks<'_> {
             }
         }
         Ok(())
+    }
+
+    fn takes_over_generic(&self, iface: &str) -> Result<bool> {
+        let index = if_nametoindex(iface)?;
+        let pins = match self.persist {
+            Some(persist) => persist.xdp_pins(iface)?,
+            None => Vec::new(),
+        };
+        Ok(pins.iter().any(|(mode, pin)| {
+            matches!(mode, XdpModeName::Skb) && pinned_device(pin).is_ok_and(|on| on == index)
+        }))
     }
 
     fn cards_to_cover(&self) -> Result<BTreeSet<String>> {
@@ -237,6 +256,9 @@ impl Hooks<'_> {
     }
 
     fn try_to_cover(&mut self, card: &str, above: &[String]) -> Result<()> {
+        if let Some(reason) = crate::native_xdp::unfit(card) {
+            bail!("{reason}");
+        }
         if self.card_pin(card).is_none() {
             let there = xdp_programs(card)?;
             if there.native != 0 {
