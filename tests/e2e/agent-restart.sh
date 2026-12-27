@@ -148,6 +148,8 @@ killed_during_updates() {
   done
 }
 
+updates() { grep -c 'applied controller update' "$LAST_LOG"; }
+has_updated() { [ "$(updates)" -gt "$1" ]; }
 files() {
   section "agent restart — connections and automatic attachment"
   local guest octet
@@ -181,8 +183,12 @@ files() {
   # The interfaces change while the agent runs.
   ns_add late
   veth_pair node tap-late 192.168.105.10/24 late eth0 192.168.105.11/24
+  local updated
+  updated=$(updates)
   node_file "" $'[[interface]]\nname = "tap-late"\npolicy = 8'
-  sleep 4
+  # An agent that is killed during an update leaves its hooks closed.
+  wait_for 10 has_updated "$updated" || { bad "the agent gets the new file"; return; }
+  sleep 1
   hold "an automatically attached guest" 5 agent_again KILL 3 "${AUTO[@]}"
   local before
   before=$(size "$WORKDIR/stream")

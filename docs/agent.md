@@ -191,7 +191,7 @@ Only virtio cards, veths and taps are tested. The rest, hardware cards, their vi
 
 The log and the `hooks` query name each interface this limits, and the reason.
 
-Multihoming and ports behind a bridge of the host need an interface that delivers finished checksums. If that is a virtual one and you control every sender on it, say so with `velstra run --underlay-checksums finished`. The agent then unwraps for every port and does not check. If a sender leaves a checksum open all the same, the port that gets the packet can fail. The agent logs a warning at each start, and the `hooks` query has it too. The option does not cover `rx-udp-gro-forwarding`, because that happens on this host, whatever the sender does.
+Multihoming, and ports that are a VLAN, belong to a virtual machine or sit behind a bridge of the host, need an interface that delivers finished checksums. If that is a virtual one and you control every sender on it, say so with `velstra run --underlay-checksums finished`. The agent then unwraps for every port and does not check. If a sender leaves a checksum open all the same, the port that gets the packet can fail. The agent logs a warning at each start, and the `hooks` query has it too. The option does not cover `rx-udp-gro-forwarding`, because that happens on this host, whatever the sender does.
 
 ### While no agent runs
 
@@ -398,7 +398,7 @@ An agent that has received such a configuration refuses one without this informa
 
 ### Upgrade from 0.6
 
-**Before the upgrade, look at what tunnels arrive on.** On a veth, a tap or a Xen card, on a vmxnet3 card, and on a virtio card with the hook in generic mode, tunnel traffic now reaches veth ports only. Ports of virtual machines, multihoming and ports behind a bridge of the host get none there until you
+**Before the upgrade, look at what tunnels arrive on.** On a veth, a tap or a Xen card, on a vmxnet3 card, and on a virtio card with the hook in generic mode, tunnel traffic now reaches veth ports only. Ports of virtual machines, ports that are a VLAN, multihoming and ports behind a bridge of the host get none there until you
 
 - let the hook of a virtio card run in native mode (`--xdp-mode auto`), if the card can,
 - switch `rx-checksum` off on a vmxnet3 card, or

@@ -360,7 +360,7 @@ fn about(iface: &str, open: &Open, underlay: UnderlayChecksums, reasons: &str) -
     );
     if unwraps_all(open, UnderlayChecksums::Finished) {
         text.push_str(
-            ". Multihoming and ports behind a bridge need them. If every sender on this underlay \
+            ". Multihoming and ports that are no veth need them. If every sender on this underlay \
              finishes its checksums, say so with `--underlay-checksums finished`",
         );
     }

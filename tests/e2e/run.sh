@@ -912,7 +912,8 @@ bond_underlay() {
 scenario_overlay_vlan_port() {
   section "A VLAN as a tenant's port"
   overlay_vlan_topology veth
-  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  # The tunnel arrives on a veth, and a VLAN is none.
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 --underlay-checksums finished || return
   # What a tenant sends tells the host which port it is behind.
   nse ovv ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
   nse ovl ping -c1 -W1 192.168.100.2 >/dev/null 2>&1
@@ -1017,7 +1018,8 @@ scenario_overlay_vlan_bond() {
 	policy = 8
 	EOF
   assert_cmd "the bond carries traffic before the agent starts" -- ping_answered ovu 10.20.0.1
-  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 || return
+  # The links of this bond are veths.
+  overlay_vlan_agent skb --iface trunk0 --iface trunk0.20 --underlay-checksums finished || return
   assert_cmd "the agent knows of no frames that get lost" -- undelivered none
   assert_cmd "from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
   snap="$(snapshot "$LAST_LOG")"
