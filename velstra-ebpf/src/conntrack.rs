@@ -547,7 +547,7 @@ pub(super) fn ct_is_answer(key: &FirewallKey, control: u8) -> bool {
     };
     unsafe {
         (*scratch).key = *key;
-        copy_entry(scratch) == Copied::Whole
+        copy_entry(scratch, false) == Copied::Whole
             && (*scratch)
                 .state
                 .is_answer(key.proto, control, bpf_ktime_get_ns(), timeouts())
@@ -606,15 +606,19 @@ const COPY_TRIES: u32 = 3;
 /// it is taken before the write, and both directions are written with the same one.
 ///
 /// A lookup can also miss an entry that is just being replaced, and a new one
-/// would say that this packet opened the connection. So it is missing only if no
-/// try has found it.
+/// would say that this packet opened the connection. So who writes one afterwards
+/// passes `insist`: then it is missing only if no try has found it. Who only reads
+/// does not, as most packets that leave through NAT have no entry here.
 #[inline(always)]
-unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
+unsafe fn copy_entry(scratch: *mut Scratch, insist: bool) -> Copied {
     let mut copied = Copied::Missing;
     for _ in 0..COPY_TRIES {
         unsafe {
             let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
-                continue;
+                if insist {
+                    continue;
+                }
+                return copied;
             };
             // Keep this fixed-size map-to-scratch copy as scalar stores. The
             // aggregate assignment becomes an overlap-checking byte loop with
@@ -672,7 +676,7 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let copied = copy_entry(scratch);
+        let copied = copy_entry(scratch, true);
         if copied == Copied::Mixed {
             // Another CPU keeps writing this connection: leave it what it wrote.
             return StatePublication::NoChange;
