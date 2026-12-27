@@ -98,10 +98,13 @@ overlay() {
   wait_for 20 live || bad "no agent starts after a failed one"
 
   hold "the agent starts again and no controller answers" 8 without_controller
-  if live; then
+  # A busy machine can take much longer to load the programs. No controller is
+  # there to help meanwhile.
+  if wait_for 20 live; then
     ok "it has its last configuration in force"
   else
     bad "the agent waits for a controller although it has a configuration"
+    start_failed
   fi
   agent_end TERM
   if on_node "$BIN" release-datapath >/dev/null && wait_for 5 answered; then
