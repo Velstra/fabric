@@ -1858,16 +1858,29 @@ scenario_srv6_roundtrip() {
 	vni = 10000
 	behavior = "end.dt2u"
 	EOF
+  # Without the option, B does not unwrap for its own stack what comes over a veth.
+  agent_start s6b -- --iface under0 --config "$WORKDIR/srv6-b.toml" || { bad "agent B start"; return; }
+  local logb="$LAST_LOG" pidb="$LAST_PID"
+  agent_start s6a -- --iface tap0 --iface uplink0 --config "$WORKDIR/srv6-a.toml" \
+    || { bad "agent A start"; kill -TERM "$pidb" 2>/dev/null; return; }
+  nse s6ac ip neigh replace 192.168.100.2 lladdr "$peer_mac" dev tap0c
+  nse s6ac ping -c3 -W1 192.168.100.2 >/dev/null 2>&1 || true
+  settle
+  assert_ge "$logb" overlay_drop_checksum 1 "a checksum that may be open: host B drops the frame"
+  assert_zero "$logb" srv6_decap "and does not unwrap it"
+  agent_stop
+  LAST_PID="$pidb"
+  agent_stop
+
   # Host B hands the frame to its own stack, over a veth.
   agent_start s6b -- --iface under0 --underlay-checksums finished --config "$WORKDIR/srv6-b.toml" \
     || { bad "agent B start"; return; }
-  local logb="$LAST_LOG" pidb="$LAST_PID"
+  logb="$LAST_LOG" pidb="$LAST_PID"
   agent_start s6a -- --iface tap0 --iface uplink0 --config "$WORKDIR/srv6-a.toml" \
     || { bad "agent A start"; kill -TERM "$pidb" 2>/dev/null; return; }
   local loga="$LAST_LOG"
   # Tenant emits an IP frame addressed to peer_mac at L2 (no ARP), which A encaps
   # toward the SID and B (owning the SID) decaps.
-  nse s6ac ip neigh replace 192.168.100.2 lladdr "$peer_mac" dev tap0c
   nse s6ac ping -c3 -W1 192.168.100.2 >/dev/null 2>&1 || true
   settle
   assert_ge "$loga" srv6_encap 1 "host A encapsulated the tenant frame (End.DT2U)"
