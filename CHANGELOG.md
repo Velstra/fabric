@@ -226,6 +226,9 @@
 - **Who opened a connection stays true when several CPUs handle it at once.** With
   traffic in both directions the agent could confuse the end that opened a
   connection with the one that answers.
+- **A reload that puts an address on a blocklist keeps the record of who opened
+  its connections.** Under `blocklist_ingress_only` a listed address may answer,
+  not go on with what it opened, also after the reload that lists it.
 - **The state that a port forward or service stores for the zone of its target
   admits the answers only.** The rules of that zone decide about everything else.
 - **The hooks of a VLAN persist across an agent restart.** With
