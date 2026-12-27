@@ -100,6 +100,8 @@
   the UDP port that the host's tunnels use as well. The agent takes tunnel packets
   from the underlay only. An interface with a `vni` or `guest = true` is none, see
   [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- **An underlay with a policy is on no segment** unless the configuration gives it a
+  `vni`. It used to be on the one with the number of the policy.
 - **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
   a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port

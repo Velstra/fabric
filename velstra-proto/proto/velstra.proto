@@ -885,8 +885,8 @@ message Policy {
 message InterfaceAssignment {
   string name = 1;
   uint32 policy = 2;
-  // Overlay VNI. Absent ⇒ defaults to `policy`; present (incl. 0) is used
-  // verbatim (0 = local-only, never tunneled). `optional` so "unset" and
+  // Overlay VNI. Absent ⇒ defaults to `policy`, or to 0 on an interface that
+  // tunnel packets leave by; present (incl. 0) is used verbatim (0 = local-only, never tunneled). `optional` so "unset" and
   // "explicitly 0" stay distinct across the wire.
   optional uint32 vni = 3;
 

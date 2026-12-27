@@ -777,7 +777,8 @@ pub struct InterfaceFile {
     /// **Decoupled from `policy`**: many ports can share one ruleset on
     /// different segments, or one segment can host ports with different rules
     /// (security groups). Omitted ⇒ defaults to `policy` (the convenient
-    /// single-tenant case); `0` ⇒ the interface is local-only (never tunneled).
+    /// single-tenant case), or to `0` on an interface that `underlay_iface` or
+    /// an `out_iface` names; `0` ⇒ the interface is local-only (never tunneled).
     #[serde(default)]
     pub vni: Option<u32>,
     /// Clamp the TCP MSS a departing SYN advertises to at most this, in bytes.
@@ -1905,6 +1906,26 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// The interfaces that tunnel packets leave by, and so arrive on.
+    pub fn tunnel_interfaces(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        if let Some(overlay) = &self.overlay {
+            names.insert(overlay.underlay_iface.clone());
+            names.extend(self.tunnels.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.mac_routes.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.irb_routes.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.flood_vteps.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.mac_aliases.iter().map(|to| to.out_iface.clone()));
+        }
+        if let Some(srv6) = &self.srv6 {
+            names.insert(srv6.underlay_iface.clone());
+            names.extend(self.srv6_routes.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.srv6_floods.iter().map(|to| to.out_iface.clone()));
+            names.extend(self.srv6_irb_routes.iter().map(|to| to.out_iface.clone()));
+        }
+        names
+    }
+
     /// Refuse configurations that cannot be represented by the shared firewall
     /// maps, before a live update removes or replaces any existing rules.
     pub fn validate_firewall_capacity(&self) -> Result<()> {
@@ -3086,7 +3107,7 @@ impl FileConfig {
             None => None,
         };
 
-        let config = RuntimeConfig {
+        let mut config = RuntimeConfig {
             virtual_addresses: resolve_virtual_addresses(&self.virtual_addresses)?,
             conntrack: self.conntrack.resolve()?,
             fail_closed: self.fail_closed,
@@ -3140,6 +3161,14 @@ impl FileConfig {
             srv6_irb_routes,
             spb,
         };
+        // The default is for the ports of tenants. An underlay that has a policy is
+        // on no segment, unless the file says so.
+        let underlays = config.tunnel_interfaces();
+        for (port, stated) in config.interfaces.iter_mut().zip(&self.interfaces) {
+            if stated.vni.is_none() && underlays.contains(&port.name) {
+                port.vni = 0;
+            }
+        }
         config.validate_firewall_capacity()?;
         Ok(config)
     }
@@ -4833,6 +4862,61 @@ mod tests {
         // tapB: VNI defaults to the policy id.
         assert_eq!(cfg.interfaces[1].policy, 7);
         assert_eq!(cfg.interfaces[1].vni, 7);
+    }
+
+    /// A policy on the underlay does not put it on a segment: what a segment sends
+    /// is a tenant's, and no tunnel packet.
+    #[test]
+    fn the_interfaces_of_the_tunnels_are_on_no_segment_unless_they_say_so() {
+        let vnis = |text: &str| -> Vec<(String, u32)> {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let config = file.resolve().unwrap();
+            (config.interfaces.iter())
+                .map(|port| (port.name.clone(), port.vni))
+                .collect()
+        };
+        let ports = r#"
+            [[policy]]
+            id = 7
+            default_action = "drop"
+            [[interface]]
+            name = "eth0"
+            policy = 7
+            [[interface]]
+            name = "eth1"
+            policy = 7
+            [[interface]]
+            name = "tap0"
+            policy = 7
+        "#;
+        let overlay = r#"
+            [overlay]
+            local_vtep = "10.0.0.1"
+            underlay_iface = "eth0"
+            [[tunnel]]
+            vni = 7
+            inner_dst = "192.168.100.2"
+            remote_vtep = "10.0.0.2"
+            via_mac = "02:00:00:00:00:02"
+            out_iface = "eth1"
+        "#;
+        let srv6 = r#"
+            [srv6]
+            local_src = "fc00:0:1::1"
+            underlay_iface = "eth0"
+        "#;
+        let expect = |eth0, eth1, tap0| {
+            vec![
+                ("eth0".to_string(), eth0),
+                ("eth1".to_string(), eth1),
+                ("tap0".to_string(), tap0),
+            ]
+        };
+        assert_eq!(vnis(&format!("{overlay}{ports}")), expect(0, 0, 7));
+        assert_eq!(vnis(&format!("{srv6}{ports}")), expect(0, 7, 7));
+        assert_eq!(vnis(ports), expect(7, 7, 7), "no tunnels, no underlay");
+        let stated = ports.replacen("policy = 7", "policy = 7\nvni = 5000", 1);
+        assert_eq!(vnis(&format!("{overlay}{stated}")), expect(5000, 0, 7));
     }
 
     #[test]

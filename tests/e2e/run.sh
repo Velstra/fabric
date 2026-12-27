@@ -919,6 +919,13 @@ tenant_ingress() { # vxlan|geneve|srv6
 	name = "plain0"
 	policy = 0
 	guest = true
+	[[policy]]
+	id = 9
+	name = "underlay"
+	default_action = "pass"
+	[[interface]]
+	name = "uplink0"
+	policy = 9
 	EOF
   agent_start tih -- --iface tap0 --iface uplink0 --iface seg0 --iface bound0 --iface plain0 \
     --config "$WORKDIR/tenant.toml" || { bad "agent start"; return; }
@@ -977,7 +984,7 @@ tenant_ingress() { # vxlan|geneve|srv6
   agent_stop
 
   # An underlay with a guest behind it is a tenant's port as well.
-  printf '[[interface]]\nname = "uplink0"\npolicy = 0\nguest = true\n' >>"$WORKDIR/tenant.toml"
+  sed -i 's/^policy = 9$/&\nguest = true/' "$WORKDIR/tenant.toml"
   agent_start tih -- --iface tap0 --iface uplink0 --config "$WORKDIR/tenant.toml" \
     || { bad "agent start"; return; }
   assert_cmd "the log says why nothing is unwrapped on an underlay with a guest" -- \

@@ -1423,7 +1423,7 @@ impl Firewall {
             persist: persist.as_ref(),
             mode,
             configured: configured_interfaces(cfg, ifaces),
-            tunnels: tunnel_interfaces(cfg),
+            tunnels: cfg.tunnel_interfaces(),
             guests: guest_interfaces(cfg),
         };
         for iface in &in_order {
@@ -2244,7 +2244,7 @@ impl Firewall {
             persist: self.persist.as_ref(),
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
-            tunnels: tunnel_interfaces(&self.applied),
+            tunnels: self.applied.tunnel_interfaces(),
             guests: guest_interfaces(&self.applied),
         }
     }
@@ -7436,26 +7436,6 @@ fn guest_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
         .filter(|port| port.vni != 0 || port.guest & PORT_GUEST != 0)
         .map(|port| port.name.clone())
         .collect()
-}
-
-/// The interfaces that tunnel packets leave by, and so arrive on.
-fn tunnel_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    if let Some(overlay) = &cfg.overlay {
-        names.insert(overlay.underlay_iface.clone());
-        names.extend(cfg.tunnels.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.mac_routes.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.irb_routes.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.flood_vteps.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.mac_aliases.iter().map(|to| to.out_iface.clone()));
-    }
-    if let Some(srv6) = &cfg.srv6 {
-        names.insert(srv6.underlay_iface.clone());
-        names.extend(cfg.srv6_routes.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.srv6_floods.iter().map(|to| to.out_iface.clone()));
-        names.extend(cfg.srv6_irb_routes.iter().map(|to| to.out_iface.clone()));
-    }
-    names
 }
 
 /// The interfaces the XDP hook belongs on.
