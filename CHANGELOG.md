@@ -96,6 +96,12 @@
 
 ### Fixed
 
+- **Guests can run VXLAN or Geneve tunnels of their own** inside their segment, on
+  the UDP port that the host's tunnels use as well. The agent takes tunnel packets
+  from the underlay only. An interface with a `vni` or `guest = true` is none, see
+  [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
+  a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port
   that is a veth. A virtual network card can leave the checksum open, and it
   cannot be filled in once the outer headers are gone. For a tunnel over a bond

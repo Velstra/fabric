@@ -836,6 +836,175 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
   done
 }
 
+# A tenant can have the address of another node, or claim it. A frame it sends in a
+# tunnel must not get into a segment, whatever its outer addresses say: neither from
+# a port on a segment nor from a guest's port without one. A tunnel between guests of
+# one segment is ordinary UDP all the same, on the port of the host's own tunnels too.
+scenario_overlay_tenant_ingress() {
+  local kind
+  ns_add tih # host (VTEP)
+  ns_add tiv # the tenant VM that must get none of it
+  ns_add tiu # the other node
+  ns_add tis # another VM on the segment
+  ns_add tib # a VM on another one, with the other node's address
+  ns_add tip # a guest without a segment
+  veth_pair tih tap0 - tiv tap0c 192.168.100.1/24
+  veth_pair tih uplink0 10.20.0.1/24 tiu under0 10.20.0.2/24
+  veth_pair tih seg0 - tis seg0c 192.168.100.3/24
+  veth_pair tih bound0 - tib bound0c 10.20.0.2/24
+  veth_pair tih plain0 10.9.0.1/24 tip plain0c 10.9.0.2/24
+  add6 tih uplink0 fc00:0:1::1/64
+  add6 tiu under0 fc00:0:1::2/64
+  nse tiu ip addr add 10.20.0.66/24 dev under0
+  # Without these the host itself would drop what must not get through.
+  nse tih sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 \
+    net.ipv4.conf.plain0.rp_filter=0 net.ipv4.conf.seg0.rp_filter=0
+  nse tih ip neigh replace 10.20.0.66 lladdr "$(nse tiu cat /sys/class/net/under0/address)" dev uplink0
+  for kind in vxlan geneve srv6; do
+    section "Tunnel frames that a tenant sends: $kind"
+    tenant_ingress "$kind"
+  done
+}
+
+tenant_ingress() { # vxlan|geneve|srv6
+  local kind=$1 vmac umac hmac peer_mac="02:00:00:00:0b:02" ns dev name before us=10.20.0.1 them=10.20.0.2
+  vmac="$(nse tiv cat /sys/class/net/tap0c/address)"
+  umac="$(nse tiu cat /sys/class/net/under0/address)"
+  if [ "$kind" = srv6 ]; then
+    us="fc00:0:2:1388::" them="fc00:0:1::2"
+    cat >"$WORKDIR/tenant.toml" <<-EOF
+	default_action = "pass"
+	[srv6]
+	local_src = "fc00:0:1::1"
+	underlay_iface = "uplink0"
+	peers = ["$them"]
+	[[srv6_local_sid]]
+	sid = "$us"
+	vni = 5000
+	behavior = "end.dt2u"
+	EOF
+  else
+    cat >"$WORKDIR/tenant.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "$us"
+	underlay_iface = "uplink0"
+	encap = "$kind"
+	[[mac_route]]
+	vni = 5000
+	mac = "$peer_mac"
+	remote_vtep = "$them"
+	via_mac = "$umac"
+	out_iface = "uplink0"
+	EOF
+  fi
+  cat >>"$WORKDIR/tenant.toml" <<-EOF
+	[[interface]]
+	name = "tap0"
+	policy = 0
+	vni = 5000
+	bind_mac = "$vmac"
+	[[interface]]
+	name = "seg0"
+	policy = 0
+	vni = 5000
+	[[interface]]
+	name = "bound0"
+	policy = 0
+	vni = 6000
+	guest = true
+	bind_addresses = ["10.20.0.2", "fc00:0:1::2"]
+	[[interface]]
+	name = "plain0"
+	policy = 0
+	guest = true
+	EOF
+  agent_start tih -- --iface tap0 --iface uplink0 --iface seg0 --iface bound0 --iface plain0 \
+    --config "$WORKDIR/tenant.toml" || { bad "agent start"; return; }
+
+  hear tiv tap0c
+  while read -r name ns dev hook; do
+    hmac="$(nse tih cat "/sys/class/net/$hook/address")"
+    nse "$ns" python3 -B tunnel-probe.py wrap "$kind" "$dev" "$hmac" "$them" "$us" 5000 "$vmac" "$name"
+  done <<-EOF
+	underlay tiu under0 uplink0
+	segment tis seg0c seg0
+	bound tib bound0c bound0
+	plain tip plain0c plain0
+	EOF
+  heard
+  assert_heard "from the other node: it arrives" yes underlay
+  assert_heard "from a port on the same segment: it does not" no segment
+  assert_heard "from a port that holds a guest to this very address: it does not" no bound
+  assert_heard "from a guest without a segment: it does not" no plain
+  settle
+  if [ "$kind" = srv6 ]; then
+    assert_ge "$LAST_LOG" srv6_decap 1 "one was unwrapped"
+    agent_stop
+    return
+  fi
+  assert_ge "$LAST_LOG" overlay_drop_untrusted 3 "the three are counted"
+
+  # VNI 77 is none of the host's, so it cannot unwrap these.
+  hear tiv tap0c
+  nse tis python3 -B tunnel-probe.py wrap "$kind" seg0c "$vmac" 192.168.100.3 192.168.100.1 77 "$vmac" own-local
+  heard
+  assert_heard "a tunnel between two guests on this host works" yes own-local
+  local far=far0
+  nse tiu ip link add "$far" address "$peer_mac" type "$kind" id 5000 remote 10.20.0.1 \
+    dstport "$([ "$kind" = vxlan ] && echo 4789 || echo 6081)" $([ "$kind" = vxlan ] && echo dev under0)
+  nse tiu ip link set "$far" up
+  _no_offload tiu "$far"
+  hear tiu "$far"
+  nse tis python3 -B tunnel-probe.py wrap "$kind" seg0c "$peer_mac" 192.168.100.3 192.168.100.2 77 "$vmac" own-remote
+  heard
+  assert_heard "and one to a guest on the other node" yes own-remote
+  nse tiu ip link del "$far"
+
+  # The host would route these to a third node, which may trust that address.
+  before="$(snapshot "$LAST_LOG")"
+  hear tiu under0
+  for name in seg0:tis plain0:tip; do
+    hmac="$(nse tih cat "/sys/class/net/${name%:*}/address")"
+    nse "${name#*:}" python3 -B tunnel-probe.py wrap "$kind" "${name%:*}c" "$hmac" 10.20.0.3 10.20.0.66 77 "$vmac" "${name%:*}"
+  done
+  heard
+  assert_heard "from a port on a segment none is routed to another node" no seg0
+  assert_heard "from a guest without one neither" no plain0
+  settle
+  assert_rose "$LAST_LOG" "$before" overlay_drop_untrusted 2 "both are counted"
+  agent_stop
+
+  # An underlay with a guest behind it is a tenant's port as well.
+  printf '[[interface]]\nname = "uplink0"\npolicy = 0\nguest = true\n' >>"$WORKDIR/tenant.toml"
+  agent_start tih -- --iface tap0 --iface uplink0 --config "$WORKDIR/tenant.toml" \
+    || { bad "agent start"; return; }
+  assert_cmd "the log says why nothing is unwrapped on an underlay with a guest" -- \
+    grep -q 'arrive on uplink0 are not unwrapped' "$LAST_LOG"
+  agent_stop
+}
+
+# Listen on an interface until `heard`, which leaves the names in SEEN.
+hear() { # ns dev
+  ip netns exec "$1" python3 -B tunnel-probe.py listen "$2" >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
+  LISTENER=$!
+  local _
+  for _ in $(seq 100); do grep -q ready "$WORKDIR/seen.err" && break; sleep 0.05; done
+}
+
+heard() {
+  sleep 1
+  kill -TERM "$LISTENER"
+  wait "$LISTENER"
+  SEEN=" $(cat "$WORKDIR/seen") "
+}
+
+assert_heard() { # label yes|no name
+  local is=no
+  case "$SEEN" in *" $3 "*) is=yes ;; esac
+  if [ "$is" = "$2" ]; then ok "$1"; else bad "$1 (heard:$SEEN)"; fi
+}
+
 # A VLAN as a tenant's port. Unlike a veth or a card it has no transmit function
 # for XDP, so the kernel refuses a redirect to it from a native program.
 # Sets up the hosts and tenants, and the configuration vlan.toml.
@@ -2615,7 +2784,7 @@ socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_checksums overlay_port_rules overlay_vlan_port overlay_vlan_bond block_without_room
+  overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer both_ways source_validation
 )

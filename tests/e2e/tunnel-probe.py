@@ -3,6 +3,9 @@
 
     tunnel-probe.py send DEV SMAC DMAC NAME,NAME   on the far side of the tunnel
     tunnel-probe.py listen DEV                     prints the names that arrive until SIGTERM
+    tunnel-probe.py wrap KIND DEV DMAC SRC DST VNI INNER_DMAC NAME
+                                                   for `overlay_tenant_ingress`: a frame in a
+                                                   tunnel of KIND vxlan, geneve or srv6
 """
 import re
 import signal
@@ -37,9 +40,9 @@ def udp(payload, sport=7001, dport=7000):
     return struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
 
 
-def ipv4(body):
+def ipv4(body, src=S4, dst=D4):
     head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 64, 17, 0)
-    head += socket.inet_aton(S4) + socket.inet_aton(D4)
+    head += socket.inet_aton(src) + socket.inet_aton(dst)
     return head[:10] + struct.pack("!H", csum(head)) + head[12:] + body
 
 
@@ -55,6 +58,19 @@ def too_big(mark, sport):
     pseudo = socket.inet_pton(socket.AF_INET6, S6) + socket.inet_pton(socket.AF_INET6, D6)
     pseudo += struct.pack("!II", len(body), 58)
     return ipv6(S6, D6, 58, body[:2] + struct.pack("!H", csum(pseudo + body)) + body[4:])
+
+
+def wrapped(kind, dmac, src, dst, vni, inner_dmac, name):
+    """What another node sends, with the frame `name` for `inner_dmac` in it."""
+    outer = bytes.fromhex(dmac.replace(":", "")) + bytes.fromhex("020000000b03")
+    mark = b"<" + name.encode() + b">"
+    inner = bytes.fromhex(inner_dmac.replace(":", "")) + bytes.fromhex("020000000b02")
+    inner += b"\x08\x00" + ipv4(udp(mark))
+    if kind == "srv6":
+        return outer + b"\x86\xdd" + ipv6(src, dst, 143, inner)
+    first, dport = (0x08000000, 4789) if kind == "vxlan" else (0x6558, 6081)
+    body = udp(struct.pack("!II", first, int(vni) << 8) + inner, 40000, dport)
+    return outer + b"\x08\x00" + ipv4(body, src, dst)
 
 
 def frame(name, smac, dmac):
@@ -76,7 +92,10 @@ def frame(name, smac, dmac):
 
 def main():
     raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-    raw.bind((sys.argv[2], 0))
+    raw.bind((sys.argv[3 if sys.argv[1] == "wrap" else 2], 0))
+    if sys.argv[1] == "wrap":
+        raw.send(wrapped(sys.argv[2], *sys.argv[4:]))
+        return
     if sys.argv[1] == "send":
         for name in sys.argv[5].split(","):
             raw.send(frame(name, sys.argv[3], sys.argv[4]))

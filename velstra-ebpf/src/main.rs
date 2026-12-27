@@ -79,6 +79,7 @@ mod pmtu;
 mod reject_v6;
 mod segment;
 mod telemetry;
+mod tenant;
 use aya_log_ebpf::info;
 use conntrack::{
     ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_dhcp_answer, ct_is_answer,
@@ -4272,16 +4273,24 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
     // A UDP datagram addressed to our tunnel port is one of our own
     // encapsulated frames. Strip the outer headers and let the kernel deliver
     // the inner frame (e.g. to a local tenant tap via the host bridge).
+    //
+    // Not if a tenant sends it. To us it may not send any, and one to somebody
+    // else is ordinary UDP inside its segment (see `tenant`).
     let ocfg = overlay_config();
-    if proto == ip_proto::UDP && is_overlay_dport(&ocfg, dst_port) {
+    if proto == ip_proto::UDP
+        && is_overlay_dport(&ocfg, dst_port)
+        && (dst_addr == ocfg.local_vtep_ip || !tenant::is_port(ingress::ifindex()))
+    {
         // C2: authenticate the tunnel BEFORE stripping any header. Decap only a
         // datagram that is (a) actually addressed to our own VTEP and (b) sourced
-        // from a known peer VTEP. Without this, a tenant VM on a tap or any host
+        // from a known peer VTEP, and (c) not sent by a tenant, who may have or
+        // claim that address. Without this, a tenant VM on a tap or any host
         // on the underlay could forge an encapsulated frame under an arbitrary
         // VNI and have the kernel bridge inject its inner frame past the firewall
         // — a full multi-tenant + firewall bypass.
         let from_known_vtep = unsafe { VTEP_PEERS.get(&src_addr) }.is_some();
-        if dst_addr != ocfg.local_vtep_ip || !from_known_vtep {
+        if dst_addr != ocfg.local_vtep_ip || !from_known_vtep || tenant::is_port(ingress::ifindex())
+        {
             bump(Counter::OverlayDropUntrusted);
             return Ok(xdp_action::XDP_DROP);
         }
@@ -5144,7 +5153,11 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
     // Phase 4: overlay encapsulation (SRv6, then VXLAN/Geneve), out of line —
     // see `encap_phase`.
     match encap_phase(ctx, s, ttl, ip_checksum) {
-        ENCAP_MISS => {}
+        ENCAP_MISS if tenant::may_leave_segment() => {}
+        ENCAP_MISS => {
+            bump(Counter::OverlayDropUntrusted);
+            return Ok(xdp_action::XDP_DROP);
+        }
         ENCAP_MALFORMED => return Err(()),
         refused if refused & ENCAP_TOO_BIG_MASK == ENCAP_TOO_BIG => {
             return Ok(pmtu::frag_needed(ctx, refused as u16));
@@ -6474,12 +6487,11 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
         return Ok(None);
     }
     // Only decapsulate on a non-tenant (underlay) ingress port: a tenant tap
-    // (`vni != 0`) must never be able to forge a packet addressed to one of our
+    // must never be able to forge a packet addressed to one of our
     // SIDs and have its inner frame injected past tenant isolation. (Trusted-source
     // auth against `SRV6_PEERS` — the C2 analogue of `VTEP_PEERS` — is enforced
     // below, once the packet is confirmed to be a decap candidate.)
-    let ifindex = ingress::ifindex();
-    if unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0) != 0 {
+    if tenant::is_port(ingress::ifindex()) {
         return Ok(None);
     }
     // The 16-byte outer IPv6 destination is already contiguous in `hdr` at offset

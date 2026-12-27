@@ -289,7 +289,9 @@ pub enum Counter {
     /// Actively rejected — a TCP RST or ICMP unreachable was sent (Phase 3).
     Rejected = 24,
     /// A tunnel packet was dropped before decap because it was not addressed to
-    /// our VTEP or not sourced from a known peer VTEP (overlay decap auth, C2).
+    /// our VTEP, not sourced from a known peer VTEP (overlay decap auth, C2), or
+    /// sent by a tenant. Also a tenant's packet to the port of the tunnels that
+    /// is for nobody in its segment.
     OverlayDropUntrusted = 25,
     /// Answered locally from the ND table (overlay IPv6 Neighbor-Discovery
     /// suppression, B3 — the IPv6 mirror of [`Counter::ArpSuppressed`]).

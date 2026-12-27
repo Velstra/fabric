@@ -195,6 +195,12 @@ Multihoming, and ports that are a VLAN, belong to a virtual machine or sit behin
 
 With persistence, a hook that a previous agent left goes on by what that agent was told. If you take the option away, it ends for each hook when the new agent has taken it over, not while that agent cannot start or has no configuration.
 
+### Tunnels and the ports of tenants
+
+The agent unwraps VXLAN, Geneve and SRv6 packets from the underlay only. An interface with a `vni` or with `guest = true` is the port of a tenant, and nothing that arrives there is unwrapped, whatever its outer addresses are. An underlay therefore needs an interface without either. A VLAN on the same card is one. If `underlay_iface` or an `out_iface` is the port of a tenant itself, the log and the `hooks` query say so.
+
+Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. The second means that a guest without a `vni` cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
+
 ### While no agent runs
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.
@@ -407,6 +413,8 @@ An agent that has received such a configuration refuses one without this informa
 - set `--underlay-checksums finished`, if you control every sender. See [Tunnels over virtual network cards](#tunnels-over-virtual-network-cards).
 
 Pods are not affected, because their ports are veths.
+
+**An interface that is an underlay and the port of a tenant at once** (`underlay_iface` or `out_iface` names it, and it has a `vni` or `guest = true`) no longer unwraps tunnel packets. Put one of the two on a VLAN. See [Tunnels and the ports of tenants](#tunnels-and-the-ports-of-tenants).
 
 1. Replace the controllers one after the other, first those that do not lead. After each one, wait until its `admin list` shows the nodes and a leader.
 2. When all of them are replaced, check that `admin list` shows an ID for the cluster.

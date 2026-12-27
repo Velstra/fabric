@@ -106,6 +106,10 @@ impl Hooks<'_> {
     fn warn_about_tunnels(&mut self) {
         let mut warnings = BTreeMap::new();
         for iface in (self.tunnels.iter()).filter(|iface| self.links.contains_key(*iface)) {
+            if self.guests.contains(iface) {
+                warnings.insert(iface.clone(), of_a_tenant(iface));
+                continue;
+            }
             let open = match xdp_devices::lock(self.devices).open_checksums(iface) {
                 Ok(open) if open.is_empty() => continue,
                 Ok(open) => open,
@@ -346,6 +350,14 @@ impl Hooks<'_> {
             warn!("{error:#}");
         }
     }
+}
+
+fn of_a_tenant(iface: &str) -> String {
+    format!(
+        "tunnel packets that arrive on {iface} are not unwrapped, because the configuration gives \
+         it a `vni` or a guest. Tunnels need an interface without either, for example a VLAN on \
+         the same card"
+    )
 }
 
 /// What it means that packets from a tunnel over `iface` may lack a checksum.
