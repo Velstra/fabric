@@ -467,6 +467,7 @@ impl Firewall {
             rename(links, &names, InterfaceLink::follow);
         }
         rename(&mut self.config_attached, &names, |_, _| {});
+        crate::xdp_devices::lock(&self.xdp_devices).rename(&names);
         for (name, _) in &mut self.attached {
             if let Some(now) = names.get(name) {
                 name.clone_from(now);
@@ -526,7 +527,7 @@ impl Firewall {
 }
 
 /// Move the entries of `map` whose name has changed. Two may have swapped.
-fn rename<T>(
+pub(crate) fn rename<T>(
     map: &mut BTreeMap<String, T>,
     names: &HashMap<String, String>,
     follow: impl Fn(&mut T, &str),

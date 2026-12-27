@@ -55,6 +55,7 @@ use crate::{
 };
 
 mod closed;
+pub(crate) use closed::rename;
 mod recheck;
 mod segment;
 
@@ -669,7 +670,7 @@ impl HookKind {
 /// that is what retiring a hook means — but only while the agent is settled
 /// (see [`crate::persist::Persist::settle`]): one that ends, or whose start
 /// fails, leaves the last policy enforcing.
-struct InterfaceLink<L> {
+pub(crate) struct InterfaceLink<L> {
     ifindex: u32,
     /// The kernel ID of the link; a netlink filter has none.
     id: Option<u32>,
@@ -775,7 +776,7 @@ impl<L> InterfaceLink<L> {
         }
     }
 
-    fn is_current(&self, iface: &str) -> bool {
+    pub(crate) fn is_current(&self, iface: &str) -> bool {
         match if_nametoindex(iface) {
             Ok(index) => index == self.ifindex && self.holds_its_device(),
             Err(error)
@@ -853,6 +854,9 @@ pub struct Firewall {
     /// bidirectional NAT work: requests ingress one NIC, replies another.
     pub attached: Vec<(String, XdpMode)>,
     xdp_links: BTreeMap<String, InterfaceLink<XdpLink>>,
+    /// Which device the program runs on for which interface.
+    xdp_devices: crate::xdp_devices::Shared,
+    hook_order: crate::hook_order::HookOrder,
     primary: Vec<String>,
     attach_mode: AttachMode,
     guests: GuestPorts,
@@ -1357,6 +1361,8 @@ impl Firewall {
             Some(persist) => inherited_interfaces(&ebpf, cfg, persist)?,
             None => Vec::new(),
         };
+        let xdp_devices = crate::xdp_devices::XdpDevices::open(&ebpf)?;
+        crate::xdp_devices::follow(&xdp_devices)?;
         let program: &mut Xdp = ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
@@ -1368,31 +1374,40 @@ impl Firewall {
         let (mut closed_ingress, mut closed_egress) = held_guard.take_closed();
         let mut attached = Vec::with_capacity(present.len());
         let mut xdp_links = BTreeMap::new();
-        for iface in &present {
-            if xdp_links.contains_key(iface) {
-                continue;
+        let mut hook_order = crate::hook_order::HookOrder::default();
+        // What is pinned is taken over in place, in any order.
+        let mut in_order = present.clone();
+        crate::hook_order::sort(&mut in_order, |name| name);
+        in_order.sort_by_key(|name| {
+            !persist
+                .as_ref()
+                .is_some_and(|p| p.xdp_pins(name).is_ok_and(|pins| !pins.is_empty()))
+        });
+        let mut hooks = crate::hook_order::Hooks {
+            ebpf: &mut ebpf,
+            links: &mut xdp_links,
+            attached: &mut attached,
+            closed: &mut closed_ingress,
+            order: &mut hook_order,
+            devices: &xdp_devices,
+            numbers: &mut numbers,
+            persist: persist.as_ref(),
+            mode,
+            configured: configured_interfaces(cfg, ifaces),
+        };
+        for iface in &in_order {
+            if !hooks.links.contains_key(iface) {
+                hooks.attach(iface)?;
             }
-            let held = closed_ingress.remove(iface);
-            let numbers = Some(&mut numbers);
-            let (chosen, link) =
-                attach_with_fallback(program, iface, mode, persist.as_ref(), held, numbers)?;
-            xdp_links.insert(iface.clone(), link);
-            attached.push((iface.clone(), chosen));
         }
         // The same for the guests of the previous agent. `reconcile_links` would
         // close the gate for them, as for an interface that is new.
         for iface in inherited {
-            if xdp_links.contains_key(&iface) {
+            if hooks.links.contains_key(&iface) {
                 continue;
             }
-            let held = closed_ingress.remove(&iface);
-            let numbers = Some(&mut numbers);
-            match attach_with_fallback(program, &iface, mode, persist.as_ref(), held, numbers) {
-                Ok((chosen, link)) => {
-                    xdp_links.insert(iface.clone(), link);
-                    attached.push((iface, chosen));
-                }
-                Err(error) => warn!("taking over {iface} failed: {error:#}"),
+            if let Err(error) = hooks.attach(&iface) {
+                warn!("taking over {iface} failed: {error:#}");
             }
         }
 
@@ -1412,6 +1427,8 @@ impl Firewall {
             )?;
             // `reconcile_links` tries again and decides what follows.
             unhooked.extend(failed.into_iter().map(|(name, _)| name));
+            let hooked: Vec<String> = egress_attached.keys().cloned().collect();
+            crate::egress_vlans::write(&mut ebpf, &hooked, &xdp_devices)?;
         }
 
         let config_attached = cfg
@@ -1430,6 +1447,8 @@ impl Firewall {
             ebpf,
             attached,
             xdp_links,
+            xdp_devices,
+            hook_order,
             primary: ifaces.to_vec(),
             attach_mode: mode,
             guests: held_guard.guests().clone(),
@@ -1497,6 +1516,11 @@ impl Firewall {
             }
             anyhow::Ok(())
         })?;
+        let unhooked = configured_interfaces(&fw.applied, &fw.primary)
+            .into_iter()
+            .filter(|name| !fw.xdp_links.contains_key(name))
+            .collect();
+        fw.hook_order.open_after_start(&unhooked)?;
         Ok(fw)
     }
 
@@ -1757,6 +1781,9 @@ impl Firewall {
         Ok(())
     }
 
+    /// Hook every interface that exists and should have a hook. The egress hook of
+    /// an interface may be there before the ingress hooks of others in its zone: a
+    /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
         let present = kernel_interfaces()?;
         self.reconcile_config_interfaces(&present, self.attach_mode);
@@ -1767,19 +1794,73 @@ impl Firewall {
             fw.retire_egress_attachments(&desired);
             anyhow::Ok(())
         })?;
+        // A held link may have waited for its egress hook only.
+        self.activate_held_links(false);
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "{}",
             self.configuration_status()?
         );
-        self.with_hooks(|fw| {
-            for iface in fw.primary.clone() {
-                if if_nametoindex(&iface).is_ok() && !fw.xdp_links.contains_key(&iface) {
-                    fw.attach_iface(&iface, fw.attach_mode, 0)?;
+        self.with_hooks(Self::hook_primaries)
+    }
+
+    /// Hook each `--iface` that exists and has no hook. One that the
+    /// configuration names gets it with its policy, in the reconcile. One that
+    /// fails does not keep the others from theirs.
+    fn hook_primaries(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for name in self.waiting_primaries() {
+            if if_nametoindex(&name).is_err() {
+                continue;
+            }
+            if self.applied.interfaces.iter().any(|i| i.name == name) {
+                result = Err(anyhow!("{name} has no ingress hook"));
+            } else if let Err(error) = self.attach_iface(&name, self.attach_mode, 0) {
+                result = Err(error);
+            }
+        }
+        self.sync_vlan_tags();
+        result
+    }
+
+    /// How the program is attached to each interface of the configuration and
+    /// each `--iface` that exists, or why it is not. Served as `hooks`.
+    pub fn hooks(&self) -> serde_json::Value {
+        let devices = crate::xdp_devices::lock(&self.xdp_devices);
+        let configured = self.applied.interfaces.iter().map(|i| &i.name);
+        let mut hooks = serde_json::Map::new();
+        for name in configured.chain(&self.primary) {
+            if if_nametoindex(name).is_err() {
+                continue;
+            }
+            let hooked = self.xdp_links.get(name).is_some_and(|l| l.is_current(name));
+            let mode = self.attached.iter().find(|(attached, _)| attached == name);
+            let mut hook = serde_json::Map::new();
+            match mode.filter(|_| hooked) {
+                Some((_, mode)) => {
+                    let mode = if matches!(mode, XdpMode::Skb) {
+                        "generic"
+                    } else {
+                        "native"
+                    };
+                    hook.insert("xdp".into(), mode.into());
+                    if let Some(warning) = devices.warning(name) {
+                        hook.insert("warning".into(), warning.into());
+                    }
+                }
+                None => {
+                    hook.insert("xdp".into(), "none".into());
+                    if let Some(error) = devices.error(name) {
+                        hook.insert("error".into(), error.into());
+                    }
+                    if self.hook_order.is_closed(name) || self.closed_ingress.contains_key(name) {
+                        hook.insert("closed".into(), true.into());
+                    }
                 }
             }
-            Ok(())
-        })
+            hooks.insert(name.clone(), hook.into());
+        }
+        hooks.into()
     }
 
     /// The primary (`--iface`) interfaces that carry no XDP hook: absent when
@@ -1862,6 +1943,8 @@ impl Firewall {
             .retain(|name, link| link.is_current(name));
         self.attached
             .retain(|(name, _)| self.xdp_links.contains_key(name));
+        crate::xdp_devices::lock(&self.xdp_devices)
+            .retain(|name| self.xdp_links.contains_key(name));
     }
 
     /// Attach the BUM head-end replication classifier to every tenant tap the
@@ -1979,11 +2062,23 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
+        let attached = self.attach_missing_egress(cfg, &desired);
+        // Also if a hook is missing, to forget a VLAN that has gone.
+        let hooked: Vec<String> = desired
+            .into_iter()
+            .filter(|name| self.egress_attached.contains_key(name))
+            .collect();
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked, &self.xdp_devices);
+        attached.and(written)
+    }
+
+    fn attach_missing_egress(&mut self, cfg: &RuntimeConfig, desired: &[String]) -> Result<()> {
         // One whose lookup fails for another reason fails below as well, and is
         // reported there.
         let wanted: Vec<String> = desired
-            .into_iter()
-            .filter(|name| !self.egress_attached.contains_key(name) && !is_gone(name))
+            .iter()
+            .filter(|name| !self.egress_attached.contains_key(*name) && !is_gone(name))
+            .cloned()
             .collect();
         let known = std::mem::take(&mut self.unhooked);
         if wanted.is_empty() {
@@ -2022,6 +2117,25 @@ impl Firewall {
         Ok(())
     }
 
+    /// A device can start or stop taking the VLAN tags out of what it receives, and
+    /// so can the peer of a veth.
+    pub fn follow_vlan_tags(&mut self) {
+        if let Err(error) = crate::xdp_devices::lock(&self.xdp_devices).look_for_tags() {
+            warn!("{error:#}");
+        }
+        self.with_hooks(Self::sync_vlan_tags);
+    }
+
+    fn sync_vlan_tags(&mut self) {
+        if !crate::xdp_devices::tags_changed(&self.xdp_devices) {
+            return;
+        }
+        let desired = self.applied.clone();
+        if let Err(error) = self.sync_egress_attachments(&desired) {
+            warn!("egress hooks after a change of the VLAN tags failed: {error:#}");
+        }
+    }
+
     /// Retire obsolete hooks only after map application or rollback succeeds.
     fn retire_egress_attachments(&mut self, cfg: &RuntimeConfig) {
         let desired = egress_interfaces(cfg, &self.egress_candidates(cfg), true);
@@ -2038,6 +2152,23 @@ impl Firewall {
         });
         self.closed_egress
             .retain(|name, _| self.closed_ingress.contains_key(name));
+    }
+
+    fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
+        crate::hook_order::Hooks {
+            ebpf: &mut self.ebpf,
+            links: &mut self.xdp_links,
+            attached: &mut self.attached,
+            closed: &mut self.closed_ingress,
+            order: &mut self.hook_order,
+            devices: &self.xdp_devices,
+            numbers: &mut numbers,
+            persist: self.persist.as_ref(),
+            mode,
+            configured: configured_interfaces(&self.applied, &self.primary),
+        }
+        .attach(iface)
     }
 
     /// Attach the (already-loaded) program to one more interface and assign it a
@@ -2063,22 +2194,6 @@ impl Firewall {
         iface_policy
             .insert(ifindex, policy_id, 0)
             .with_context(|| format!("assigning {iface} to policy {policy_id}"))
-    }
-
-    fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
-        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
-        let program: &mut Xdp = self
-            .ebpf
-            .program_mut("velstra")
-            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
-            .try_into()?;
-        let held = self.closed_ingress.remove(iface);
-        let persist = self.persist.as_ref();
-        let (chosen, link) =
-            attach_with_fallback(program, iface, mode, persist, held, Some(&mut numbers))?;
-        self.xdp_links.insert(iface.to_owned(), link);
-        self.attached.push((iface.to_string(), chosen));
-        Ok(chosen)
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:
@@ -2192,11 +2307,13 @@ impl Firewall {
     /// complete, so the first packet meets all of them. The egress hook is on
     /// already, and a port with an XDP hook is therefore ready.
     fn attach_configured_ports(&mut self, mode: AttachMode) {
-        let missing: Vec<ResolvedInterface> = (self.applied.interfaces.iter())
+        let mut missing: Vec<ResolvedInterface> = (self.applied.interfaces.iter())
             .filter(|i| !self.xdp_links.contains_key(&i.name) && self.has_rules(&i.name))
             .filter(|i| !self.unhooked.contains(&i.name))
             .cloned()
             .collect();
+        // So that none has to be attached below another.
+        crate::hook_order::sort(&mut missing, |port| &port.name);
         for port in missing {
             let ResolvedInterface {
                 name, policy, vni, ..
@@ -2212,6 +2329,8 @@ impl Firewall {
                 Err(error) => warn!("attaching config interface {name} failed: {error:#}"),
             }
         }
+        // Only a hook tells whether the program sees the tags of the VLANs above.
+        self.sync_vlan_tags();
     }
 
     /// Whether the maps have the rules of `name` for the device it has now.
@@ -2314,6 +2433,11 @@ impl Firewall {
             .peekable();
         attachments_unchanged &= missing.peek().is_none() && self.unhooked.is_empty();
         changed |= missing.any(|i| !self.has_rules(&i.name));
+
+        self.hook_order.open_settled(
+            &configured_interfaces(&self.applied, &self.primary),
+            &|name| self.xdp_links.contains_key(name),
+        );
 
         if changed {
             if self
@@ -7191,6 +7315,12 @@ fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
         || policy.has_flag(ConfigFlags::EGRESS_DROP_ICMP)
 }
 
+/// The interfaces the XDP hook belongs on.
+fn configured_interfaces(cfg: &RuntimeConfig, primary: &[String]) -> BTreeSet<String> {
+    let named = cfg.interfaces.iter().map(|interface| &interface.name);
+    named.chain(primary).cloned().collect()
+}
+
 /// The interfaces the TC **egress** hook has to be attached to.
 ///
 /// The XDP ingress hook is attached to every configured interface; this one is
@@ -7326,8 +7456,9 @@ const VERIFIED_XDP: [&str; 15] = [
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 20] = [
+const VERIFIED_TC: [&str; 21] = [
     closed::TC_PROGRAM,
+    crate::hook_order::PROGRAM,
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -7670,7 +7801,7 @@ fn attach_bum_ingress(
 /// for `mode` until one succeeds (and pin the result when persisting). A program
 /// that opens the port comes with `numbers`: the port has its number before a
 /// packet can meet it. A closed port has none.
-fn attach_with_fallback(
+pub(crate) fn attach_with_fallback(
     program: &mut Xdp,
     iface: &str,
     mode: AttachMode,

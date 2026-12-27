@@ -13,6 +13,7 @@
 //! ```text
 //! status            → readiness and the last configuration error
 //! stats             → the per-CPU counter table, summed
+//! hooks             → per interface: XDP native, generic or none, and why (JSON)
 //! capacity          → observed raw state-map occupancy and 80% pressure status (JSON)
 //! ha-status         → actual forwarding authority and standby replica freshness
 //! firewall-states   → complete active firewall-state table
@@ -243,6 +244,8 @@ async fn respond(
             .into_iter()
             .map(|name| format!("{name}\n"))
             .collect(),
+        // Not part of `status`: what reads that compares the whole answer.
+        "hooks" => format!("{}\n", firewall.lock().await.hooks()),
         "capacity" => format!("{}\n", crate::capacity::query(firewall.clone()).await),
         "firewall-states" => {
             let fw = firewall.lock().await;
