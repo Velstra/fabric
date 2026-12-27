@@ -5153,11 +5153,11 @@ fn try_velstra_forward(ctx: &XdpContext) -> Result<u32, ()> {
     // Phase 4: overlay encapsulation (SRv6, then VXLAN/Geneve), out of line —
     // see `encap_phase`.
     match encap_phase(ctx, s, ttl, ip_checksum) {
-        ENCAP_MISS if tenant::may_leave_segment() => {}
-        ENCAP_MISS => {
+        ENCAP_MISS if tenant::is_own_tunnel(s.proto, s.dst_port) => {
             bump(Counter::OverlayDropUntrusted);
             return Ok(xdp_action::XDP_DROP);
         }
+        ENCAP_MISS => {}
         ENCAP_MALFORMED => return Err(()),
         refused if refused & ENCAP_TOO_BIG_MASK == ENCAP_TOO_BIG => {
             return Ok(pmtu::frag_needed(ctx, refused as u16));
