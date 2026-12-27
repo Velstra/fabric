@@ -87,8 +87,18 @@ class StateHandoffWiring(unittest.TestCase):
 
     def test_verdict_publication_is_last_and_missing_stage_drops(self):
         stage = self.packet.split("fn try_velstra_v4_state(", 1)[1].split("struct V4Verdict {", 1)[0]
-        self.assertLess(stage.index("observe("), stage.index("V4_VERDICT.get_ptr_mut(0)"))
-        tail = stage.split("write_volatile(&raw mut (*slot).ready, 1);", 1)[1]
+        # The slot is filled before the state is written, but not released: only
+        # `ready` does that, once, after everything else.
+        released = "write_volatile(&raw mut (*slot).ready, 1);"
+        self.assertEqual(stage.count(released), 1)
+        self.assertEqual(stage.count("ready: 0,"), 1)
+        order = ["V4_VERDICT.get_ptr_mut(0)", "ready: 0,", "ct_record(", "ct_record_wire4(",
+                 "write_volatile(&raw mut (*slot).action, Action::Drop.as_u32())",
+                 "Counter::FirewallStateWriteFailed.index()", "read_volatile(&raw const (*slot).action)",
+                 "observe(", released]
+        offsets = [stage.index(step) for step in order]
+        self.assertEqual(offsets, sorted(offsets))
+        tail = stage.split(released, 1)[1]
         self.assertTrue(tail.lstrip().startswith("V4_STATE_PROGS.tail_call(ctx, V4_VERDICT_SLOT);"))
         self.assertIn("Ok(xdp_action::XDP_DROP)", tail)
         self.assertNotIn("XDP_PASS", tail)

@@ -4623,39 +4623,18 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             icmp_blocked: cfg.has_flag(ConfigFlags::DROP_ICMP) && proto == ip_proto::ICMP,
         },
     );
-    let (action, fw_counter) = (final_verdict.action, final_verdict.counter);
-
-    let (action, fw_counter) = if action == Action::Pass
-        && !local_dhcp
-        && stateful
-        && !cookie_syn
-        && (!(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
-            && ct_record(&fwkey, control, ifindex).failed()
-            || fwkey.policy == ROUTER_NAT_POLICY
-                && policy_id != ROUTER_NAT_POLICY
-                && ct_record_wire4(&fkey, control, ifindex).failed())
-    {
-        bump(Counter::DroppedRule);
-        (Action::Drop, Counter::FirewallStateWriteFailed)
-    } else {
-        (action, fw_counter)
-    };
-
-    observe(
-        &fwkey,
-        ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
-        rule,
-        action.as_u32() as u64 | ((want_log as u64) << 8) | ((fw_counter as u64) << 16),
-    );
-
-    // The verdict is final here. Everything after it — the drop or reject, the
-    // allow log, MAC learning and the forwarding hand-off — runs in the verdict
-    // stage: a program of its own, so the verifier explores it once instead of
-    // once per path through the classification above (see `velstra_v4_verdict`).
+    // The verdict is final here, unless its state cannot be written. Everything
+    // after it — the drop or reject, the allow log, MAC learning and the forwarding
+    // hand-off — runs in the verdict stage: a program of its own, so the verifier
+    // explores it once instead of once per path through the classification above
+    // (see `velstra_v4_verdict`). For the same reason the verdict goes into the slot
+    // before the state is written: the verifier then follows the writing once, and
+    // not once for each verdict and each reason for it.
     let Some(slot) = V4_VERDICT.get_ptr_mut(0) else {
         bump(Counter::Malformed);
         return Ok(xdp_action::XDP_DROP);
     };
+    let record = final_verdict.action == Action::Pass && !local_dhcp && stateful && !cookie_syn;
     // SAFETY: this CPU's own slot. Written in full, `ready` last; the verdict
     // stage consumes it before using any field.
     unsafe {
@@ -4666,8 +4645,8 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             policy_id,
             vni,
             flags: cfg.flags,
-            action: action.as_u32(),
-            counter: fw_counter.index(),
+            action: final_verdict.action.as_u32(),
+            counter: final_verdict.counter.index(),
             src_addr,
             dst_addr,
             checksum,
@@ -4684,6 +4663,39 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             has_port_forward: has_port_forward as u8,
             ready: 0,
         };
+    }
+    if record
+        && (!(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
+            && ct_record(&fwkey, control, ifindex).failed()
+            || fwkey.policy == ROUTER_NAT_POLICY
+                && policy_id != ROUTER_NAT_POLICY
+                && ct_record_wire4(&fkey, control, ifindex).failed())
+    {
+        bump(Counter::DroppedRule);
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*slot).action, Action::Drop.as_u32());
+            core::ptr::write_volatile(
+                &raw mut (*slot).counter,
+                Counter::FirewallStateWriteFailed.index(),
+            );
+        }
+    }
+    // SAFETY: as above.
+    let (action, counter) = unsafe {
+        (
+            core::ptr::read_volatile(&raw const (*slot).action),
+            core::ptr::read_volatile(&raw const (*slot).counter),
+        )
+    };
+    observe(
+        &fwkey,
+        ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        rule,
+        action as u64 | ((want_log as u64) << 8) | ((counter as u64) << 16),
+    );
+    // SAFETY: as above.
+    unsafe {
         core::ptr::write_volatile(&raw mut (*slot).ready, 1);
         V4_STATE_PROGS.tail_call(ctx, V4_VERDICT_SLOT);
     }
