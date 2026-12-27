@@ -66,9 +66,9 @@ vlan_bonds() { ip link add velstrabond0 type bond 2>/dev/null && ip link del vel
 
 # A listed address may answer, not go on with what it opened. So who opened a
 # connection must stay true, however many CPUs handle it at once.
-listed_config() { # file, the blocklist of the zone
-  local port
-  cat >"$1" <<-EOF
+listed_config() { # the blocklist of the zone
+  local port proto
+  cat >"$WORKDIR/vlan.toml" <<-EOF
 	default_action = "pass"
 	stateful = true
 	[[interface]]
@@ -85,31 +85,36 @@ listed_config() { # file, the blocklist of the zone
 	id = 1
 	default_action = "drop"
 	stateful = true
-	blocklist = [$2]
+	blocklist = [$1]
 	blocklist_ingress_only = true
 	EOF
   for port in 9300 9301 9302 9303; do
-    printf '[[policy.port_rule]]\nproto = "udp"\nport = %d\naction = "pass"\n' "$port" >>"$1"
-  done
+    for proto in udp tcp; do
+      printf '[[policy.port_rule]]\nproto = "%s"\nport = %d\naction = "pass"\n' "$proto" "$port"
+    done
+  done >>"$WORKDIR/vlan.toml"
 }
 
 scenario_listed_peer() {
-  local address before after reload
+  local kind how probe before after answer
   section "An address is listed while its connections are busy"
   if ! have python3 || ! have ethtool; then skip "python3 or ethtool missing; skipping"; return; fi
   vlan_topology vp0 off
-  for address in 10.73.1.1 fd73:1::1; do
-    listed_config "$WORKDIR/vlan.toml" ""
-    listed_config "$WORKDIR/listed.toml" '"10.73.1.2/32", "fd73:1::2/128"'
-    if ! vlan_agent --xdp-mode=native vp0 vi0; then bad "agent start"; continue; fi
-    read -r before after reload < <(python3 -B bond-probe.py listed vup vfw "$address" 9300 4 \
-      "$WORKDIR/vlan.sock" "$WORKDIR/vlan.toml" "$WORKDIR/listed.toml")
-    if [ "${before:-0}" -gt 10000 ] && [ "$reload" = ok ] && [ "$after" = 0 ]; then
-      ok "$address: nothing more arrives"
-    else
-      bad "$address: nothing more arrives [$before before, $after after, reload: $reload]"
-    fi
-    agent_stop
+  for kind in udp tcp; do
+    for how in reload block; do
+      listed_config ""
+      if ! vlan_agent --xdp-mode=native vp0 vi0; then bad "agent start"; continue; fi
+      listed_config '"10.73.1.2/32", "fd73:1::2/128"'
+      [ "$how" = reload ] && probe=reload || probe="block 10.73.1.2/32 60;block fd73:1::2/128 60"
+      read -r before after answer < <(python3 -B bond-probe.py listed vup vfw "$kind" \
+        "$WORKDIR/vlan.sock" "$probe" 10.73.1.1 fd73:1::1)
+      if [ "${before:-0}" -gt 1000 ] && [ "$after" = 0 ] && [[ "$answer" == ok || "$answer" == blocked* ]]; then
+        ok "$kind, $how: nothing more arrives"
+      else
+        bad "$kind, $how: nothing more arrives [$before before, $after after: $answer]"
+      fi
+      agent_stop
+    done
   done
   vlan_gone
 }

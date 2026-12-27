@@ -207,54 +207,67 @@ def both(there, here, address, port, seconds, flows):
     print(sum(result.value for result in results))
 
 
-def listed(there, here, address, port, flows, path, config, new):
+def listed(there, here, kind, path, command, *addresses):
     # The client of every flow and its server send as fast as they can, from
-    # processes of their own. After 15 seconds the agent gets the new configuration.
-    # How much the servers got before it, and how much from a second after it.
+    # processes of their own, two flows to each address. After 15 seconds the agent
+    # gets the command. How much the servers got before it, and how much from a
+    # second after it.
+    kind = {"udp": socket.SOCK_DGRAM, "tcp": socket.SOCK_STREAM}[kind]
     before, after, stop = (multiprocessing.Value("Q", 0) for _ in range(3))
     changed = multiprocessing.Value("d", 0.0)
 
     def send(sock):
+        sock.settimeout(0.1)
         while not stop.value:
             for _ in range(100):
                 try:
-                    sock.send(b"x")
+                    sock.send(b"x" * 16)
                 except OSError:
-                    pass
+                    break
 
-    def receive(sock):
+    def receive(sock, counts):
         sock.settimeout(0.1)
         while not stop.value:
             try:
-                sock.recv(16)
+                if not sock.recv(1 << 16):
+                    return
             except OSError:
                 continue
-            count = before if not changed.value else after
+            if not counts:
+                continue
+            count = after if changed.value else before
             if count is before or time.monotonic() > changed.value + 1:
                 with count.get_lock():
                     count.value += 1
 
     workers = []
-    for number in range(int(flows)):
-        server = bound(here, address, int(port) + number, socket.SOCK_DGRAM)
-        sock = client(there, address, socket.SOCK_DGRAM)
-        sock.connect((address, int(port) + number))
-        sock.send(b"x")
+    for port, address in enumerate(addresses * 2, 9300):
+        server = bound(here, address, port, kind)
         server.settimeout(5)
-        server.connect(server.recvfrom(16)[1])
-        for what in ((send, sock), (send, server), (receive, server)):
+        sock = client(there, address, kind)
+        sock.settimeout(5)
+        if kind == socket.SOCK_STREAM:
+            server.listen()
+        sock.connect((address, port))
+        if kind == socket.SOCK_STREAM:
+            server = server.accept()[0]
+        else:
+            sock.send(b"x")
+            server.connect(server.recvfrom(16)[1])
+        for end in (sock, server):  # no more than a veth can queue
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
+        for what in ((send, sock), (send, server), (receive, sock, False), (receive, server, True)):
             workers.append(multiprocessing.Process(target=what[0], args=what[1:]))
     for worker in workers:
         worker.start()
     time.sleep(15)
-    os.replace(new, config)
-    answer = query(path, "reload")
+    answer = [query(path, line).strip() for line in command.split(";")][-1]
     changed.value = time.monotonic()
     time.sleep(6)
     stop.value = 1
     for worker in workers:
         worker.join()
-    print(before.value, after.value, answer.strip()[:60])
+    print(before.value, after.value, answer[:60])
 
 
 def hold(*pins):
