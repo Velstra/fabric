@@ -37,7 +37,7 @@ use super::{
 use crate::{
     hook_order,
     link_index::{is_gone, says_gone},
-    persist::{LinkRole, Persist, PinnedHook},
+    persist::{LinkRole, Persist, PinnedHook, XdpModeName},
     recovery::{self, Allowed},
 };
 
@@ -669,7 +669,18 @@ impl Guard {
 
     fn recover(&mut self, hook: &PinnedHook, plan: &recovery::Plan) -> Result<()> {
         match hook.role {
-            LinkRole::Xdp(_) => {
+            LinkRole::Xdp(mode) => {
+                // Taking it off could leave the host without a way to its
+                // controller: a hook above keeps a generic one from going on.
+                if mode == XdpModeName::Driver
+                    && let Some(reason) = crate::native_xdp::unfit(&hook.iface)
+                {
+                    warn!(
+                        "{}: until a configuration is in force its filter may not see every \
+                         frame: {reason}",
+                        hook.iface
+                    );
+                }
                 for allowed in &plan.allowed {
                     self.admit(allowed)?;
                 }

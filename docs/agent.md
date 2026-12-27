@@ -36,7 +36,7 @@ With `--xdp-mode auto` the agent uses generic mode on these cards, and on a bond
 - **virtio without mergeable receive buffers.** The sixteenth character of `/sys/class/net/DEVICE/device/features` is `1` if the card has them. The host decides: with QEMU, `mrg_rxbuf=on` is the default.
 - **`hv_netvsc`** (Hyper-V) and **`vmxnet3`** (VMware), going by the source of the drivers. This is not tested.
 
-If such a card joins a bond whose program is in native mode, an agent with a configuration or a controller takes the bond to generic mode at its next look, within about two seconds. Until then the program may miss frames the card receives. An agent that has only `--iface` has to be restarted.
+If such a card joins a bond whose program is in native mode, an agent with a configuration or a controller takes the bond to generic mode at its next look, within about two seconds. Until then the program may miss frames the card receives. With `--xdp-mode driver` the bond gets no program and drops everything it receives until the card has left it. An agent that has only `--iface` has to be restarted.
 
 The bond stays in generic mode when the card has left it, also after a restart of an agent whose hooks stay in the kernel. To get native mode back, stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between.
 
