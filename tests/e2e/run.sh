@@ -655,7 +655,8 @@ scenario_overlay_checksums() {
       bad "it does not hold for $other: the tap gets no tunnel frame from there ($answer)"
     fi
   done
-  assert_ge "$LAST_LOG" overlay_drop_checksum 3 "each of these is counted"
+  assert_ge "$LAST_LOG" overlay_drop_checksum 1 "the one from other0 is counted"
+  assert_ge "$LAST_LOG" overlay_drop_untrusted 4 "and so are those of the guests"
   if grep -q 'arrive on card0.10 are unwrapped for every port' "$LAST_LOG"; then
     ok "the log says at the start that nothing is checked on the interface"
   else
