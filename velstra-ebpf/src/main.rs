@@ -51,12 +51,12 @@ use aya_ebpf::{
     bindings::{
         BPF_F_MARK_MANGLED_0, BPF_F_PSEUDO_HDR, BPF_FIB_LKUP_RET_FWD_DISABLED,
         BPF_FIB_LKUP_RET_NO_NEIGH, BPF_FIB_LKUP_RET_NOT_FWDED, BPF_FIB_LKUP_RET_SUCCESS,
-        BPF_NOEXIST, TC_ACT_OK, TC_ACT_SHOT, bpf_fib_lookup, xdp_action,
+        BPF_NOEXIST, TC_ACT_OK, TC_ACT_SHOT, bpf_fib_lookup, xdp_action, xdp_md,
     },
     helpers::{
-        bpf_fib_lookup as fib_lookup, bpf_get_current_pid_tgid, bpf_ktime_get_boot_ns,
-        bpf_ktime_get_ns, bpf_skb_change_tail, bpf_skb_load_bytes, bpf_skb_store_bytes,
-        bpf_xdp_adjust_head, bpf_xdp_adjust_tail, bpf_xdp_load_bytes,
+        bpf_check_mtu, bpf_fib_lookup as fib_lookup, bpf_get_current_pid_tgid,
+        bpf_ktime_get_boot_ns, bpf_ktime_get_ns, bpf_skb_change_tail, bpf_skb_load_bytes,
+        bpf_skb_store_bytes, bpf_xdp_adjust_head, bpf_xdp_adjust_tail, bpf_xdp_load_bytes,
     },
     macros::{classifier, map, raw_tracepoint, xdp},
     maps::{
@@ -82,7 +82,7 @@ mod telemetry;
 use aya_log_ebpf::info;
 use conntrack::{
     ct_classify, ct_classify_egress, ct_control, ct_cookie_admitted, ct_dhcp_answer, ct_is_answer,
-    ct_is_routed_reply, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
+    ct_is_routed_reply4, ct_key4, ct_key6, ct_record, ct_record_wire4, ct_router_normalize,
     ct_router_open, ct_seed_reply, ct_synproxy_acked, ct_verify_reset,
 };
 use network_types::{
@@ -152,8 +152,30 @@ fn ha_lease_valid() -> bool {
 }
 /// XDP redirects bypass the kernel TC egress path. An unfenced control ingress
 /// must therefore still check the target data link before redirecting.
+#[inline(always)]
+fn ha_redirect(ctx: &XdpContext, target: u32) -> u32 {
+    if ctx.data() + EthHdr::LEN + SMALL_MTU < ctx.data_end() {
+        count_too_big(ctx.ctx, target);
+    }
+    permitted_redirect(target)
+}
+/// What fits this is not compared with the MTU of the other interface: it is the
+/// smallest one that IPv6 allows, and small packets are the ones that come fast.
+const SMALL_MTU: usize = 1280;
+/// The kernel refuses a redirect of a frame that is longer than the MTU of the
+/// other interface, its header and a VLAN tag, and does not tell the program.
 #[inline(never)]
-fn ha_redirect(target: u32) -> u32 {
+fn count_too_big(ctx: *mut xdp_md, target: u32) {
+    const VLAN_TAG: i32 = 4;
+    const TOO_BIG: i64 = 1; // BPF_MTU_CHK_RET_FRAG_NEEDED
+    let mut mtu = 0;
+    // SAFETY: the context is that of the running program, and `mtu` is writable.
+    if unsafe { bpf_check_mtu(ctx.cast(), target, &mut mtu, -VLAN_TAG, 0) } == TOO_BIG {
+        bump(Counter::RedirectTooBig);
+    }
+}
+#[inline(never)]
+fn permitted_redirect(target: u32) -> u32 {
     if !ha_permits(target) {
         return xdp_action::XDP_DROP;
     }
@@ -1536,7 +1558,7 @@ fn try_local_delivery(ctx: &XdpContext, s: &ForwardScratch) -> Result<Option<u32
         bump(Counter::EgressDropped);
         return Ok(Some(xdp_action::XDP_DROP));
     }
-    Ok(Some(ha_redirect(target)))
+    Ok(Some(ha_redirect(ctx, target)))
 }
 
 /// Phase 4 **trusted VTEP set** (C2): the outer source IPv4 (network order) of
@@ -1793,7 +1815,7 @@ pub fn velstra_guest_delivery(ctx: XdpContext) -> u32 {
     if !epoch::unchanged(epoch::snapshot()) {
         return xdp_action::XDP_DROP;
     }
-    ha_redirect(target)
+    ha_redirect(&ctx, target)
 }
 
 /// The rule stage for an IPv6 frame delivered into a local port after
@@ -1811,7 +1833,7 @@ pub fn velstra_guest_v6(ctx: XdpContext) -> u32 {
         return xdp_action::XDP_DROP;
     };
     match guest_rules_v6(&ctx, target) {
-        Ok(true) => ha_redirect(target),
+        Ok(true) => ha_redirect(&ctx, target),
         Ok(false) => {
             unsafe { VELSTRA_PROGS.tail_call(&ctx, PROG_GUEST_V6_STATE) };
             xdp_action::XDP_DROP
@@ -1884,7 +1906,7 @@ pub fn velstra_guest_v6_state(ctx: XdpContext) -> u32 {
     if !allowed || !epoch::unchanged(before) {
         return xdp_action::XDP_DROP;
     }
-    ha_redirect(target)
+    ha_redirect(&ctx, target)
 }
 
 /// XDP entry point: port security, then the datapath.
@@ -3280,18 +3302,23 @@ fn claim_legacy_napt(
     0
 }
 
+/// [`routed_reply`] for a packet that answers no routed connection.
+const NO_ROUTED_REPLY: i32 = -1;
+
 /// What to do with a packet that answers a routed connection: it leaves as it is.
-/// `None` for any other packet.
-#[inline(always)]
-fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> Option<i32> {
-    let key = FirewallKey::ipv4(*flow);
-    if !ct_is_routed_reply(&key, control) {
-        return None;
+///
+/// [`masquerade_egress`] asks twice. Not inlined, and the key is built in the
+/// scratch slot: with one on its stack for each question, that function and those
+/// it calls need more than the 512 bytes the kernel allows.
+#[inline(never)]
+fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> i32 {
+    if !ct_is_routed_reply4(flow, control) {
+        return NO_ROUTED_REPLY;
     }
-    if ct_record(&key, control, 0).failed() {
+    if ct_record_wire4(flow, control, 0).failed() {
         bump(Counter::FirewallStateWriteFailed);
         bump(Counter::EgressDropped);
-        return Some(TC_ACT_SHOT as i32);
+        return TC_ACT_SHOT as i32;
     }
     // Its later fragments leave untranslated too: record the identity.
     let (src, dst) = (
@@ -3300,7 +3327,7 @@ fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> 
     );
     let meta = frag_nat::meta(flow.proto, frag_nat::HOOK_EGRESS, fragment_word, ip_id, 0);
     frag_nat::note_first(src, dst, meta, src, dst);
-    Some(TC_ACT_OK as i32)
+    TC_ACT_OK as i32
 }
 
 /// Phase 4b **masquerade** (source NAT + NAPT). A packet leaving a masquerade
@@ -3382,7 +3409,8 @@ fn masquerade_egress(
     // a peer RST. Keep intentional HA WireGuard VIP translation unchanged.
     if !local_wg {
         let flow = FlowKey::new(policy_id, src_addr, dst_addr, src_port, dst_port, proto);
-        if let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id) {
+        let verdict = routed_reply(&flow, control, fragment_word, ip_id);
+        if verdict != NO_ROUTED_REPLY {
             return Ok(verdict);
         }
     }
@@ -3466,12 +3494,11 @@ fn masquerade_egress(
     }
     // A lookup can miss an entry that is just being replaced. Asked again only
     // here, where a connection gets its first binding: a reply must not get one.
-    if wan_port == 0
-        && !local_wg
-        && proto == ip_proto::UDP
-        && let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id)
-    {
-        return Ok(verdict);
+    if wan_port == 0 && !local_wg && proto == ip_proto::UDP {
+        let verdict = routed_reply(&flow, control, fragment_word, ip_id);
+        if verdict != NO_ROUTED_REPLY {
+            return Ok(verdict);
+        }
     }
     if wan_port == 0 {
         let result = if standalone {
@@ -4625,39 +4652,18 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             icmp_blocked: cfg.has_flag(ConfigFlags::DROP_ICMP) && proto == ip_proto::ICMP,
         },
     );
-    let (action, fw_counter) = (final_verdict.action, final_verdict.counter);
-
-    let (action, fw_counter) = if action == Action::Pass
-        && !local_dhcp
-        && stateful
-        && !cookie_syn
-        && (!(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
-            && ct_record(&fwkey, control, ifindex).failed()
-            || fwkey.policy == ROUTER_NAT_POLICY
-                && policy_id != ROUTER_NAT_POLICY
-                && ct_record_wire4(&fkey, control, ifindex).failed())
-    {
-        bump(Counter::DroppedRule);
-        (Action::Drop, Counter::FirewallStateWriteFailed)
-    } else {
-        (action, fw_counter)
-    };
-
-    observe(
-        &fwkey,
-        ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
-        rule,
-        action.as_u32() as u64 | ((want_log as u64) << 8) | ((fw_counter as u64) << 16),
-    );
-
-    // The verdict is final here. Everything after it — the drop or reject, the
-    // allow log, MAC learning and the forwarding hand-off — runs in the verdict
-    // stage: a program of its own, so the verifier explores it once instead of
-    // once per path through the classification above (see `velstra_v4_verdict`).
+    // The verdict is final here, unless its state cannot be written. Everything
+    // after it — the drop or reject, the allow log, MAC learning and the forwarding
+    // hand-off — runs in the verdict stage: a program of its own, so the verifier
+    // explores it once instead of once per path through the classification above
+    // (see `velstra_v4_verdict`). For the same reason the verdict goes into the slot
+    // before the state is written: the verifier then follows the writing once, and
+    // not once for each verdict and each reason for it.
     let Some(slot) = V4_VERDICT.get_ptr_mut(0) else {
         bump(Counter::Malformed);
         return Ok(xdp_action::XDP_DROP);
     };
+    let record = final_verdict.action == Action::Pass && !local_dhcp && stateful && !cookie_syn;
     // SAFETY: this CPU's own slot. Written in full, `ready` last; the verdict
     // stage consumes it before using any field.
     unsafe {
@@ -4668,8 +4674,8 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             policy_id,
             vni,
             flags: cfg.flags,
-            action: action.as_u32(),
-            counter: fw_counter.index(),
+            action: final_verdict.action.as_u32(),
+            counter: final_verdict.counter.index(),
             src_addr,
             dst_addr,
             checksum,
@@ -4686,6 +4692,39 @@ fn try_velstra_v4_state(ctx: &XdpContext, s: &V4StateScratch) -> Result<u32, ()>
             has_port_forward: has_port_forward as u8,
             ready: 0,
         };
+    }
+    if record
+        && (!(proto == ip_proto::ICMP && icmp_related::error_probe(icmp_type))
+            && ct_record(&fwkey, control, ifindex).failed()
+            || fwkey.policy == ROUTER_NAT_POLICY
+                && policy_id != ROUTER_NAT_POLICY
+                && ct_record_wire4(&fkey, control, ifindex).failed())
+    {
+        bump(Counter::DroppedRule);
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*slot).action, Action::Drop.as_u32());
+            core::ptr::write_volatile(
+                &raw mut (*slot).counter,
+                Counter::FirewallStateWriteFailed.index(),
+            );
+        }
+    }
+    // SAFETY: as above.
+    let (action, counter) = unsafe {
+        (
+            core::ptr::read_volatile(&raw const (*slot).action),
+            core::ptr::read_volatile(&raw const (*slot).counter),
+        )
+    };
+    observe(
+        &fwkey,
+        ((ifindex as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        rule,
+        action as u64 | ((want_log as u64) << 8) | ((counter as u64) << 16),
+    );
+    // SAFETY: as above.
+    unsafe {
         core::ptr::write_volatile(&raw mut (*slot).ready, 1);
         V4_STATE_PROGS.tail_call(ctx, V4_VERDICT_SLOT);
     }
@@ -6683,7 +6722,7 @@ fn try_srv6_encap(
     bump(Counter::Srv6Encap);
     // Redirect onto the underlay; an absent devmap entry aborts (the control
     // plane mirrors every overlay egress ifindex into `TX_PORTS`).
-    Ok(Some(ha_redirect(out_ifindex)))
+    Ok(Some(ha_redirect(ctx, out_ifindex)))
 }
 
 /// Phase 4 **decapsulation**: validate the inner VNI, then strip the outer
@@ -6956,7 +6995,7 @@ fn try_encap(
     bump(Counter::OverlayEncap);
     // Redirect onto the underlay; an absent devmap entry aborts (the control
     // plane mirrors every overlay egress ifindex into `TX_PORTS`).
-    Ok(Some(ha_redirect(out_ifindex)))
+    Ok(Some(ha_redirect(ctx, out_ifindex)))
 }
 
 /// EVPN aliasing: the endpoint for a `MAC_FDB` hit on a host with aliasing
@@ -8124,7 +8163,7 @@ fn forward(ctx: &XdpContext, rewrite: Rewrite) -> Result<u32, ()> {
     bump(Counter::Forwarded);
     // `redirect` returns `XDP_REDIRECT` on success; if the devmap has no entry
     // for this ifindex we abort (the control plane always mirrors live routes).
-    Ok(ha_redirect(rewrite.out_ifindex))
+    Ok(ha_redirect(ctx, rewrite.out_ifindex))
 }
 
 /// Look up the packed `PORT_RULES` value for `(policy, proto, dst_port)` and the

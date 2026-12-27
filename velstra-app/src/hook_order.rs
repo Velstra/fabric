@@ -27,7 +27,7 @@ use aya::{
 use log::{info, warn};
 
 use crate::{
-    firewall::{AttachMode, InterfaceLink, attach_with_fallback},
+    firewall::{AttachMode, InterfaceLink, attach_with_fallback, xdp_mode_of},
     link_index::if_nametoindex,
     persist::Persist,
     port_numbers::KernelPortNumbers,
@@ -108,6 +108,17 @@ impl Hooks<'_> {
         result
     }
 
+    /// Take the program off `iface` and attach it again, in the mode that is
+    /// right now. What the interface receives in between is dropped, and goes on
+    /// being dropped if it gets no program.
+    pub fn attach_anew(&mut self, iface: &str) -> Result<XdpMode> {
+        if !self.order.is_closed(iface) {
+            self.close(iface)?;
+        }
+        self.detach(iface)?;
+        self.attach(iface)
+    }
+
     fn attach_in_order(&mut self, iface: &str) -> Result<XdpMode> {
         self.tell_devices();
         if self.links.get(iface).is_some_and(|l| l.is_current(iface))
@@ -121,6 +132,8 @@ impl Hooks<'_> {
             self.open(iface);
             bail!("{iface} is a member of {bond}, whose program runs on its members already");
         }
+        // Before anything is interrupted for it.
+        self.mode.candidates_on(iface)?;
         self.release_members(iface)?;
         self.uncover_for(iface)?;
         self.cover_cards_first(iface)?;
@@ -185,6 +198,22 @@ impl Hooks<'_> {
             left.join(", ")
         );
         left.iter().try_for_each(|name| self.detach(name))
+    }
+
+    /// Take off what is on `iface` in a mode that is not to be used now. The
+    /// kernel takes no program in another mode beside it.
+    fn release_other_mode(&mut self, iface: &str, modes: &[XdpMode]) -> Result<()> {
+        let held = self.closed.get(iface).map(|(mode, _)| *mode);
+        if !has_other_mode(iface, held, modes, self.persist)? {
+            return Ok(());
+        }
+        info!("{iface}: its program changes the mode; what it receives is dropped meanwhile");
+        if !self.order.is_closed(iface) {
+            self.close(iface)?;
+        }
+        self.detach(iface)?;
+        self.closed.remove(iface);
+        Ok(())
     }
 
     /// `attach` something below the hooks of `above`, which come off for it.
@@ -279,6 +308,8 @@ impl Hooks<'_> {
     }
 
     fn attach_one(&mut self, iface: &str) -> Result<XdpMode> {
+        let modes = self.mode.candidates_on(iface)?;
+        self.release_other_mode(iface, modes)?;
         let program: &mut Xdp = self
             .ebpf
             .program_mut("velstra")
@@ -291,7 +322,7 @@ impl Hooks<'_> {
         let (mode, link) = attach_with_fallback(
             program,
             iface,
-            self.mode,
+            modes,
             self.persist,
             held,
             Some(&mut *self.numbers),
@@ -309,49 +340,25 @@ impl Hooks<'_> {
             // write of the table makes up for it.
             warn!("{iface}: {error:#}");
         }
+        if self.mode == AttachMode::Auto
+            && let Some(reason) = crate::native_xdp::unfit(iface)
+        {
+            warn!("{iface} has generic XDP mode, not the native one: {reason}");
+        }
         Ok(mode)
     }
 
     fn detach(&mut self, iface: &str) -> Result<()> {
         // Before the link goes, which removes its pin.
-        if let Ok(index) = if_nametoindex(iface) {
-            for pin in self.pins(iface)? {
-                crate::persist::detach_pinned(&pin, index)?;
-            }
-        }
+        detach_pins(iface, self.persist)?;
         self.links.remove(iface);
         self.attached.retain(|(name, _)| name != iface);
         xdp_devices::lock(self.devices).detached(iface)
     }
 
     fn close(&mut self, iface: &str) -> Result<()> {
-        // One that is there already is as good.
-        let _ = qdisc_add_clsact(iface);
-        let program: &mut SchedClassifier = self
-            .ebpf
-            .program_mut(PROGRAM)
-            .ok_or_else(|| anyhow!("eBPF object has no `{PROGRAM}` program"))?
-            .try_into()?;
-        if program.fd().is_err() {
-            program
-                .load()
-                .with_context(|| format!("loading {PROGRAM}"))?;
-        }
-        let options = NlOptions {
-            priority: PRIORITY,
-            handle: HANDLE,
-            ..NlOptions::default()
-        };
-        let options = TcAttachOptions::Netlink(options);
-        match program.attach_with_options(iface, TcAttachType::Ingress, options) {
-            // Dropped, it would take the filter away with the agent.
-            Ok(id) => std::mem::forget(program.take_link(id)?),
-            // Still there from an earlier agent.
-            Err(ProgramError::TcError(TcError::NetlinkError(error)))
-                if error.raw_os_error() == Some(libc::EEXIST) => {}
-            Err(error) => return Err(error).with_context(|| format!("closing {iface}")),
-        }
-        let had_hook = self.is_hooked(iface);
+        hold(self.ebpf, iface)?;
+        let had_hook = self.is_hooked(iface) || self.closed.contains_key(iface);
         self.order.closed.insert(iface.to_owned(), had_hook);
         Ok(())
     }
@@ -377,7 +384,69 @@ impl Hooks<'_> {
     }
 }
 
-fn opened(iface: &str) -> bool {
+/// Drop what `iface` receives until it is [`opened`], also if the agent ends.
+pub fn hold(ebpf: &mut Ebpf, iface: &str) -> Result<()> {
+    // One that is there already is as good.
+    let _ = qdisc_add_clsact(iface);
+    let program: &mut SchedClassifier = ebpf
+        .program_mut(PROGRAM)
+        .ok_or_else(|| anyhow!("eBPF object has no `{PROGRAM}` program"))?
+        .try_into()?;
+    if program.fd().is_err() {
+        program
+            .load()
+            .with_context(|| format!("loading {PROGRAM}"))?;
+    }
+    let options = NlOptions {
+        priority: PRIORITY,
+        handle: HANDLE,
+        ..NlOptions::default()
+    };
+    let options = TcAttachOptions::Netlink(options);
+    match program.attach_with_options(iface, TcAttachType::Ingress, options) {
+        // Dropped, it would take the filter away with the agent.
+        Ok(id) => std::mem::forget(program.take_link(id)?),
+        // Still there from an earlier agent.
+        Err(ProgramError::TcError(TcError::NetlinkError(error)))
+            if error.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(error) => return Err(error).with_context(|| format!("closing {iface}")),
+    }
+    Ok(())
+}
+
+/// Whether a program is on `iface` in a mode that is not one of `modes`: `held`
+/// by this agent, or pinned.
+pub fn has_other_mode(
+    iface: &str,
+    held: Option<XdpMode>,
+    modes: &[XdpMode],
+    persist: Option<&Persist>,
+) -> Result<bool> {
+    let pins = match persist {
+        Some(persist) => persist.xdp_pins(iface)?,
+        None => Vec::new(),
+    };
+    let pinned = pins.into_iter().map(|(name, _)| xdp_mode_of(name));
+    Ok(is_other_mode(pinned.chain(held), modes))
+}
+
+fn is_other_mode(mut present: impl Iterator<Item = XdpMode>, modes: &[XdpMode]) -> bool {
+    present.any(|mode| !modes.contains(&mode))
+}
+
+/// Take the pinned programs off `iface` at once, not when the kernel gets to it.
+pub fn detach_pins(iface: &str, persist: Option<&Persist>) -> Result<()> {
+    if let Some(persist) = persist
+        && let Ok(index) = if_nametoindex(iface)
+    {
+        for (_, pin) in persist.xdp_pins(iface)? {
+            crate::persist::detach_pinned(&pin, index)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn opened(iface: &str) -> bool {
     open(iface)
         .inspect_err(|error| warn!("{error:#}; trying again"))
         .is_ok()
@@ -493,6 +562,19 @@ fn above(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_in_a_mode_not_to_be_used_comes_off() {
+        use XdpMode::{Driver, Skb};
+        let is_other = |present: &[XdpMode], modes| is_other_mode(present.iter().copied(), modes);
+        // A card that does not run a native program for every frame.
+        assert!(is_other(&[Driver], &[Skb]));
+        assert!(is_other(&[Skb, Driver], &[Skb]));
+        // Any other: what an earlier agent pinned is taken over in place.
+        assert!(!is_other(&[Driver], &[Driver, Skb]));
+        assert!(!is_other(&[Skb], &[Driver, Skb]));
+        assert!(!is_other(&[], &[Skb]));
+    }
 
     fn of(iface: &str, hooked: &[&str]) -> Vec<String> {
         let uppers = |name: &str| {

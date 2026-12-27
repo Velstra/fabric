@@ -52,6 +52,7 @@ use velstra_config::{
 use crate::{
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     port_numbers::{Identity, KernelPortNumbers},
+    redirect::Delivery,
 };
 
 mod closed;
@@ -639,6 +640,25 @@ impl AttachMode {
             AttachMode::Hw => &[XdpMode::Hardware],
         }
     }
+
+    /// The modes to try on `iface`: not the native one where that would not see
+    /// every frame.
+    pub(crate) fn candidates_on(self, iface: &str) -> Result<&'static [XdpMode]> {
+        match self {
+            AttachMode::Auto | AttachMode::Driver => {
+                self.without_native(iface, crate::native_xdp::unfit(iface))
+            }
+            AttachMode::Skb | AttachMode::Hw => Ok(self.candidates()),
+        }
+    }
+
+    fn without_native(self, iface: &str, unfit: Option<String>) -> Result<&'static [XdpMode]> {
+        match unfit {
+            None => Ok(self.candidates()),
+            Some(_) if self == AttachMode::Auto => Ok(AttachMode::Skb.candidates()),
+            Some(reason) => Err(anyhow!("no native XDP mode on {iface}: {reason}")),
+        }
+    }
 }
 
 /// The two hooks of the firewall. An interface without one it needs is not
@@ -1198,7 +1218,8 @@ impl Firewall {
                 .set(0, CONFIG_UPDATING, 0)
                 .context("closing the initial datapath gate")?;
         }
-        let prepared = prepare_host_config(cfg)?;
+        // The hooks of an agent before stay in force meanwhile.
+        let prepared = prepare_host_config_from(cfg, crate::host_inventory::read_at_start)?;
         let plan = PolicyPlan::new(&ebpf, cfg, &prepared, false)?;
         let mut tries = crate::policy_tries::PolicyTries::default();
         // This object's ordinary packet programs have not been attached yet;
@@ -2177,19 +2198,51 @@ impl Firewall {
         change: impl FnOnce(&mut crate::hook_order::Hooks<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
-        change(&mut crate::hook_order::Hooks {
+        change(&mut self.ordered_hooks(mode, &mut numbers))
+    }
+
+    /// A device can join a bond whose program is in native mode, and the kernel
+    /// puts the program on it without asking the agent.
+    fn leave_unfit_native(&mut self, mode: AttachMode) {
+        let native: Vec<String> = self
+            .attached
+            .iter()
+            .filter(|(name, chosen)| {
+                matches!(chosen, XdpMode::Driver) && self.xdp_links.contains_key(name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in native {
+            let Some(reason) = crate::native_xdp::unfit(&name) else {
+                continue;
+            };
+            warn!("{name} has to leave native XDP mode: {reason}");
+            let attached = KernelPortNumbers::open(&self.ebpf)
+                .and_then(|mut numbers| self.ordered_hooks(mode, &mut numbers).attach_anew(&name));
+            if let Err(error) = attached {
+                warn!("attaching to {name} anew failed: {error:#}");
+            }
+        }
+    }
+
+    fn ordered_hooks<'a>(
+        &'a mut self,
+        mode: AttachMode,
+        numbers: &'a mut KernelPortNumbers,
+    ) -> crate::hook_order::Hooks<'a> {
+        crate::hook_order::Hooks {
             ebpf: &mut self.ebpf,
             links: &mut self.xdp_links,
             attached: &mut self.attached,
             closed: &mut self.closed_ingress,
             order: &mut self.hook_order,
             devices: &self.xdp_devices,
-            numbers: &mut numbers,
+            numbers,
             persist: self.persist.as_ref(),
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
             tunnels: tunnel_interfaces(&self.applied),
-        })
+        }
     }
 
     /// Have a program on every card that needs one for the tunnels, and on no
@@ -2230,6 +2283,17 @@ impl Firewall {
         iface_policy
             .insert(ifindex, policy_id, 0)
             .with_context(|| format!("assigning {iface} to policy {policy_id}"))
+    }
+
+    /// Where frames can go, and in which mode they are taken there.
+    pub fn delivery(&self) -> Delivery {
+        let of = |wanted: XdpMode| {
+            (self.attached.iter())
+                .filter(|(name, mode)| *mode == wanted && self.xdp_links.contains_key(name))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Delivery::new(&self.applied, of(XdpMode::Driver), of(XdpMode::Skb))
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:
@@ -2392,6 +2456,7 @@ impl Firewall {
         let applied = self.applied.clone();
         let hooks_unchanged = self.with_hooks(|fw| {
             fw.prune_stale_links();
+            fw.leave_unfit_native(mode);
             let is_unchanged = hook_counts
                 == (
                     fw.xdp_links.len(),
@@ -4739,7 +4804,16 @@ fn local_address_additions(
     Some(additions)
 }
 
+type ReadInterfaces = fn() -> Result<Vec<crate::host_inventory::Interface>>;
+
 fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
+    prepare_host_config_from(cfg, crate::host_inventory::read)
+}
+
+fn prepare_host_config_from(
+    cfg: &RuntimeConfig,
+    read: ReadInterfaces,
+) -> Result<PreparedHostConfig> {
     let _timing = timing::Span::start(timing::Phase::HostPrepare);
     let overlay = match cfg.overlay.as_ref() {
         Some(o) => {
@@ -4769,7 +4843,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
         }
         None => Srv6Config::DISABLED,
     };
-    let (ipv4, local, links) = observe_host(cfg)?;
+    let (ipv4, local, links) = observe_host(cfg, read)?;
     Ok(PreparedHostConfig {
         overlay,
         srv6,
@@ -4782,9 +4856,9 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
 
 type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
 
-fn observe_host(cfg: &RuntimeConfig) -> Result<HostView> {
+fn observe_host(cfg: &RuntimeConfig, read: ReadInterfaces) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
-    host_view(cfg, crate::host_inventory::read()?)
+    host_view(cfg, read()?)
 }
 
 /// What one host observation means for `cfg`: the configured interfaces' IPv4
@@ -7854,14 +7928,15 @@ fn attach_bum_ingress(
 }
 
 /// Attach `program` to `iface`: switch over the attachment `held`, adopt the
-/// previous agent's pinned one when persisting, else walk the candidate modes
-/// for `mode` until one succeeds (and pin the result when persisting). A program
-/// that opens the port comes with `numbers`: the port has its number before a
-/// packet can meet it. A closed port has none.
+/// previous agent's pinned one when persisting, else walk `modes` until one
+/// succeeds (and pin the result when persisting). What is on `iface` in none of
+/// `modes` has to be off already, see [`crate::hook_order::has_other_mode`]. A
+/// program that opens the port comes with `numbers`: the port has its number
+/// before a packet can meet it. A closed port has none.
 pub(crate) fn attach_with_fallback(
     program: &mut Xdp,
     iface: &str,
-    mode: AttachMode,
+    modes: &[XdpMode],
     persist: Option<&crate::persist::Persist>,
     held: Option<(XdpMode, InterfaceLink<XdpLink>)>,
     mut numbers: Option<&mut KernelPortNumbers>,
@@ -7883,20 +7958,20 @@ pub(crate) fn attach_with_fallback(
     }
     let Some(persist) = persist else {
         attaching(&mut numbers, ifindex, None);
-        return attach_unpinned(program, iface, ifindex, mode);
+        return attach_unpinned(program, iface, ifindex, modes);
     };
     if let Some(adopted) = adopt_xdp(
         program,
         iface,
         ifindex,
-        mode,
+        modes,
         persist,
         numbers.as_deref_mut(),
     )? {
         return Ok(adopted);
     }
     attaching(&mut numbers, ifindex, None);
-    let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    let (chosen, link) = attach_xdp_fresh(program, iface, modes)?;
     let path = persist.link_path(crate::persist::LinkRole::Xdp(xdp_mode_name(chosen)), iface);
     match pin_link::<XdpLink>(link, &path, persist) {
         Ok((link, pin)) => {
@@ -7910,7 +7985,7 @@ pub(crate) fn attach_with_fallback(
             // The failed pin released the attachment; take one that at least
             // lives as long as this agent.
             warn!("{iface}: {error:#}; this XDP attachment will not survive the agent");
-            attach_unpinned(program, iface, ifindex, mode)
+            attach_unpinned(program, iface, ifindex, modes)
         }
     }
 }
@@ -7933,9 +8008,9 @@ fn attach_unpinned(
     program: &mut Xdp,
     iface: &str,
     ifindex: u32,
-    mode: AttachMode,
+    modes: &[XdpMode],
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
-    let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    let (chosen, link) = attach_xdp_fresh(program, iface, modes)?;
     Ok((chosen, own_link(iface, ifindex, link)?))
 }
 
@@ -7951,10 +8026,10 @@ fn own_link(iface: &str, ifindex: u32, link: XdpLink) -> Result<InterfaceLink<Xd
 fn attach_xdp_fresh(
     program: &mut Xdp,
     iface: &str,
-    mode: AttachMode,
+    modes: &[XdpMode],
 ) -> Result<(XdpMode, XdpLink)> {
     let mut last_err = None;
-    for candidate in mode.candidates() {
+    for candidate in modes {
         match program.attach(iface, *candidate) {
             Ok(id) => {
                 let link = program.take_link(id).context("owning XDP attachment")?;
@@ -8022,19 +8097,20 @@ pub(crate) fn attach_to_card(
 
 /// Swap `program` into the previous agent's pinned XDP attachment on `iface`
 /// (one atomic `bpf_link_update`: the interface is never unfiltered). It keeps
-/// its mode, because another one would need a moment without a filter. A pin that
-/// cannot be adopted stays: the old policy is better than none.
+/// its mode, which is one of `modes`. A pin that cannot be adopted stays: the old
+/// policy is better than none.
 fn adopt_xdp(
     program: &mut Xdp,
     iface: &str,
     ifindex: u32,
-    mode: AttachMode,
+    modes: &[XdpMode],
     persist: &crate::persist::Persist,
     mut numbers: Option<&mut KernelPortNumbers>,
 ) -> Result<Option<(XdpMode, InterfaceLink<XdpLink>)>> {
     for (name, path) in persist.xdp_pins(iface)? {
         let chosen = xdp_mode_of(name);
         match swap_pinned::<XdpLink>(&path, ifindex, |link, link_id| {
+            anyhow::ensure!(modes.contains(&chosen), "no {chosen:?} mode here");
             // This program runs on the interface from here on.
             attaching(&mut numbers, ifindex, Some(link_id));
             let id = program.attach_to_link(link)?;
@@ -8043,12 +8119,6 @@ fn adopt_xdp(
             Ok((link, link_id)) => {
                 log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
                 attached(&mut numbers, ifindex, Some(link_id));
-                if !mode.candidates().contains(&chosen) {
-                    warn!(
-                        "{iface} keeps its {chosen:?} attachment; `velstra release-datapath` \
-                         before the start allows another mode, and opens the node meanwhile"
-                    );
-                }
                 let settled = persist.settled();
                 let pin = LinkPin {
                     path,
@@ -8136,7 +8206,7 @@ fn xdp_mode_name(mode: XdpMode) -> crate::persist::XdpModeName {
     }
 }
 
-fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
+pub(crate) fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
     use crate::persist::XdpModeName;
     match name {
         XdpModeName::Driver => XdpMode::Driver,
@@ -9740,6 +9810,12 @@ mod tests {
             &[XdpMode::Driver, XdpMode::Skb]
         );
         assert_eq!(AttachMode::Skb.candidates(), &[XdpMode::Skb]);
+        let unfit = || Some("a reason".to_owned());
+        assert_eq!(
+            AttachMode::Auto.without_native("eth0", unfit()).unwrap(),
+            &[XdpMode::Skb]
+        );
+        assert!(AttachMode::Driver.without_native("eth0", unfit()).is_err());
     }
 
     #[test]

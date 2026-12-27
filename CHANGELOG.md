@@ -32,6 +32,13 @@
   for that. Broadcast replication and the EVPN multihoming hooks are kept as
   well. Kubernetes: run `velstra release-datapath` on each node after removing
   the agent.
+- **The agent says which frames its XDP hooks cannot deliver.** Native XDP cannot
+  send to a VLAN, a bridge or a macvlan, as a port of an overlay segment or below
+  a tunnel. Generic XDP on a VLAN, a bond or a bridge cannot send on TCP segments
+  that the kernel has merged on the device below.
+  Both are in the log and the systemd status, on the query socket as `undelivered`
+  and in `hooks`, and the new counter `redirect_too_big` has the frames that were
+  too long. See [XDP mode](docs/agent.md#xdp-mode).
 - **The agent reports its readiness to systemd** (`Type=notify`) once its hooks
   are in place, so that guests can be started after it. See
   [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).
@@ -98,6 +105,11 @@
   query say why. This concerns tunnels that arrive on a veth or a tap, and virtio
   cards with the hook in generic mode. See [Tunnels over virtual network
   cards](docs/agent.md#tunnels-over-virtual-network-cards).
+- **The agent no longer ends at its start because the kernel lists the interfaces
+  late.** On a busy machine that can take longer than two seconds. The agent now
+  asks again for up to 30 seconds. The hooks of an agent before stay in force
+  meanwhile.
+
 - **Configured interfaces that do not exist no longer slow each update down.** The
   kernel started `modprobe` whenever the agent asked for such a name, and the agent
   waited for it while no packet passed. With a hundred names that took seconds.
@@ -217,6 +229,15 @@
   from a device that is not assigned is dropped. The agent warns if a device
   strips the VLAN tags its VLANs are told apart by. See
   [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **Generic XDP mode on cards that do not run a native program for every frame.**
+  With `--xdp-mode auto` the agent uses it on virtio cards without mergeable
+  receive buffers, on `hv_netvsc` and `vmxnet3`, and on a bond with such a
+  member. With `--xdp-mode driver` it refuses these cards. Generic mode is
+  slower, and on a bond the program sees no VLAN tags in it. See
+  [Cards that get generic mode](docs/agent.md#cards-that-get-generic-mode).
+- **`--xdp-mode` also holds for hooks an earlier agent left.** They kept their
+  mode. A hook in a mode that is not to be used is now replaced, and what the
+  interface receives meanwhile is dropped.
 - **An interface below one with a policy can get its own.** The kernel refuses an
   XDP program below another. A VLAN's parent that was configured after the VLAN
   stayed without its ingress hook, also after later attempts. The agent now

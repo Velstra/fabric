@@ -475,15 +475,20 @@ pub enum Counter {
     /// was for has a policy that can refuse something, and the rules and the
     /// blocklist cannot be asked about it. Reason subset of EgressDropped.
     EgressTaggedDropped = 60,
+    /// The kernel refused to send a frame on to another interface, because it is
+    /// longer than the MTU there. Mostly TCP segments that the kernel had merged
+    /// before the program saw them in generic mode. Counted on top of the reason
+    /// the frame was sent on for, and only above 1280 bytes.
+    RedirectTooBig = 61,
     /// A tunnel packet from a known peer was not unwrapped: it arrived where a
     /// device may leave a checksum for others to fill in, see
     /// [`crate::overlay::may_unwrap`].
-    OverlayDropChecksum = 61,
+    OverlayDropChecksum = 62,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 62;
+    pub const COUNT: u32 = 63;
 
     /// The array index of this counter.
     #[inline]
@@ -550,7 +555,8 @@ impl Counter {
             58 => Counter::EsBumDelivered,
             59 => Counter::OverlayAliased,
             60 => Counter::EgressTaggedDropped,
-            61 => Counter::OverlayDropChecksum,
+            61 => Counter::RedirectTooBig,
+            62 => Counter::OverlayDropChecksum,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -628,6 +634,7 @@ impl Counter {
             Counter::EsBumDelivered => "es_bum_delivered",
             Counter::OverlayAliased => "overlay_aliased",
             Counter::EgressTaggedDropped => "egress_tagged_dropped",
+            Counter::RedirectTooBig => "redirect_too_big",
             Counter::OverlayDropChecksum => "overlay_drop_checksum",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
@@ -1473,7 +1480,14 @@ mod tests {
         assert_eq!(Counter::OverlayAliased.index(), 59);
         assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
         assert_eq!(Counter::EgressTaggedDropped.index(), 60);
-        assert_eq!(Counter::COUNT, 62);
+        assert_eq!(Counter::RedirectTooBig.index(), 61);
+        assert_eq!(Counter::RedirectTooBig.label(), "redirect_too_big");
+        assert_eq!(Counter::OverlayDropChecksum.index(), 62);
+        assert_eq!(
+            Counter::OverlayDropChecksum.label(),
+            "overlay_drop_checksum"
+        );
+        assert_eq!(Counter::COUNT, 63);
     }
 
     #[test]

@@ -25,6 +25,7 @@ scenario_hook_order() {
   order_restart --iface ow0.20.30 --iface ow0.20 --iface ow0
   order_restart --iface ow0
   order_held
+  order_other_mode
   order_sorted
   order_vanished
   order_occupied
@@ -93,6 +94,8 @@ order_agent() { # mode, then arguments for the agent
 }
 
 order_hook() { python3 -B bond-probe.py hook "$WORKDIR/order.sock" "$1" 2>/dev/null; }
+
+order_is_generic() { case "$(order_hook "$1")" in generic*) ;; *) return 1 ;; esac; }
 
 order_reload() { # interface that has to get its hook
   local i
@@ -175,7 +178,10 @@ order_open() {
 
 # The agent before had hooks on the VLANs only, and pinned them.
 order_restart() { # arguments for the next one, which has all in its configuration
-  section "A zone below a VLAN with a hook of the agent before ($*)"
+  # shellcheck disable=SC2206
+  local first=(${ORDER_FIRST:-ow0.20.30 ow0.20}) next=${ORDER_NEXT:-auto} args=() name
+  for name in "${first[@]}"; do args+=(--iface "$name"); done
+  section "The agent before had hooks on ${first[*]}, the next one is given $* ($next)"
   order_topology
   mkdir -p "$WORKDIR/order-bpf"
   mount -t bpf bpf "$WORKDIR/order-bpf" || { bad "a bpffs to pin state in"; return; }
@@ -187,18 +193,19 @@ order_restart() { # arguments for the next one, which has all in its configurati
   local BIN="$WORKDIR/order-agent" pinned='
 [state]
 persist = true'
-  order_config ow0.20.30 ow0.20
+  order_config "${first[@]}"
   echo "$pinned" >>"$WORKDIR/order.toml"
-  if order_agent auto --iface ow0.20.30 --iface ow0.20; then
+  if order_agent auto "${args[@]}"; then
     agent_stop
     [ -z "${held:-}" ] || order_hold
-    order_stream ow0.20.30
+    order_stream "${first[0]}"
     order_config ow0.20.30 ow0.20 ow0
     echo "$pinned" >>"$WORKDIR/order.toml"
-    if order_agent auto "$@"; then
+    if order_agent "$next" "$@"; then
       order_stream_end
       order_zones ow0.20.30 ow0.20 ow0
       order_open
+      [ "$next" = auto ] || assert_cmd "ow0 has the mode the next agent asks for" -- order_is_generic ow0
       agent_stop
     else
       bad "the agent starts below the hooks of the one before"
@@ -209,6 +216,17 @@ persist = true'
   fi
   umount "$WORKDIR/order-bpf"
   order_gone
+}
+
+# The hook of the agent before is native, and the next one has to be generic.
+# The kernel takes no such hook beside it, and here it does not go by itself.
+order_other_mode() {
+  local held=yes ORDER_HOLD ORDER_NEXT=skb ORDER_FIRST
+  for ORDER_FIRST in ow0 "ow0.20 ow0"; do
+    ORDER_HOLD=""
+    order_restart --iface ow0
+    [ -z "$ORDER_HOLD" ] || { kill "$ORDER_HOLD"; wait "$ORDER_HOLD" 2>/dev/null; }
+  done
 }
 
 # A pinned hook does not go at once when its pin goes. Here it never would,

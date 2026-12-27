@@ -29,6 +29,19 @@ Name the bond with `--iface`, not its members. In native mode the kernel runs th
 - **Set a member down before you remove it from the bond.**
 - **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
 
+### Cards that get generic mode
+
+With `--xdp-mode auto` the agent uses generic mode on these cards, and on a bond with such a member, because a program in native mode would not see every frame or could not take it. With `--xdp-mode driver` it refuses them. The log names the reason.
+
+- **virtio without mergeable receive buffers.** The sixteenth character of `/sys/class/net/DEVICE/device/features` is `1` if the card has them. The host decides: with QEMU, `mrg_rxbuf=on` is the default.
+- **`hv_netvsc`** (Hyper-V) and **`vmxnet3`** (VMware), going by the source of the drivers. This is not tested.
+
+If such a card joins a bond whose program is in native mode, an agent with a configuration or a controller takes the bond to generic mode at its next look, within about two seconds. Until then the program may miss frames the card receives. With `--xdp-mode driver` the bond gets no program and drops everything it receives until the card has left it. An agent that has only `--iface` has to be restarted.
+
+The bond stays in generic mode when the card has left it, also after a restart of an agent whose hooks stay in the kernel. To get native mode back, stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between.
+
+Generic mode is slower. On a bond the program sees no VLAN tags in it, see [Bonds and VLANs](#bonds-and-vlans). Merged TCP segments can slow connections down in it.
+
 ### An interface that gets its policy later
 
 The kernel attaches no XDP program to an interface while one directly above it, such as a VLAN, a bridge or a bond, has one. The agent then takes the programs above off, attaches the new one and puts them back. Until that is done, a filter at the TC ingress hook drops what these interfaces receive. If it fails, the previous state is restored and the agent does not try again until the interfaces above change. An interface that cannot get its program back stays closed. If the agent ends in between, the filter stays, and the next agent removes it when the interface has its program.
@@ -137,6 +150,26 @@ If a guest's port cannot be filtered, for example because another program has th
 
 The next agent on the node knows which ports were taken down, and brings them up once it can filter them. It does not know that after a reboot, with `--persist false` or without a bpffs. An agent without a controller leaves them down as well, and its status does not name them. If a port stays down for that reason, or if you do not start an agent any more, run `ip link set <port> up`. The agent cannot tell whether somebody else wants the port down in the meantime: it brings it up all the same.
 
+### XDP mode
+
+With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP or the [card does not suit it](#cards-that-get-generic-mode). `driver` and `skb` ask for one of the two. Neither can send every frame to every interface, and the kernel drops what does not work. This matters where the datapath itself sends a frame on: between the ports of an overlay segment, between a port and the tunnel, and for a `[[route]]`. What the host routes is not affected.
+
+**Native XDP cannot send to a VLAN, a bridge or a macvlan.** They have no driver that takes the frame. If one is a port of a segment, the frames for it get lost, and if the underlay is one, those into the tunnel. The agent says so on kernel 6.3 and later, and looks again every 10 seconds:
+
+- in its log and its systemd status: `Native XDP on uplink0 cannot deliver to trunk0.20`,
+- on the query socket: `undelivered` answers `trunk0.20 uplink0`, or `none`. If the kernel does not tell, the answer is an error.
+
+Give the segment a port, or the tunnel an interface, without a VLAN. If that is not possible, `--xdp-mode skb` delivers these frames, at the price below. Stop the agent and start it with the new mode. It replaces the hooks that the one before left, and drops what their interfaces receive meanwhile.
+
+**`--xdp-mode skb` puts every hook into generic mode**, not only the one that needs it. With `auto`, a VLAN always runs in it. Besides being slower:
+
+- A program on a VLAN, a bond or a bridge gets TCP segments that the kernel has merged on the device below, and the kernel refuses to send on a frame that is longer than the MTU of the other interface. TCP through such a hook is very slow or stalls. A device with a generic hook of its own merges nothing. The agent changes no setting of the host, but it warns: `Generic XDP on trunk0.20 cannot send on the TCP segments that the kernel merges on trunk0`. The `hooks` query has the devices as `merges_segments`. Turn merging off there: `ethtool -K trunk0 gro off rx-gro-hw off`. The agent looks at `gro` only.
+- That does not help if the frames arrive large, because a sender on the same host, such as a container or a guest, leaves the cutting to its device. Turn it off at the sender: `ethtool -K eth0 tso off gso off`.
+- The program sees no VLAN tags on a bond. See [Bonds and VLANs](#bonds-and-vlans).
+- Tunnel traffic from a virtual link, such as a veth or a virtio card, can arrive without a finished checksum in the outer UDP header. Let a Linux peer send none (`ip link add ... type vxlan ... noudpcsum`). Traffic from a real wire has it.
+
+The counter `redirect_too_big` has the frames that were longer than the MTU of the interface they were for, in both modes. It leaves out frames of up to 1280 bytes, so it misses some if that MTU is smaller. Frames that do not fit into the tunnel count as `overlay_too_big` instead.
+
 ### Tunnels over virtual network cards
 
 A virtual network card can hand over a packet whose checksum is still to be filled in. That cannot be done any more once the outer headers are gone, so the agent unwraps a VXLAN, Geneve or SRv6 packet only if the interface it arrives on delivers finished checksums, or if it goes to a port that is a veth. All others are dropped and counted as `overlay_drop_checksum`.
@@ -159,7 +192,7 @@ The log and the `hooks` query name each interface this limits, and the reason. M
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.
 
-An XDP hook that is taken over keeps its attach mode. To change `--xdp-mode`, run `velstra release-datapath` between two agents.
+An XDP hook that is taken over keeps its attach mode, unless `--xdp-mode` does not allow that mode or the [card does not suit it](#cards-that-get-generic-mode). The agent then takes the hook off and attaches its own. What the interface receives in between is dropped.
 
 This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning, its status says that nothing filters the node once it stops, and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it, and a second one with `--controller` ends. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
 

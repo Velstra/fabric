@@ -355,7 +355,7 @@ fn ask<'a>(name: &str, answer: &'a mut [u8]) -> io::Result<&'a [u8]> {
     Ok(&answer[..received])
 }
 
-fn transfer(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+pub(crate) fn transfer(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     loop {
         if let Ok(length) = usize::try_from(call()) {
             return Ok(length);
