@@ -1789,6 +1789,12 @@ const PROG_GUEST_V6: u32 = 8;
 const PROG_GUEST_V6_STATE: u32 = 9;
 const NEED_GUEST_DELIVERY: u32 = u32::MAX - 1;
 
+/// [`try_srv6_decap`]: this packet is not one to unwrap.
+const SRV6_NO_DECAP: u32 = u32::MAX;
+/// [`try_srv6_decap`]: a bounds check failed. Not to be confused with
+/// [`NEED_GUEST_DELIVERY`], which it returns as well.
+const SRV6_MALFORMED: u32 = u32::MAX - 2;
+
 #[xdp]
 pub fn velstra_guest_delivery(ctx: XdpContext) -> u32 {
     if !ha_permits(ingress::ifindex()) {
@@ -2095,6 +2101,10 @@ pub fn velstra_v6(ctx: XdpContext) -> u32 {
     }
     let before = epoch::snapshot();
     let action = match try_velstra_v6(&ctx) {
+        Ok(NEED_GUEST_DELIVERY) => {
+            unsafe { VELSTRA_PROGS.tail_call(&ctx, PROG_GUEST_DELIVERY) };
+            xdp_action::XDP_DROP
+        }
         Ok(action) => action,
         Err(()) => {
             bump(Counter::Malformed);
@@ -5315,10 +5325,10 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // before the firewall — the SID match is the authorization (we only ever
     // instantiate our own SIDs). A miss falls through to the IPv6 firewall below.
     let decap = try_srv6_decap(ctx, hdr);
-    if decap == u32::MAX - 1 {
+    if decap == SRV6_MALFORMED {
         return Err(());
     }
-    if decap != u32::MAX {
+    if decap != SRV6_NO_DECAP {
         return Ok(decap);
     }
 
@@ -6451,8 +6461,8 @@ fn srv6_config() -> Srv6Config {
 fn try_srv6_decap(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> u32 {
     match try_srv6_decap_inner(ctx, hdr) {
         Ok(Some(action)) => action,
-        Ok(None) => u32::MAX,
-        Err(()) => u32::MAX - 1,
+        Ok(None) => SRV6_NO_DECAP,
+        Err(()) => SRV6_MALFORMED,
     }
 }
 
