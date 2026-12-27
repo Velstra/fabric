@@ -3273,6 +3273,29 @@ fn claim_legacy_napt(
     0
 }
 
+/// What to do with a packet that answers a routed connection: it leaves as it is.
+/// `None` for any other packet.
+#[inline(always)]
+fn routed_reply(flow: &FlowKey, control: u8, fragment_word: u16, ip_id: u16) -> Option<i32> {
+    let key = FirewallKey::ipv4(*flow);
+    if !ct_is_routed_reply(&key, control) {
+        return None;
+    }
+    if ct_record(&key, control, 0).failed() {
+        bump(Counter::FirewallStateWriteFailed);
+        bump(Counter::EgressDropped);
+        return Some(TC_ACT_SHOT as i32);
+    }
+    // Its later fragments leave untranslated too: record the identity.
+    let (src, dst) = (
+        u32::from_ne_bytes(flow.src_ip),
+        u32::from_ne_bytes(flow.dst_ip),
+    );
+    let meta = frag_nat::meta(flow.proto, frag_nat::HOOK_EGRESS, fragment_word, ip_id, 0);
+    frag_nat::note_first(src, dst, meta, src, dst);
+    Some(TC_ACT_OK as i32)
+}
+
 /// Phase 4b **masquerade** (source NAT + NAPT). A packet leaving a masquerade
 /// interface has its source rewritten to that interface's public `wan_ip` and its
 /// source port to a per-flow-unique WAN port, so a private network reaches the
@@ -3351,24 +3374,9 @@ fn masquerade_egress(
     // particular, SNAT of its SYN/ACK changes both endpoint and port, provoking
     // a peer RST. Keep intentional HA WireGuard VIP translation unchanged.
     if !local_wg {
-        let key = FirewallKey::ipv4(FlowKey::new(
-            policy_id, src_addr, dst_addr, src_port, dst_port, proto,
-        ));
-        if ct_is_routed_reply(&key, control) {
-            if ct_record(&key, control, 0).failed() {
-                bump(Counter::FirewallStateWriteFailed);
-                bump(Counter::EgressDropped);
-                return Ok(TC_ACT_SHOT as i32);
-            }
-            // Its later fragments leave untranslated too: record the identity.
-            frag_nat::note_first(
-                u32::from_ne_bytes(src_addr),
-                u32::from_ne_bytes(dst_addr),
-                frag_nat::meta(proto, frag_nat::HOOK_EGRESS, fragment_word, ip_id, 0),
-                u32::from_ne_bytes(src_addr),
-                u32::from_ne_bytes(dst_addr),
-            );
-            return Ok(TC_ACT_OK as i32);
+        let flow = FlowKey::new(policy_id, src_addr, dst_addr, src_port, dst_port, proto);
+        if let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id) {
+            return Ok(verdict);
         }
     }
 
@@ -3451,13 +3459,12 @@ fn masquerade_egress(
     }
     // A lookup can miss an entry that is just being replaced. Asked again only
     // here, where a connection gets its first binding: a reply must not get one.
-    if wan_port == 0 && !local_wg && proto == ip_proto::UDP {
-        let key = FirewallKey::ipv4(FlowKey::new(
-            policy_id, src_addr, dst_addr, src_port, dst_port, proto,
-        ));
-        if ct_is_routed_reply(&key, control) {
-            return Ok(TC_ACT_OK as i32);
-        }
+    if wan_port == 0
+        && !local_wg
+        && proto == ip_proto::UDP
+        && let Some(verdict) = routed_reply(&flow, control, fragment_word, ip_id)
+    {
+        return Ok(verdict);
     }
     if wan_port == 0 {
         let result = if standalone {
