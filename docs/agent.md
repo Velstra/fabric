@@ -38,6 +38,8 @@ With `--xdp-mode auto` the agent uses generic mode on these cards, and on a bond
 
 If such a card joins a bond whose program is in native mode, an agent with a configuration or a controller takes the bond to generic mode at its next look, within about two seconds. Until then the program may miss frames the card receives. An agent that has only `--iface` has to be restarted.
 
+The bond stays in generic mode when the card has left it, also after a restart of an agent whose hooks stay in the kernel. To get native mode back, stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between.
+
 Generic mode is slower. On a bond the program sees no VLAN tags in it, see [Bonds and VLANs](#bonds-and-vlans). Merged TCP segments can slow connections down in it.
 
 ### An interface that gets its policy later
