@@ -6049,7 +6049,8 @@ fn source_is_spoofed(ctx: &XdpContext, meta: &PacketMeta, ifindex: u32, strict: 
         // *reply*.
         (*params).sport = meta.dst_port.to_be();
         (*params).dport = meta.src_port.to_be();
-        (*params).__bindgen_anon_1.tot_len = meta.total_len;
+        // `tot_len` stays 0, for no check against the MTU of the route: a generic
+        // hook sees merged TCP segments, and "too big" says nothing about the source.
         (*params).ifindex = ifindex;
         (*params).__bindgen_anon_3.ipv4_src = u32::from_ne_bytes(meta.dst_addr);
         (*params).__bindgen_anon_4.ipv4_dst = u32::from_ne_bytes(src);
