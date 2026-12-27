@@ -33,6 +33,7 @@ mod link_watch;
 mod local_destination;
 mod logwriter;
 mod mapping;
+mod native_xdp;
 mod notify;
 mod packet_events;
 mod parallel_load;

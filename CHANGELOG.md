@@ -208,6 +208,15 @@
   from a device that is not assigned is dropped. The agent warns if a device
   strips the VLAN tags its VLANs are told apart by. See
   [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **Generic XDP mode on cards that do not run a native program for every frame.**
+  With `--xdp-mode auto` the agent uses it on virtio cards without mergeable
+  receive buffers, on `hv_netvsc` and `vmxnet3`, and on a bond with such a
+  member. With `--xdp-mode driver` it refuses these cards. Generic mode is
+  slower, and on a bond the program sees no VLAN tags in it. See
+  [Cards that get generic mode](docs/agent.md#cards-that-get-generic-mode).
+- **`--xdp-mode` also holds for hooks an earlier agent left.** They kept their
+  mode. A hook in a mode that is not to be used is now replaced, and what the
+  interface receives meanwhile is dropped.
 - **An interface below one with a policy can get its own.** The kernel refuses an
   XDP program below another. A VLAN's parent that was configured after the VLAN
   stayed without its ingress hook, also after later attempts. The agent now

@@ -193,6 +193,47 @@ files() {
   hold_policy "the agent is killed during updates" 3 killed_during_updates
 }
 
+pins() { on_node find /sys/fs/bpf/velstra/links -name "xdp-$1-*" | wc -l; }
+late_is_closed() { ! nse late ping -c1 -W1 192.168.105.10 >/dev/null 2>&1; }
+# The kernel takes no generic program beside a native one, so the next agent has
+# to take the hooks off before it attaches its own.
+other_mode() {
+  section "agent restart — the next agent uses another XDP mode"
+  local late answers
+  agent_end TERM
+  on_node "$BIN" release-datapath >/dev/null
+  STATE="$WORKDIR/state-mode"
+  node_file "" $'[[interface]]\nname = "tap-late"\npolicy = 8'
+  XDP_MODE=auto agent_begin "${AUTO[@]}"
+  wait_for 20 live || { start_failed; return; }
+  wait_for 10 refused || { bad "the file's policy is not in force"; return; }
+  if late_is_closed; then bad "a guest with a policy that passes everything is closed"; fi
+  node_file # a port that nothing names any more
+  wait_for 10 late_is_closed || { bad "a port without a policy is open"; return; }
+  if [ "$(pins drv)" -ge 4 ] && [ "$(pins skb)" = 0 ]; then ok "the hooks are native"; else
+    bad "the hooks are native [$(pins drv) native, $(pins skb) generic]"
+  fi
+  ip netns exec late ping -i 0.01 192.168.105.10 >"$WORKDIR/late.txt" 2>&1 &
+  late=$!
+  _AGENTS+=("$late")
+  hold_policy "the next agent uses generic mode" 3 agent_again TERM 1 "${AUTO[@]}"
+  kill -INT "$late"
+  wait "$late"
+  answers=$(grep -c 'time=' "$WORKDIR/late.txt")
+  if [ "$answers" = 0 ]; then ok "the closed port stays closed"; else
+    bad "the closed port stays closed [$answers answers]"
+  fi
+  if [ "$(pins skb)" -ge 4 ] && [ "$(pins drv)" = 0 ]; then ok "the hooks are generic"; else
+    bad "the hooks are generic [$(pins drv) native, $(pins skb) generic]"
+  fi
+  node_file "" $'[[interface]]\nname = "tap-late"\npolicy = 8'
+  if wait_for 10 nse late ping -c1 -W1 192.168.105.10 >/dev/null; then
+    ok "the closed port opens once it has a policy"
+  else
+    bad "the closed port opens once it has a policy"
+  fi
+}
+
 main() {
   require_root
   require_bin
@@ -209,6 +250,7 @@ main() {
   node_keeper || { echo "error: cannot mount a bpffs" >&2; exit 1; }
   overlay
   files
+  other_mode
 }
 
 main "$@"

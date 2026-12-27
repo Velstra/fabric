@@ -35,6 +35,7 @@ use super::{
     swap_pinned,
 };
 use crate::{
+    hook_order,
     link_index::{is_gone, says_gone},
     persist::{LinkRole, Persist, PinnedHook},
     recovery::{self, Allowed},
@@ -166,9 +167,10 @@ struct Hooks {
 }
 
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
-/// passes in between. After an error `hooks` has what is still on the port. That
-/// is all of them if the programs could not be loaded, but a hook that could not
-/// be switched over is gone.
+/// passes in between. One in a mode that is not to be used on `iface` comes off
+/// first, and a filter at the TC ingress hook stands in for it. After an error
+/// `hooks` has what is still on the port. That is all of them if the programs
+/// could not be loaded, but a hook that could not be switched over is gone.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
@@ -178,13 +180,25 @@ fn close(
 ) -> Result<()> {
     load(ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
     if_nametoindex(iface)?;
+    let modes = mode.candidates_on(iface)?;
+    let before = hooks.ingress.as_ref().map(|(mode, _)| *mode);
+    let is_held = hook_order::has_other_mode(iface, before, modes, persist)?;
+    if is_held {
+        hook_order::hold(ebpf, iface)?;
+        hook_order::detach_pins(iface, persist)?;
+        hooks.ingress = None;
+    }
     let program: &mut Xdp = ebpf
         .program_mut(CLOSED_PROGRAM)
         .ok_or_else(|| anyhow!("missing {CLOSED_PROGRAM}"))?
         .try_into()?;
-    let ingress = attach_with_fallback(program, iface, mode, persist, hooks.ingress.take(), None)?;
+    let ingress = attach_with_fallback(program, iface, modes, persist, hooks.ingress.take(), None)?;
     hooks.ingress = Some(ingress);
     hooks.is_ingress_closed = true;
+    if is_held {
+        // If that fails, attaching the policy tries it again.
+        hook_order::opened(iface);
+    }
     let program: &mut SchedClassifier = ebpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("missing {TC_PROGRAM}"))?
