@@ -591,7 +591,8 @@ enum Copied {
     Mixed,
 }
 
-/// Each failure needs another CPU to write the same connection meanwhile.
+/// Each failure needs another CPU to write the same connection meanwhile, or no
+/// entry at all.
 const COPY_TRIES: u32 = 3;
 
 /// Copy the entry of the scratch slot's key to its state.
@@ -603,12 +604,17 @@ const COPY_TRIES: u32 = 3;
 /// what the entry says must still be the same when it is looked up again. The role
 /// is safe because `reply` itself is compared. The time proves nothing about it:
 /// it is taken before the write, and both directions are written with the same one.
+///
+/// A lookup can also miss an entry that is just being replaced, so it is missing
+/// only if the last try did not find it either.
 #[inline(always)]
 unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
+    let mut copied = Copied::Missing;
     for _ in 0..COPY_TRIES {
         unsafe {
             let Some(old) = FW_FLOWS.get(&(*scratch).key) else {
-                return Copied::Missing;
+                copied = Copied::Missing;
+                continue;
             };
             // Keep this fixed-size map-to-scratch copy as scalar stores. The
             // aggregate assignment becomes an overlap-checking byte loop with
@@ -623,8 +629,9 @@ unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
             core::ptr::write_volatile(&raw mut (*state).windows[0], old.windows[0]);
             core::ptr::write_volatile(&raw mut (*state).windows[1], old.windows[1]);
             core::ptr::write_volatile(&raw mut (*state).track, old.track);
+            copied = Copied::Mixed;
             let Some(now) = FW_FLOWS.get(&(*scratch).key) else {
-                return Copied::Missing;
+                continue;
             };
             if core::ptr::read_volatile(&raw const now.last_seen_ns)
                 == core::ptr::read_volatile(&raw const (*state).last_seen_ns)
@@ -637,7 +644,7 @@ unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
             }
         }
     }
-    Copied::Mixed
+    copied
 }
 
 /// `track` of the other direction's entry, zero if it has none. `None` if another
@@ -665,12 +672,7 @@ unsafe fn record_scratch(scratch: *mut Scratch, control: u8, port: u32) -> State
     unsafe {
         (*scratch).reverse = (*scratch).key.reverse();
         let proto = (*scratch).key.proto;
-        let mut copied = copy_entry(scratch);
-        if copied == Copied::Missing {
-            // A lookup can miss an entry that is just being replaced, and a new
-            // one would say that this packet opened the connection.
-            copied = copy_entry(scratch);
-        }
+        let copied = copy_entry(scratch);
         if copied == Copied::Mixed {
             // Another CPU keeps writing this connection: leave it what it wrote.
             return StatePublication::NoChange;
