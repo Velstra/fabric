@@ -600,8 +600,9 @@ const COPY_TRIES: u32 = 3;
 /// update may reuse that at once: for the other direction of the same connection,
 /// or for another one. A copy made meanwhile is a mixture. It would misjudge the
 /// packet, and published it would make the responder the initiator for good. So
-/// what the entry says must still be the same when it is looked up again. The time
-/// is not enough: both directions of a connection are written with the same one.
+/// what the entry says must still be the same when it is looked up again. The role
+/// is safe because `reply` itself is compared. The time proves nothing about it:
+/// it is taken before the write, and both directions are written with the same one.
 #[inline(always)]
 unsafe fn copy_entry(scratch: *mut Scratch) -> Copied {
     for _ in 0..COPY_TRIES {

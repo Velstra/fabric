@@ -3449,6 +3449,16 @@ fn masquerade_egress(
         wan_port = found;
         existing = true;
     }
+    // A lookup can miss an entry that is just being replaced. Asked again only
+    // here, where a connection gets its first binding: a reply must not get one.
+    if wan_port == 0 && !local_wg && proto == ip_proto::UDP {
+        let key = FirewallKey::ipv4(FlowKey::new(
+            policy_id, src_addr, dst_addr, src_port, dst_port, proto,
+        ));
+        if ct_is_routed_reply(&key, control) {
+            return Ok(TC_ACT_OK as i32);
+        }
+    }
     if wan_port == 0 {
         let result = if standalone {
             napt_domain::allocate(&flow, wan_ip, &layout, bytes)
