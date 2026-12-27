@@ -27,6 +27,13 @@
 //! MAC). Connections through a port-forward or a load-balancer VIP are tracked
 //! under the router-NAT identity (policy 0) and are judged as that namespace.
 //!
+//! Kept as well while its initiator is on a blocklist that is only about what an
+//! address opens ([`ConfigFlags::BLOCKLIST_INGRESS_ONLY`]): the datapath refuses
+//! each of its packets, and does so because the entry says who opened the
+//! connection. Without the entry the next UDP packet from the other side would
+//! open it anew, and what the listed address sends would be answers. Once the
+//! address is off the list, the rules decide again.
+//!
 //! The policy is published first, then the walk runs: a packet that races a
 //! deletion meets the new policy. Deletion is the one the expiry collector
 //! uses — remove the entry — so state replication sends it to the peer as a
@@ -35,9 +42,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap as StdHashMap, HashSet};
 
 use velstra_common::{
-    ConfigFlags, FirewallKey, FirewallState, FlowKey, GlobalConfig, PolicyId, PortFwd,
-    Revalidation, RuleTables, ScopedAddr, ScopedDstPortKey, ScopedPortKey, ScopedSrcPortKey,
-    ip_proto, lpm_key_addr, mask_v4, opening_verdict_v4, revalidate,
+    Action, ConfigFlags, Counter, FirewallKey, FirewallState, FlowKey, GlobalConfig, PolicyId,
+    PortFwd, Revalidation, RuleTables, ScopedAddr, ScopedDstPortKey, ScopedPortKey,
+    ScopedSrcPortKey, Verdict, ip_proto, lpm_key_addr, mask_v4, opening_verdict_v4, revalidate,
 };
 use velstra_config::PolicyConfig;
 
@@ -126,6 +133,15 @@ struct Zone {
     /// A MAC verdict outranks every rule and the entry does not record the
     /// sender's MAC, so such a zone's connections cannot be judged.
     mac_rules: bool,
+}
+
+impl Zone {
+    /// Whether `verdict` is this zone's blocklist refusing what a listed address
+    /// opens, while its answers are let in.
+    fn lists_opener(&self, verdict: Verdict) -> bool {
+        self.global.has_flag(ConfigFlags::BLOCKLIST_INGRESS_ONLY)
+            && verdict.counter == Counter::DroppedBlocklist
+    }
 }
 
 /// One published policy: the tries as written and each zone's settings.
@@ -333,7 +349,9 @@ pub(crate) fn judge(
             ifindex,
             forwards.open(&flow),
         );
-        if revalidate(then, now) == Revalidation::Keep {
+        // Kept for the blocklist's sake so far, whatever the rules said.
+        let was_listed = before.lists_opener(then) && now.action != Action::Pass;
+        if after.lists_opener(now) || !was_listed && revalidate(then, now) == Revalidation::Keep {
             continue;
         }
         let placed = match ingress {
@@ -353,7 +371,7 @@ pub(crate) fn judge(
 mod tests {
     use std::collections::HashMap as StdHashMap;
 
-    use velstra_common::{Action, Cidr4, PortKey};
+    use velstra_common::{Cidr4, PortKey};
     use velstra_config::ResolvedRule;
 
     use super::*;
@@ -546,6 +564,51 @@ mod tests {
         let (outcome, _) = run(&before, &after, &entries, &none());
         assert!(outcome.ended.is_empty());
         assert_eq!(outcome.unplaced, 0);
+    }
+
+    /// `zone` with ALICE on a blocklist that is about what an address opens.
+    fn listing_alice(mut zone: PolicyConfig, flags: u32) -> PolicyConfig {
+        zone.global = GlobalConfig::new(Action::Drop, ConfigFlags::STATEFUL | flags);
+        zone.blocklist = vec![Cidr4 {
+            octets: ALICE,
+            prefix: 32,
+        }];
+        zone
+    }
+
+    #[test]
+    fn a_listed_address_keeps_the_entry_that_says_it_opened_the_connection() {
+        let entries = connection(ZONE, ALICE, SERVER, 22);
+        let admitted = zone(Action::Drop, vec![allow_from(ALICE, 22)]);
+        let refused = zone(Action::Drop, Vec::new());
+        let inbound = ConfigFlags::BLOCKLIST_INGRESS_ONLY;
+        // Without the entry the next packet from the inside would open the
+        // connection, and what the listed address sends would be answers. Also
+        // if its rule goes at the same time.
+        for after in [&admitted, &refused] {
+            let after = [listing_alice(after.clone(), inbound)];
+            let (outcome, _) = run(std::slice::from_ref(&admitted), &after, &entries, &none());
+            assert!(outcome.ended.is_empty());
+        }
+        // A list for both directions refuses the answers as well.
+        let both = [listing_alice(admitted.clone(), 0)];
+        let (outcome, _) = run(&[admitted], &both, &entries, &none());
+        assert_eq!(ended(&outcome), [ALICE]);
+    }
+
+    #[test]
+    fn an_address_no_longer_listed_keeps_only_what_the_rules_admit() {
+        let entries = connection(ZONE, ALICE, SERVER, 22);
+        let admitted = zone(Action::Drop, vec![allow_from(ALICE, 22)]);
+        let refused = zone(Action::Drop, Vec::new());
+        let inbound = ConfigFlags::BLOCKLIST_INGRESS_ONLY;
+        for before in [&admitted, &refused] {
+            let before = [listing_alice(before.clone(), inbound)];
+            let (outcome, _) = run(&before, std::slice::from_ref(&refused), &entries, &none());
+            assert_eq!(ended(&outcome), [ALICE]);
+            let (outcome, _) = run(&before, std::slice::from_ref(&admitted), &entries, &none());
+            assert!(outcome.ended.is_empty());
+        }
     }
 
     #[test]
