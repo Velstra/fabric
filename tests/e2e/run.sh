@@ -686,6 +686,9 @@ s.bind(("fd00:100::1", 40000)); s.sendto(b"x", ("fd00:100::2", 5000))'
 # for XDP, so the kernel refuses a redirect to it from a native program.
 # Sets up the hosts and tenants, and the configuration vlan.toml.
 overlay_vlan_topology() { # veth|bond, what the underlay is
+  local ns dev umac csum="" far_mac="02:00:00:00:0b:02"
+  # The scenarios with this topology run one after the other.
+  for ns in ovh ovv ovl ovu; do ip netns del "$ns" 2>/dev/null || true; done
   ns_add ovh # host (VTEP)
   ns_add ovv # tenant VM behind the VLAN
   ns_add ovl # tenant VM on the same host
@@ -694,9 +697,13 @@ overlay_vlan_topology() { # veth|bond, what the underlay is
   veth_pair ovh tap1 - ovl eth0 192.168.100.3/24
   case "$1" in
     veth) veth_pair ovh uplink0 10.20.0.1/24 ovu under0 10.20.0.2/24 ;;
-    bond) bond_underlay ;;
+    bond)
+      bond_underlay
+      # Over these links nobody completes the checksum of the outer header, and
+      # in generic mode the kernel then drops the frame that was in the tunnel.
+      csum=noudpcsum
+      ;;
   esac
-  local ns dev umac far_mac="02:00:00:00:0b:02"
   # The program has to see the tag in the frame, and a native redirect into a
   # veth needs NAPI on its far end.
   for dev in "ovh trunk0" "ovv eth0" "ovl eth0" "ovu under0"; do
@@ -709,8 +716,9 @@ overlay_vlan_topology() { # veth|bond, what the underlay is
   nse ovv ip link set eth0.20 up
   nse ovv ip addr add 192.168.100.1/24 dev eth0.20
   umac="$(nse ovu cat /sys/class/net/under0/address)"
+  # shellcheck disable=SC2086 # nothing, or one word
   nse ovu ip link add vx0 address "$far_mac" mtu 1400 type vxlan id 5000 \
-    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0 $csum
   nse ovu ip addr add 192.168.100.2/24 dev vx0
   nse ovu ip link set vx0 up
   _no_offload ovu vx0

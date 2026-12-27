@@ -346,16 +346,14 @@ fn messages(mut datagram: &[u8], visit: &mut impl FnMut(u16, &[u8]) -> Result<()
             "invalid netlink message length"
         );
         let message = &datagram[..length];
-        match i32::from(u16::from_ne_bytes(message[4..6].try_into()?)) {
+        let kind = i32::from(u16::from_ne_bytes(message[4..6].try_into()?));
+        if matches!(kind, libc::NLMSG_DONE | libc::NLMSG_ERROR) {
             // Both begin with an error number, zero if all went well.
-            kind @ (libc::NLMSG_DONE | libc::NLMSG_ERROR) => {
-                let code = message.get(HEADER..GENERIC).context("truncated end")?;
-                return match i32::from_ne_bytes(code.try_into()?) {
-                    0 => Ok(kind == libc::NLMSG_DONE),
-                    code => Err(io::Error::from_raw_os_error(-code).into()),
-                };
-            }
-            _ => {}
+            let code = message.get(HEADER..GENERIC).context("truncated end")?;
+            return match i32::from_ne_bytes(code.try_into()?) {
+                0 => Ok(kind == libc::NLMSG_DONE),
+                code => Err(io::Error::from_raw_os_error(-code).into()),
+            };
         }
         attributes(
             message.get(GENERIC..).context("truncated message")?,
@@ -376,15 +374,19 @@ mod tests {
         underlay_iface = "uplink"
         [[interface]]
         name = "port"
+        policy = 0
         vni = 10
         [[interface]]
         name = "port.20"
+        policy = 0
         vni = 10
         [[interface]]
         name = "other"
+        policy = 0
         vni = 11
         [[interface]]
         name = "plain"
+        policy = 0
         [[mac_route]]
         vni = 10
         mac = "02:00:00:00:00:01"
@@ -447,9 +449,10 @@ mod tests {
     fn a_static_route_is_reached_from_everywhere() {
         let route = r#"
             [[route]]
-            dst = "198.51.100.0/24"
+            dest = "198.51.100.0/24"
             out_iface = "lan.5"
-            dst_mac = "02:00:00:00:00:03"
+            via_mac = "02:00:00:00:00:03"
+            src_mac = "02:00:00:00:00:04"
         "#;
         let modes = modes(&format!("{VNI}{route}"), "lan.5");
         assert_eq!(modes.of("plain"), AttachMode::Skb);

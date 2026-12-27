@@ -146,6 +146,8 @@ So `auto` attaches in generic mode where frames can go to such an interface. If 
 - in its log and its systemd status: `Native XDP on uplink0 cannot deliver to trunk0.20`,
 - on the query socket: `undelivered` answers `trunk0.20 uplink0`, or `none`. If the kernel does not tell, the answer is an error.
 
+Tunnel traffic that comes over a virtual link from the same host, such as a veth, can arrive without a finished checksum in the outer UDP header. In generic mode the kernel drops such a frame after the agent has unwrapped it. Let the peer send none (`ip link add ... type vxlan ... noudpcsum`) or compute it itself (`ethtool -K DEVICE tx off`). Traffic from a real wire has it.
+
 Then stop the agent, run `velstra release-datapath` and start it again. Nothing filters the node in between. With `--xdp-mode driver` or a kernel before 6.3, use `--xdp-mode skb`.
 
 Open: a change of the mode without that gap, and a measurement of what generic mode costs on the underlay. It is slower, and it applies to all traffic that arrives at the interface. If you need native XDP there, give the segment a port without a VLAN.
