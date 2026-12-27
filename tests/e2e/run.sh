@@ -531,7 +531,7 @@ scenario_overlay_checksums() {
   mkdir -p "$dir"
   mkfifo "$dir/in"
   ip netns exec cks python3 -B checksum-probe.py card0 porta "$card_mac" "$port_mac,$veth_mac" \
-    <"$dir/in" >"$dir/out" 2>"$dir/err" &
+    other0 guest0 guest1 <"$dir/in" >"$dir/out" 2>"$dir/err" &
   local probe=$!
   exec 7>"$dir/in"
   local i
@@ -542,6 +542,7 @@ scenario_overlay_checksums() {
   nse cks ip addr add 10.20.0.1/24 dev card0.10
   nse cks ip link set card0.10 up
   nse cks ip link set porta up
+  for i in other0 guest0 guest1; do nse cks ip link set "$i" address "$card_mac" up; done
   veth_pair cks portb - ckt e0 192.168.100.1/24
   nse ckt ip link set e0 address "$veth_mac"
   cat >"$dir/node.toml" <<-EOF
@@ -560,6 +561,14 @@ scenario_overlay_checksums() {
 	policy = 0
 	vni = 5000
 	bind_mac = "$veth_mac"
+	[[interface]]
+	name = "guest0"
+	policy = 0
+	vni = 5000
+	[[interface]]
+	name = "guest1"
+	policy = 0
+	guest = true
 	[[mac_route]]
 	vni = 5000
 	mac = "02:00:00:00:0b:02"
@@ -567,7 +576,9 @@ scenario_overlay_checksums() {
 	via_mac = "02:00:00:00:00:02"
 	out_iface = "card0.10"
 	EOF
-  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- --iface card0.10 --iface porta --iface portb \
+  local iface ifaces=()
+  for iface in card0.10 porta portb other0 guest0 guest1; do ifaces+=(--iface "$iface"); done
+  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- "${ifaces[@]}" \
     --config "$dir/node.toml" || { bad "agent start"; exec 7>&-; return; }
   local before after count=0 sent=0
   before=$(nse ckt cat /sys/class/net/e0/statistics/rx_packets)
@@ -614,7 +625,7 @@ scenario_overlay_checksums() {
   fi
   agent_stop
 
-  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- --iface card0.10 --iface porta --iface portb \
+  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- "${ifaces[@]}" \
     --underlay-checksums finished --query-socket "$WORKDIR/query.sock" \
     --config "$dir/node.toml" || { bad "agent start"; exec 7>&-; return; }
   count=$(grep -c frames "$dir/out")
@@ -628,6 +639,23 @@ scenario_overlay_checksums() {
     "frames 0 "* | "") bad "the operator vouches for the underlay: the tap gets the frame ($answer)" ;;
     *) ok "the operator vouches for the underlay: the tap gets the frame" ;;
   esac
+  # They are cards of the same kind, but the option is about the underlay only.
+  local other
+  for other in other0 guest0 guest1; do
+    count=$(grep -c frames "$dir/out")
+    echo "10.20.0.2 none $other" >&7
+    for i in $(seq 1 30); do
+      [ "$(grep -c frames "$dir/out")" -gt "$count" ] && break
+      sleep 0.1
+    done
+    answer=$(grep frames "$dir/out" | sed -n "$((count + 1))p")
+    if [ "$answer" = "frames 0 outside 0 sent 2" ]; then
+      ok "it does not hold for $other: the tap gets no tunnel frame from there"
+    else
+      bad "it does not hold for $other: the tap gets no tunnel frame from there ($answer)"
+    fi
+  done
+  assert_ge "$LAST_LOG" overlay_drop_checksum 3 "each of these is counted"
   if grep -q 'arrive on card0.10 are unwrapped for every port' "$LAST_LOG"; then
     ok "the log says at the start that nothing is checked on the interface"
   else

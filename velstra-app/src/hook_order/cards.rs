@@ -105,7 +105,6 @@ impl Hooks<'_> {
 
     fn warn_about_tunnels(&mut self) {
         let mut warnings = BTreeMap::new();
-        let underlay = xdp_devices::lock(self.devices).underlay();
         for iface in (self.tunnels.iter()).filter(|iface| self.links.contains_key(*iface)) {
             let open = match xdp_devices::lock(self.devices).open_checksums(iface) {
                 Ok(open) if open.is_empty() => continue,
@@ -119,6 +118,7 @@ impl Hooks<'_> {
                 .map(|(device, source)| self.why_open(iface, device, *source))
                 .collect();
             let reasons = reasons.join("; ");
+            let underlay = xdp_devices::lock(self.devices).underlay(iface);
             warnings.insert(iface.clone(), about(iface, &open, underlay, &reasons));
         }
         for (iface, warning) in &warnings {
@@ -338,8 +338,11 @@ impl Hooks<'_> {
 
     pub(super) fn tell_devices(&self) {
         let covered = self.order.cards.covered();
-        if let Err(error) = xdp_devices::lock(self.devices).cover(covered, !self.tunnels.is_empty())
-        {
+        // What the operator says about the underlay is not about a guest.
+        let underlays = (self.tunnels.difference(&self.guests)).cloned().collect();
+        let has_tunnels = !self.tunnels.is_empty();
+        let told = xdp_devices::lock(self.devices).cover(covered, has_tunnels, underlays);
+        if let Err(error) = told {
             warn!("{error:#}");
         }
     }

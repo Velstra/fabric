@@ -168,7 +168,7 @@ Give the segment a port, or the tunnel an interface, without a VLAN. If that is 
 - The program sees no VLAN tags on a bond. See [Bonds and VLANs](#bonds-and-vlans).
 - Tunnel traffic from a virtual link, such as a veth or a virtio card, can arrive without a finished checksum in the outer UDP header. Let a Linux peer send none (`ip link add ... type vxlan ... noudpcsum`). Traffic from a real wire has it. The agent cannot see what a peer does, so ports that are not a veth need [an option as well](#tunnels-over-virtual-network-cards).
 
-The counter `redirect_too_big` has the frames that were longer than the MTU of the interface they were for, in both modes. It leaves out frames of up to 1280 bytes, so it misses some if that MTU is smaller. Frames that do not fit into the tunnel count as `overlay_too_big` instead.
+The counter `redirect_too_big` has the frames that were longer than the MTU of the interface they were for, in both modes. There are two causes: the segments were merged, by the kernel in front of a generic hook or by a sender on the same host, or the two interfaces have different MTUs. It leaves out frames of up to 1280 bytes, so it misses some if that MTU is smaller. Frames that do not fit into the tunnel count as `overlay_too_big` instead.
 
 ### Tunnels over virtual network cards
 
@@ -191,7 +191,9 @@ Only virtio cards, veths and taps are tested. The rest, hardware cards, their vi
 
 The log and the `hooks` query name each interface this limits, and the reason.
 
-Multihoming, and ports that are a VLAN, belong to a virtual machine or sit behind a bridge of the host, need an interface that delivers finished checksums. If that is a virtual one and you control every sender on it, say so with `velstra run --underlay-checksums finished`. The agent then unwraps for every port and does not check. If a sender leaves a checksum open all the same, the port that gets the packet can fail. The agent logs a warning at each start, and the `hooks` query has it too. The option does not cover `rx-udp-gro-forwarding`, because that happens on this host, whatever the sender does.
+Multihoming, and ports that are a VLAN, belong to a virtual machine or sit behind a bridge of the host, need an interface that delivers finished checksums. If that is a virtual one and you control every sender on it, say so with `velstra run --underlay-checksums finished`. The agent then unwraps for every port and does not check. If a sender leaves a checksum open all the same, the port that gets the packet can fail. The agent logs a warning at each start, and the `hooks` query has it too. The option is about the interfaces of the tunnels only (`underlay_iface` and each `out_iface`). It does not hold for other interfaces, nor for one that has a `vni` or `guest = true` itself. It does not cover `rx-udp-gro-forwarding`, because that happens on this host, whatever the sender does.
+
+With persistence, a hook that a previous agent left goes on by what that agent was told. If you take the option away, it ends for each hook when the new agent has taken it over, not while that agent cannot start or has no configuration.
 
 ### While no agent runs
 

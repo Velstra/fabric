@@ -1424,6 +1424,7 @@ impl Firewall {
             mode,
             configured: configured_interfaces(cfg, ifaces),
             tunnels: tunnel_interfaces(cfg),
+            guests: guest_interfaces(cfg),
         };
         for iface in &in_order {
             if !hooks.links.contains_key(iface) {
@@ -2244,6 +2245,7 @@ impl Firewall {
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
             tunnels: tunnel_interfaces(&self.applied),
+            guests: guest_interfaces(&self.applied),
         }
     }
 
@@ -7428,7 +7430,14 @@ fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
         || policy.has_flag(ConfigFlags::EGRESS_DROP_ICMP)
 }
 
-/// The interfaces the XDP hook belongs on.
+/// The interfaces that belong to a tenant or have a guest behind them.
+fn guest_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
+    (cfg.interfaces.iter())
+        .filter(|port| port.vni != 0 || port.guest & PORT_GUEST != 0)
+        .map(|port| port.name.clone())
+        .collect()
+}
+
 /// The interfaces that tunnel packets leave by, and so arrive on.
 fn tunnel_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -7449,6 +7458,7 @@ fn tunnel_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
     names
 }
 
+/// The interfaces the XDP hook belongs on.
 fn configured_interfaces(cfg: &RuntimeConfig, primary: &[String]) -> BTreeSet<String> {
     let named = cfg.interfaces.iter().map(|interface| &interface.name);
     named.chain(primary).cloned().collect()
@@ -9731,20 +9741,6 @@ mod tests {
     /// claimed otherwise, and nothing in the configuration hinted at why.
     #[test]
     fn a_stateful_deny_by_default_policy_brings_the_egress_hook() {
-        let iface = |name: &str, policy: PolicyId| ResolvedInterface {
-            name: name.into(),
-            policy,
-            dhcp_client: false,
-            vni: 0,
-            masquerade: false,
-            snat_address: None,
-            mss: 0,
-            cgnat: CgnatLayout::default(),
-            binding: None,
-            guest: 0,
-            rate_limit_mbit: None,
-            activate: false,
-        };
         let policy = |id: PolicyId, action: Action, stateful: bool| PolicyConfig {
             mac_rules: Vec::new(),
             id,
@@ -9803,6 +9799,45 @@ mod tests {
             ..iface("eth0", 1)
         }];
         assert_eq!(egress_interfaces(&cfg, &["eth0".into()], true), ["eth0"]);
+    }
+
+    fn iface(name: &str, policy: PolicyId) -> ResolvedInterface {
+        ResolvedInterface {
+            name: name.into(),
+            policy,
+            dhcp_client: false,
+            vni: 0,
+            masquerade: false,
+            snat_address: None,
+            mss: 0,
+            cgnat: CgnatLayout::default(),
+            binding: None,
+            guest: 0,
+            rate_limit_mbit: None,
+            activate: false,
+        }
+    }
+
+    #[test]
+    fn a_port_with_a_segment_or_a_guest_is_no_mere_underlay() {
+        let mut cfg = RuntimeConfig::passthrough();
+        cfg.interfaces = vec![
+            iface("eth0", 0),
+            ResolvedInterface {
+                vni: 7,
+                ..iface("segment", 0)
+            },
+            ResolvedInterface {
+                guest: PORT_GUEST,
+                ..iface("guest", 0)
+            },
+            ResolvedInterface {
+                guest: PORT_POLICED,
+                ..iface("policed", 0)
+            },
+        ];
+        let names = ["guest", "segment"].map(str::to_owned);
+        assert_eq!(guest_interfaces(&cfg), BTreeSet::from(names));
     }
 
     #[test]

@@ -618,6 +618,12 @@ fn start(
         ha::prepare_guard(initial)?;
     }
     let ha_state = ha::State::new(initial.ha.clone())?;
+    if args.underlay_checksums == UnderlayChecksums::Finished {
+        warn!(
+            "`--underlay-checksums finished`: tunnel packets that arrive on the interfaces of \
+             tunnels are unwrapped without a look at their checksums"
+        );
+    }
     let firewall = Firewall::load_and_attach(
         &args.iface,
         args.xdp_mode,

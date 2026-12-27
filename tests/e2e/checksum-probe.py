@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Tunnel frames with a checksum left open, for `overlay_checksums` in run.sh.
 
-    checksum-probe.py CARD PORT CARD_MAC PORT_MAC[,PORT_MAC...]
+    checksum-probe.py CARD PORT CARD_MAC PORT_MAC[,PORT_MAC...] [OTHER...]
 
-Makes the taps CARD and PORT and prints "ready". For each line on standard input,
-`SOURCE NOTE`, it sends one frame per PORT_MAC into CARD, as a peer with the
-address SOURCE would, with a VLAN tag for VLAN 10. NOTE says what is noted about
+Makes the taps CARD, PORT and each OTHER and prints "ready". For each line on
+standard input, `SOURCE NOTE [OTHER]`, it sends one frame per PORT_MAC into CARD, as
+a peer with the address SOURCE would, with a VLAN tag for VLAN 10, or into OTHER
+without a tag. NOTE says what is noted about
 the checksum: `none`, or START:OFFSET, counted from the start of the frame. A
 negative START counts from its end. Then it prints what PORT was given:
 `frames N outside M sent K`, where M are those whose note points outside the frame
-and K the frames that the kernel took at CARD. It refuses some notes there.
+and K the frames that the kernel took. It refuses some notes there.
 """
 import errno
 import fcntl
@@ -59,11 +60,12 @@ def udp(sport, dport, body):
     return struct.pack("!HHHH", sport, dport, 8 + len(body), 0) + body
 
 
-def tunnel_frame(source, card, port):
+def tunnel_frame(source, card, port, tagged):
     inner = mac(port) + mac("02:00:00:00:0b:02") + b"\x08\x00"
     inner += ipv4("192.168.100.2", "192.168.100.1", udp(7001, 7000, b"m" * 200))
     outer = udp(40000, 4789, struct.pack("!II", 0x08000000, 5000 << 8) + inner)
-    head = mac(card) + mac("02:00:00:00:00:02") + struct.pack("!HHH", 0x8100, 10, 0x0800)
+    tag = struct.pack("!HH", 0x8100, 10) if tagged else b""
+    head = mac(card) + mac("02:00:00:00:00:02") + tag + b"\x08\x00"
     return head + ipv4(source, OWN, outer)
 
 
@@ -93,15 +95,17 @@ def received(port, seconds):
 
 def main():
     card, port = tap(sys.argv[1]), tap(sys.argv[2])
+    others = {name: tap(name) for name in sys.argv[5:]}
     print("ready", flush=True)
     for line in sys.stdin:
-        source, note = line.split()
+        source, note, *other = line.split()
+        into = others[other[0]] if other else card
         received(port, 0.1)
         sent = 0
         for target in sys.argv[4].split(","):
-            frame = tunnel_frame(source, sys.argv[3], target)
+            frame = tunnel_frame(source, sys.argv[3], target, not other)
             try:
-                os.write(card, noted(note, len(frame)) + frame)
+                os.write(into, noted(note, len(frame)) + frame)
                 sent += 1
             except OSError as error:
                 if error.errno != errno.EINVAL:

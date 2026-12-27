@@ -95,6 +95,8 @@ pub struct Hooks<'a> {
     pub configured: BTreeSet<String>,
     /// Those that tunnel packets arrive on.
     pub tunnels: BTreeSet<String>,
+    /// Those that belong to a tenant or have a guest behind them.
+    pub guests: BTreeSet<String>,
 }
 
 impl Hooks<'_> {

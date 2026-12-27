@@ -85,6 +85,8 @@ pub struct XdpDevices {
     covered: BTreeSet<u32>,
     /// Whether there are tunnels at all.
     has_tunnels: bool,
+    /// The interfaces that `underlay` is about. It says nothing about others.
+    underlays: BTreeSet<String>,
     underlay: checksums::UnderlayChecksums,
 }
 
@@ -126,6 +128,7 @@ impl XdpDevices {
             checksums_written: Table::new(),
             covered: BTreeSet::new(),
             has_tunnels: false,
+            underlays: BTreeSet::new(),
             underlay,
         })))
     }
@@ -262,6 +265,9 @@ impl XdpDevices {
         crate::firewall::rename(&mut self.hooked, names, |_, _| {});
         crate::firewall::rename(&mut self.failed, names, |_, _| {});
         crate::firewall::rename(&mut self.misses_tags, names, |_, _| {});
+        self.underlays = (std::mem::take(&mut self.underlays).into_iter())
+            .map(|name| names.get(&name).cloned().unwrap_or(name))
+            .collect();
         self.tags_due = true;
     }
 
@@ -285,13 +291,20 @@ impl XdpDevices {
         self.write_checksums().and(devices)
     }
 
-    /// The cards that have a native program besides those of the firewall.
-    pub fn cover(&mut self, cards: BTreeSet<u32>, has_tunnels: bool) -> Result<()> {
-        if self.covered == cards && self.has_tunnels == has_tunnels {
+    /// The cards that have a native program besides those of the firewall, whether
+    /// there are tunnels, and which interfaces are nothing but an underlay.
+    pub fn cover(
+        &mut self,
+        cards: BTreeSet<u32>,
+        has_tunnels: bool,
+        underlays: BTreeSet<String>,
+    ) -> Result<()> {
+        if self.covered == cards && self.has_tunnels == has_tunnels && self.underlays == underlays {
             return Ok(());
         }
         self.covered = cards;
         self.has_tunnels = has_tunnels;
+        self.underlays = underlays;
         self.write_checksums()
     }
 
@@ -308,8 +321,13 @@ impl XdpDevices {
         checksums::open(iface, &|name| self.is_covered(name))
     }
 
-    pub fn underlay(&self) -> checksums::UnderlayChecksums {
-        self.underlay
+    /// What the operator says about `iface`.
+    pub fn underlay(&self, iface: &str) -> checksums::UnderlayChecksums {
+        if self.underlays.contains(iface) {
+            self.underlay
+        } else {
+            checksums::UnderlayChecksums::Checked
+        }
     }
 
     fn runs_natively(&self, name: &str) -> bool {
@@ -328,7 +346,7 @@ impl XdpDevices {
         for (name, (_, seen)) in self.hooked.iter().filter(|_| self.has_tunnels) {
             let Some(index) = seen.index else { continue };
             let bits = match self.open_checksums(name) {
-                Ok(open) => checksums::bits(name, &open, self.underlay),
+                Ok(open) => checksums::bits(name, &open, self.underlay(name)),
                 Err(error) => {
                     log::debug!("looking below {name}: {error}");
                     self.checksums_written.get(&index).copied().unwrap_or(0)
