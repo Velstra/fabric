@@ -150,14 +150,14 @@ The next agent on the node knows which ports were taken down, and brings them up
 
 ### XDP mode
 
-With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP. `driver` and `skb` ask for one of the two. Neither can send every frame to every interface, and the kernel drops what does not work. This matters where the datapath itself sends a frame on: between the ports of an overlay segment, between a port and the tunnel, and for a `[[route]]`. What the host routes is not affected.
+With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP or the [card does not suit it](#cards-that-get-generic-mode). `driver` and `skb` ask for one of the two. Neither can send every frame to every interface, and the kernel drops what does not work. This matters where the datapath itself sends a frame on: between the ports of an overlay segment, between a port and the tunnel, and for a `[[route]]`. What the host routes is not affected.
 
 **Native XDP cannot send to a VLAN, a bridge or a macvlan.** They have no driver that takes the frame. If one is a port of a segment, the frames for it get lost, and if the underlay is one, those into the tunnel. The agent says so on kernel 6.3 and later, and looks again every 10 seconds:
 
 - in its log and its systemd status: `Native XDP on uplink0 cannot deliver to trunk0.20`,
 - on the query socket: `undelivered` answers `trunk0.20 uplink0`, or `none`. If the kernel does not tell, the answer is an error.
 
-Give the segment a port, or the tunnel an interface, without a VLAN. If that is not possible, `--xdp-mode skb` delivers these frames, at the price below. A running agent changes no mode: stop it, run `velstra release-datapath` and start it with the new mode. Nothing filters the node in between.
+Give the segment a port, or the tunnel an interface, without a VLAN. If that is not possible, `--xdp-mode skb` delivers these frames, at the price below. Stop the agent and start it with the new mode. It replaces the hooks that the one before left, and drops what their interfaces receive meanwhile.
 
 **`--xdp-mode skb` puts every hook into generic mode**, not only the one that needs it. With `auto`, a VLAN always runs in it. Besides being slower:
 
