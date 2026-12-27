@@ -475,11 +475,15 @@ pub enum Counter {
     /// was for has a policy that can refuse something, and the rules and the
     /// blocklist cannot be asked about it. Reason subset of EgressDropped.
     EgressTaggedDropped = 60,
+    /// A tunnel packet from a known peer was not unwrapped: it arrived where a
+    /// device may leave a checksum for others to fill in, see
+    /// [`crate::overlay::may_unwrap`].
+    OverlayDropChecksum = 61,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 61;
+    pub const COUNT: u32 = 62;
 
     /// The array index of this counter.
     #[inline]
@@ -546,6 +550,7 @@ impl Counter {
             58 => Counter::EsBumDelivered,
             59 => Counter::OverlayAliased,
             60 => Counter::EgressTaggedDropped,
+            61 => Counter::OverlayDropChecksum,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -623,6 +628,7 @@ impl Counter {
             Counter::EsBumDelivered => "es_bum_delivered",
             Counter::OverlayAliased => "overlay_aliased",
             Counter::EgressTaggedDropped => "egress_tagged_dropped",
+            Counter::OverlayDropChecksum => "overlay_drop_checksum",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1467,7 +1473,7 @@ mod tests {
         assert_eq!(Counter::OverlayAliased.index(), 59);
         assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
         assert_eq!(Counter::EgressTaggedDropped.index(), 60);
-        assert_eq!(Counter::COUNT, 61);
+        assert_eq!(Counter::COUNT, 62);
     }
 
     #[test]

@@ -117,8 +117,9 @@ pub use overlay::{
     GENEVE_PORT, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT,
     ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite, LocalMac, LocalMacKey, MAX_FLOOD_VTEPS,
     MacFdbKey, ND_NA_MSG_LEN, NaReply, NdKey, OVERLAY_OUTER_LEN, OverlayConfig, TunnelEndpoint,
-    TunnelKey, VXLAN_PORT, build_encap, decode_vni, encap_kind, icmpv6_checksum, is_overlay_dport,
-    overlay_src_port, plan_arp_reply, plan_irb, plan_na_reply, write_encap,
+    TunnelKey, VXLAN_PORT, build_encap, checksums, decode_vni, encap_kind, icmpv6_checksum,
+    is_overlay_dport, may_unwrap, overlay_src_port, plan_arp_reply, plan_irb, plan_na_reply,
+    write_encap,
 };
 pub use packet::{
     ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_ENFORCE_MAC,

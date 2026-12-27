@@ -29,6 +29,10 @@ use crate::{
 
 pub const MAP: &str = "XDP_DEVICES";
 pub const TAGS: &str = "TAGS_SEEN";
+pub const CHECKSUMS: &str = "CHECKSUMS";
+
+pub mod checksums;
+mod features;
 
 /// How long to wait before something that failed is tried again, and at least
 /// between two looks at the VLAN tags.
@@ -74,6 +78,13 @@ pub struct XdpDevices {
     beside: BTreeSet<u32>,
     /// Why the last attempt to attach to an interface failed.
     failed: BTreeMap<String, String>,
+    /// What the data plane knows about checksums, by interface index.
+    checksums: HashMap<MapData, u32, u32>,
+    checksums_written: Table,
+    /// Cards with a native program that is not the firewall's.
+    covered: BTreeSet<u32>,
+    /// Whether there are tunnels at all.
+    has_tunnels: bool,
 }
 
 /// The packets that each VLAN above an interface has received.
@@ -110,6 +121,10 @@ impl XdpDevices {
             misses_tags: BTreeMap::new(),
             acted_on: BTreeMap::new(),
             failed: BTreeMap::new(),
+            checksums: open(CHECKSUMS)?,
+            checksums_written: Table::new(),
+            covered: BTreeSet::new(),
+            has_tunnels: false,
         })))
     }
 
@@ -271,6 +286,86 @@ impl XdpDevices {
 
     /// What fails does not keep the rest from being written.
     fn write(&mut self) -> Result<()> {
+        let devices = self.write_devices();
+        self.write_checksums().and(devices)
+    }
+
+    /// The cards that have a native program besides those of the firewall.
+    pub fn cover(&mut self, cards: BTreeSet<u32>, has_tunnels: bool) -> Result<()> {
+        if self.covered == cards && self.has_tunnels == has_tunnels {
+            return Ok(());
+        }
+        self.covered = cards;
+        self.has_tunnels = has_tunnels;
+        self.write_checksums()
+    }
+
+    /// The cards below `iface`, or itself, that need a native program for it. Not
+    /// those that run the firewall's.
+    pub fn cards_below(&self, iface: &str) -> io::Result<BTreeSet<String>> {
+        let open = checksums::open(iface, &|name| self.runs_natively(name))?;
+        let cards = (open.into_iter()).filter(|(_, source)| *source == checksums::Source::Card);
+        Ok(cards.map(|(name, _)| name).collect())
+    }
+
+    /// The devices from which `iface` may receive frames with an open checksum.
+    pub fn open_checksums(&self, iface: &str) -> io::Result<checksums::Open> {
+        checksums::open(iface, &|name| self.is_covered(name))
+    }
+
+    fn runs_natively(&self, name: &str) -> bool {
+        matches!(self.hooked.get(name), Some((Hook::Native, _)))
+    }
+
+    fn is_covered(&self, name: &str) -> bool {
+        self.runs_natively(name)
+            || if_nametoindex(name).is_ok_and(|index| self.covered.contains(&index))
+    }
+
+    /// An interface that cannot be looked at keeps what it has.
+    fn write_checksums(&mut self) -> Result<()> {
+        let mut wanted = Table::new();
+        // Looking may wait for changes of interfaces.
+        for (name, (_, seen)) in self.hooked.iter().filter(|_| self.has_tunnels) {
+            let Some(index) = seen.index else { continue };
+            let bits = match self.open_checksums(name) {
+                Ok(open) => checksums::bits(name, &open),
+                Err(error) => {
+                    log::debug!("looking below {name}: {error}");
+                    self.checksums_written.get(&index).copied().unwrap_or(0)
+                }
+            };
+            if bits != 0 {
+                wanted.insert(index, bits);
+            }
+        }
+        let mut result = Ok(());
+        for index in self.checksums_written.keys().copied().collect::<Vec<_>>() {
+            if wanted.contains_key(&index) {
+                continue;
+            }
+            if let Err(error) = self.checksums.remove(&index)
+                && !matches!(self.checksums.get(&index, 0), Err(MapError::KeyNotFound))
+            {
+                result = Err(error).context("removing what is known about checksums");
+                continue;
+            }
+            self.checksums_written.remove(&index);
+        }
+        for (index, bits) in wanted {
+            if self.checksums_written.get(&index) == Some(&bits) {
+                continue;
+            }
+            if let Err(error) = self.checksums.insert(index, bits, 0) {
+                result = Err(error).context("writing what is known about checksums");
+                continue;
+            }
+            self.checksums_written.insert(index, bits);
+        }
+        result
+    }
+
+    fn write_devices(&mut self) -> Result<()> {
         let wanted = table(&self.hooked);
         let mut result = Ok(());
         // What no longer holds goes first: a device can move to another bond.

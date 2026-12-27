@@ -34,6 +34,8 @@ use crate::{
     xdp_devices,
 };
 
+mod cards;
+
 pub const PROGRAM: &str = "velstra_hold";
 
 /// Before what shapes or redirects at the same hook, and beside the HA guard,
@@ -49,6 +51,7 @@ pub struct HookOrder {
     /// Interfaces that could not be hooked with those above taken off, and which
     /// those were. Trying again would only interrupt them again.
     given_up: BTreeMap<String, Vec<String>>,
+    pub cards: cards::Cards,
 }
 
 impl HookOrder {
@@ -90,6 +93,8 @@ pub struct Hooks<'a> {
     pub mode: AttachMode,
     /// The interfaces the configuration names.
     pub configured: BTreeSet<String>,
+    /// Those that tunnel packets arrive on.
+    pub tunnels: BTreeSet<String>,
 }
 
 impl Hooks<'_> {
@@ -104,6 +109,7 @@ impl Hooks<'_> {
     }
 
     fn attach_in_order(&mut self, iface: &str) -> Result<XdpMode> {
+        self.tell_devices();
         if self.links.get(iface).is_some_and(|l| l.is_current(iface))
             && let Some((_, mode)) = self.attached.iter().find(|(name, _)| name == iface)
         {
@@ -116,6 +122,8 @@ impl Hooks<'_> {
             bail!("{iface} is a member of {bond}, whose program runs on its members already");
         }
         self.release_members(iface)?;
+        self.uncover_for(iface)?;
+        self.cover_cards_first(iface)?;
         let refused = match self.attach_one(iface) {
             Ok(mode) => {
                 self.order.given_up.remove(iface);
@@ -138,7 +146,14 @@ impl Hooks<'_> {
             "{iface}: attaching below {}; what they receive is dropped meanwhile",
             above.join(", ")
         );
-        match self.attach_below(iface, &above) {
+        let all: Vec<String> = above.iter().cloned().chain([iface.to_owned()]).collect();
+        let attached = self.attach_with_those_above_off(
+            &above,
+            &all,
+            |hooks| hooks.attach_one(iface),
+            |hooks| hooks.detach(iface),
+        );
+        match attached {
             Ok(mode) => {
                 self.order.given_up.remove(iface);
                 Ok(mode)
@@ -172,15 +187,22 @@ impl Hooks<'_> {
         left.iter().try_for_each(|name| self.detach(name))
     }
 
-    fn attach_below(&mut self, iface: &str, above: &[String]) -> Result<XdpMode> {
-        let mut all = above.to_vec();
-        all.push(iface.to_owned());
-        for name in &all {
+    /// `attach` something below the hooks of `above`, which come off for it.
+    /// `closed` are those that receive nothing meanwhile. After an error `undo`
+    /// takes away what may have been attached.
+    fn attach_with_those_above_off<T>(
+        &mut self,
+        above: &[String],
+        closed: &[String],
+        attach: impl FnOnce(&mut Self) -> Result<T>,
+        undo: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<T> {
+        for name in closed {
             if !self.order.is_closed(name)
                 && let Err(error) = self.close(name)
                 && exists(name)
             {
-                self.open_all(&all);
+                self.open_all(closed);
                 return Err(error);
             }
         }
@@ -192,7 +214,7 @@ impl Hooks<'_> {
         for name in above.iter().rev() {
             self.detach(name)?;
         }
-        let mut result = self.attach_one(iface);
+        let mut result = attach(self);
         for name in &wanted {
             if result.is_ok()
                 && let Err(error) = self.attach_again(name)
@@ -202,10 +224,13 @@ impl Hooks<'_> {
         }
         if result.is_err() {
             // Back to what it was.
-            for name in wanted.iter().rev().map(|name| name.as_str()).chain([iface]) {
+            for name in wanted.iter().rev() {
                 if let Err(error) = self.detach(name) {
                     warn!("{name}: {error:#}");
                 }
+            }
+            if let Err(error) = undo(self) {
+                warn!("{error:#}");
             }
             for name in &wanted {
                 if let Err(error) = self.attach_again(name) {
@@ -213,7 +238,7 @@ impl Hooks<'_> {
                 }
             }
         }
-        self.open_all(&all);
+        self.open_all(closed);
         result
     }
 

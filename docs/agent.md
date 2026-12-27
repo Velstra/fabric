@@ -137,6 +137,24 @@ If a guest's port cannot be filtered, for example because another program has th
 
 The next agent on the node knows which ports were taken down, and brings them up once it can filter them. It does not know that after a reboot, with `--persist false` or without a bpffs. An agent without a controller leaves them down as well, and its status does not name them. If a port stays down for that reason, or if you do not start an agent any more, run `ip link set <port> up`. The agent cannot tell whether somebody else wants the port down in the meantime: it brings it up all the same.
 
+### Tunnels over virtual network cards
+
+A virtual network card can hand over a packet whose checksum is still to be filled in. That cannot be done any more once the outer headers are gone, so the agent unwraps a VXLAN, Geneve or SRv6 packet only if the interface it arrives on delivers finished checksums, or if it goes to a port that is a veth. All others are dropped and counted as `overlay_drop_checksum`.
+
+| The tunnel arrives on | What is unwrapped |
+|---|---|
+| A hardware card, or a bond or VLAN on one | Everything |
+| A virtio card with the agent's hook in native mode | Everything |
+| A bond or VLAN on a virtio card | Everything, once the agent has put a small program on the card |
+| A virtio card with the hook in generic mode, or one that takes no native program | What goes to a veth port |
+| A veth, a tap or another virtual device | What goes to a veth port |
+
+- **The program on the card lets every packet through.** While it is there, the driver turns the receive offloads off that would leave checksums open, which costs throughput. It goes when the agent ends or the tunnel is no longer configured. With persistence it stays together with the hook above it, and `velstra release-datapath` removes both. The agent replaces no program of somebody else: a native one does the same service, and with one in generic mode the packets are dropped.
+- **Leave `rx-udp-gro-forwarding` off** on the card (`ethtool -k DEVICE`), which is the default. It makes the kernel merge datagrams and leave their checksum open. The agent notices the setting and drops these packets as long as it is on.
+- **If a driver refuses the program**, for example because the host offers no control of the offloads, the agent tries again only after a restart.
+
+The log and the `hooks` query name each interface this limits, and the reason. Multihoming and ports behind a bridge of the host need an interface that delivers finished checksums.
+
 ### While no agent runs
 
 With `--controller` the agent leaves its hooks in the kernel when it stops, crashes or is updated. Guests that were filtered stay filtered with the last policy, and overlay traffic goes on. The next agent replaces the hooks one by one without a gap, and takes over the connections. An agent that fails to start detaches nothing. A hook follows its device: if a port was renamed meanwhile, it gets the policy of its new name, or is closed.

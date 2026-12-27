@@ -212,13 +212,16 @@ pub enum LinkRole {
     /// The two EVPN multihoming hooks.
     SegmentMark,
     SegmentEgress,
+    /// The program on a card below an interface with a tunnel.
+    Card,
 }
 
-const TC_ROLES: [(LinkRole, &str); 4] = [
+const PREFIXES: [(LinkRole, &str); 5] = [
     (LinkRole::Egress, "egress-"),
     (LinkRole::Bum, "bum-"),
     (LinkRole::SegmentMark, "esmark-"),
     (LinkRole::SegmentEgress, "esegress-"),
+    (LinkRole::Card, "card-"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,8 +257,11 @@ pub fn link_file(role: LinkRole, iface: &str) -> String {
     match role {
         LinkRole::Xdp(mode) => format!("xdp-{}-{iface}", mode.as_str()),
         role => {
-            let prefix = TC_ROLES.iter().find(|(known, _)| *known == role);
-            format!("{}{iface}", prefix.expect("every TC role has a prefix").1)
+            let prefix = PREFIXES.iter().find(|(known, _)| *known == role);
+            format!(
+                "{}{iface}",
+                prefix.expect("every other role has a prefix").1
+            )
         }
     }
 }
@@ -263,7 +269,7 @@ pub fn link_file(role: LinkRole, iface: &str) -> String {
 /// The role and interface a pin file name stands for, if it is one of ours.
 pub fn parse_link_file(file: &str) -> Option<(LinkRole, String)> {
     let name = |iface: &str| valid_iface(iface).then(|| iface.replace(':', "."));
-    for (role, prefix) in TC_ROLES {
+    for (role, prefix) in PREFIXES {
         if let Some(iface) = file.strip_prefix(prefix) {
             return Some((role, name(iface)?));
         }
@@ -722,6 +728,7 @@ mod tests {
             (LinkRole::Bum, "tap-egress-1"),
             (LinkRole::SegmentMark, "eth0"),
             (LinkRole::SegmentEgress, "eth0"),
+            (LinkRole::Card, "eth0.7"),
         ] {
             let file = link_file(role, iface);
             assert!(!file.contains('.'), "bpffs refuses {file}");

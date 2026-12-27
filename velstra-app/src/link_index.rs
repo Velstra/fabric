@@ -11,9 +11,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use velstra_common::vlan_tag;
 
-use crate::host_inventory::attributes;
-
-use crate::host_inventory::Interface;
+use crate::host_inventory::{Interface, attributes};
 
 /// Of `struct nlmsghdr`. `struct ifinfomsg` follows, as long as that.
 const HEADER: usize = 16;
@@ -206,14 +204,9 @@ fn parse_vlan(index: u32, answer: &[u8]) -> Result<Option<Vlan>> {
     const IFLA_VLAN_ID: u16 = 1;
     const IFLA_VLAN_PROTOCOL: u16 = 5;
 
-    let length = u32::from_ne_bytes(answer[..4].try_into()?) as usize;
-    ensure!(
-        (ATTRIBUTES..=answer.len()).contains(&length),
-        "incomplete answer about a link"
-    );
     let (mut below, mut elsewhere, mut is_vlan) = (None, false, false);
     let (mut id, mut protocol) = (None, None);
-    attributes(&answer[ATTRIBUTES..length], |kind, value| {
+    attributes(about_the_link(answer)?, |kind, value| {
         match kind & NESTED {
             libc::IFLA_LINK => below = Some(u32::from_ne_bytes(value.try_into()?)),
             libc::IFLA_LINK_NETNSID => elsewhere = true,
@@ -246,6 +239,79 @@ fn parse_vlan(index: u32, answer: &[u8]) -> Result<Option<Vlan>> {
     };
     let tag = vlan_tag(protocol, id);
     Ok(Some(Vlan { index, below, tag }))
+}
+
+/// The XDP programs that `name` has, by kernel ID. 0 stands for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XdpPrograms {
+    pub native: u32,
+    pub generic: u32,
+}
+
+/// Whoever attached them. Waits for RTNL, see [`if_nametoindex`].
+pub(crate) fn xdp_programs(name: &str) -> Result<XdpPrograms> {
+    let mut answer = vec![0; 32 * 1024];
+    let parsed = ask(name, &mut answer).and_then(|answer| index(answer).map(|_| answer));
+    let answer = parsed.with_context(|| format!("looking up interface {name:?}"))?;
+    parse_xdp(answer).with_context(|| format!("reading the XDP programs of {name:?}"))
+}
+
+/// Whether `name` is one end of a veth pair. Waits for RTNL as well.
+pub(crate) fn is_veth(name: &str) -> Result<bool> {
+    let mut answer = vec![0; 32 * 1024];
+    let parsed = ask(name, &mut answer).and_then(|answer| index(answer).map(|_| answer));
+    let answer = parsed.with_context(|| format!("looking up interface {name:?}"))?;
+    parse_kind(answer).map(|kind| kind.as_deref() == Some(b"veth\0"))
+}
+
+fn parse_kind(answer: &[u8]) -> Result<Option<Vec<u8>>> {
+    const NESTED: u16 = 0x3fff;
+    let mut found = None;
+    attributes(about_the_link(answer)?, |kind, value| {
+        if kind & NESTED != libc::IFLA_LINKINFO {
+            return Ok(());
+        }
+        attributes(value, |kind, value| {
+            if kind & NESTED == libc::IFLA_INFO_KIND {
+                found = Some(value.to_vec());
+            }
+            Ok(())
+        })
+    })?;
+    Ok(found)
+}
+
+/// The attributes in an answer, without what was cut off.
+fn about_the_link(answer: &[u8]) -> Result<&[u8]> {
+    let length = u32::from_ne_bytes(answer[..4].try_into()?) as usize;
+    ensure!(
+        (ATTRIBUTES..=answer.len()).contains(&length),
+        "incomplete answer about a link"
+    );
+    Ok(&answer[ATTRIBUTES..length])
+}
+
+fn parse_xdp(answer: &[u8]) -> Result<XdpPrograms> {
+    const NESTED: u16 = 0x3fff;
+    const IFLA_XDP: u16 = 43;
+    const IFLA_XDP_DRV_PROG_ID: u16 = 5;
+    const IFLA_XDP_SKB_PROG_ID: u16 = 6;
+
+    let mut found = XdpPrograms::default();
+    attributes(about_the_link(answer)?, |kind, value| {
+        if kind & NESTED != IFLA_XDP {
+            return Ok(());
+        }
+        attributes(value, |kind, value| {
+            match kind & NESTED {
+                IFLA_XDP_DRV_PROG_ID => found.native = u32::from_ne_bytes(value.try_into()?),
+                IFLA_XDP_SKB_PROG_ID => found.generic = u32::from_ne_bytes(value.try_into()?),
+                _ => {}
+            }
+            Ok(())
+        })
+    })?;
+    Ok(found)
 }
 
 fn ask<'a>(name: &str, answer: &'a mut [u8]) -> io::Result<&'a [u8]> {
@@ -343,6 +409,28 @@ fn index(answer: &[u8]) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_programs_of_an_interface_are_told_apart() {
+        let answer = |xdp: &[u8]| {
+            let mut answer = vec![0; ATTRIBUTES];
+            answer.extend(attribute(43, xdp));
+            let length = answer.len() as u32;
+            answer[..4].copy_from_slice(&length.to_ne_bytes());
+            answer
+        };
+        let both = [
+            attribute(2, &[4]),
+            attribute(5, &7u32.to_ne_bytes()),
+            attribute(6, &9u32.to_ne_bytes()),
+        ];
+        let found = parse_xdp(&answer(&both.concat())).unwrap();
+        assert_eq!((found.native, found.generic), (7, 9));
+        let none = parse_xdp(&answer(&attribute(2, &[0]))).unwrap();
+        assert_eq!(none, XdpPrograms::default());
+        assert_eq!(xdp_programs("lo").unwrap(), XdpPrograms::default());
+        assert!(!is_veth("lo").unwrap());
+    }
 
     #[test]
     fn it_is_the_number_the_kernel_uses() {

@@ -56,3 +56,16 @@ pub fn saw_tag() {
 pub fn ifindex() -> u32 {
     XDP_INGRESS.get(0).copied().unwrap_or(0)
 }
+
+/// What is known about the checksums of an interface, see [`may_unwrap`].
+#[map]
+static CHECKSUMS: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+
+/// Whether the tunnel packet at hand may be unwrapped for the port `target`, or
+/// for the host if that is 0. A function of its own, so that its keys take no room
+/// in the frames of the callers.
+#[inline(never)]
+pub fn may_unwrap(target: u32) -> bool {
+    let bits = |interface: u32| unsafe { CHECKSUMS.get(&interface) }.copied().unwrap_or(0);
+    velstra_common::may_unwrap(bits(ifindex()), if target == 0 { 0 } else { bits(target) })
+}

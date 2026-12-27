@@ -180,6 +180,13 @@ pub fn velstra_ha_exit(_ctx: RawTracePointContext) -> u32 {
 pub fn velstra_hold(_ctx: TcContext) -> i32 {
     TC_ACT_SHOT as i32
 }
+/// For a card below an interface with a tunnel, see `cards.rs` in the agent. A
+/// driver that hands frames to a program fills in no checksum later, so none is
+/// left open in what it receives.
+#[xdp(frags)]
+pub fn velstra_card(_ctx: XdpContext) -> u32 {
+    xdp_action::XDP_PASS
+}
 /// Netlink-attached ingress AND egress fallback. Its kernel attachment and map
 /// pins survive agent exit, including orderly shutdown of the ordinary hooks.
 #[classifier]
@@ -6488,6 +6495,10 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
             .map(|mac| local_destination(vni, *mac))
             .unwrap_or(0)
     };
+    if !ingress::may_unwrap(local_ifindex) {
+        bump(Counter::OverlayDropChecksum);
+        return Ok(Some(xdp_action::XDP_DROP));
+    }
     // Strip outer Ethernet (14) + IPv6 (40) = SRV6_L2_OUTER_LEN. The inner frame
     // is an Ethernet frame, left for the kernel bridge to deliver by inner MAC.
     // SAFETY: `ctx.ctx` is the live `xdp_md`; a positive delta only shrinks the
@@ -6727,6 +6738,10 @@ fn try_decap_inner(ctx: &XdpContext, ihl_bytes: usize, es_tag: u32) -> Result<u3
             .map(|mac| local_destination(vni, *mac))
             .unwrap_or(0)
     };
+    if !ingress::may_unwrap(local_ifindex) {
+        bump(Counter::OverlayDropChecksum);
+        return Ok(xdp_action::XDP_DROP);
+    }
     // SAFETY: `ctx.ctx` is the live `xdp_md`; a positive delta only shrinks the
     // packet. A non-zero return means the kernel refused — pass the frame as-is.
     if unsafe { bpf_xdp_adjust_head(ctx.ctx, delta) } != 0 {

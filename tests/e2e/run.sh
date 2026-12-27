@@ -518,6 +518,101 @@ scenario_overlay_mac_fdb() {
   agent_stop
 }
 
+# A virtual device can hand over a frame whose checksum is left open, with a note of
+# where it goes. The note does not follow when the outer headers go. Cards that are
+# given one that points outside the frame can stop sending, so such a frame must
+# not get to any port but a veth, whoever wrote the note.
+scenario_overlay_checksums() {
+  section "tunnel frames with an open checksum"
+  ns_add cks
+  ns_add ckt
+  local card_mac=02:00:00:00:00:01 port_mac=02:00:00:00:0a:01 veth_mac=02:00:00:00:0a:02
+  local dir="$WORKDIR/checksums" note answer
+  mkdir -p "$dir"
+  mkfifo "$dir/in"
+  ip netns exec cks python3 -B checksum-probe.py card0 porta "$card_mac" "$port_mac,$veth_mac" \
+    <"$dir/in" >"$dir/out" 2>"$dir/err" &
+  local probe=$!
+  exec 7>"$dir/in"
+  local i
+  for i in $(seq 1 50); do grep -q ready "$dir/out" && break; sleep 0.1; done
+  grep -q ready "$dir/out" || { bad "the taps: $(tail -1 "$dir/err")"; exec 7>&-; return; }
+  nse cks ip link set card0 address "$card_mac" up
+  nse cks ip link add link card0 name card0.10 type vlan id 10
+  nse cks ip addr add 10.20.0.1/24 dev card0.10
+  nse cks ip link set card0.10 up
+  nse cks ip link set porta up
+  veth_pair cks portb - ckt e0 192.168.100.1/24
+  nse ckt ip link set e0 address "$veth_mac"
+  cat >"$dir/node.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "card0.10"
+	underlay_mtu = 1500
+	[[interface]]
+	name = "porta"
+	policy = 0
+	vni = 5000
+	bind_mac = "$port_mac"
+	[[interface]]
+	name = "portb"
+	policy = 0
+	vni = 5000
+	bind_mac = "$veth_mac"
+	[[mac_route]]
+	vni = 5000
+	mac = "02:00:00:00:0b:02"
+	remote_vtep = "10.20.0.2"
+	via_mac = "02:00:00:00:00:02"
+	out_iface = "card0.10"
+	EOF
+  VELSTRA_E2E_XDP_MODE=auto agent_start cks -- --iface card0.10 --iface porta --iface portb \
+    --config "$dir/node.toml" || { bad "agent start"; exec 7>&-; return; }
+  local before after count=0 sent=0
+  before=$(nse ckt cat /sys/class/net/e0/statistics/rx_packets)
+  # The outer UDP checksum, the first and the last byte, inside the tunnel, the end.
+  for note in none 38:6 0:0 24:10 54:0 96:6 -2:0; do
+    count=$((count + 1))
+    echo "10.20.0.2 $note" >&7
+    for i in $(seq 1 30); do
+      [ "$(grep -c frames "$dir/out")" -ge "$count" ] && break
+      sleep 0.1
+    done
+    # The answer to the note before must not count for this one.
+    answer=$(grep frames "$dir/out" | sed -n "${count}p")
+    case "$answer" in
+      "frames 0 outside 0 sent 0") skip "note $note" "the kernel does not take it" ;;
+      "frames 0 outside 0 sent 2")
+        ok "note $note: the tap gets no frame"
+        sent=$((sent + 1))
+        ;;
+      *) bad "note $note: the tap gets no frame ($answer)" ;;
+    esac
+  done
+  after=$(nse ckt cat /sys/class/net/e0/statistics/rx_packets)
+  settle
+  if [ "$sent" -ge 4 ] && [ $((after - before)) -ge "$sent" ]; then
+    ok "the veth port gets each of them ($((after - before)) of $sent)"
+  else
+    bad "the veth port gets each of them ($((after - before)) of $sent)"
+  fi
+  assert_ge "$LAST_LOG" overlay_drop_checksum 4 "the refused ones are counted"
+  if grep -q 'tunnel packets that arrive on card0.10 reach veth ports only' "$LAST_LOG"; then
+    ok "the log names the interface"
+  else
+    bad "the log names the interface"
+  fi
+  echo "10.20.0.66 none" >&7
+  sleep 1
+  settle
+  assert_ge "$LAST_LOG" overlay_drop_untrusted 2 "an address that is no peer's is refused as before"
+  # The agent holds the pipe as well, so the probe ends after it.
+  exec 7>&-
+  agent_stop
+  wait "$probe" 2>/dev/null || true
+}
+
 # Whether a connection attempt gets an answer, a reset counting as one: no
 # listener is needed to tell a packet that arrived from one that was dropped.
 tcp_answered() { # ns host port
@@ -2167,7 +2262,7 @@ socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_port_rules block_without_room late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
+  overlay_mac_fdb overlay_checksums overlay_port_rules block_without_room late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer both_ways source_validation
 )
 

@@ -89,6 +89,15 @@
 
 ### Fixed
 
+- **Tunnel packets are unwrapped only with a finished checksum**, or for a port
+  that is a veth. A virtual network card can leave the checksum open, and it
+  cannot be filled in once the outer headers are gone. For a tunnel over a bond
+  or a VLAN on a virtio card, the agent puts a small program on the card, which
+  makes its driver deliver finished ones. Where that is not possible, the packets
+  are dropped and counted as `overlay_drop_checksum`, and the log and the `hooks`
+  query say why. This concerns tunnels that arrive on a veth or a tap, and virtio
+  cards with the hook in generic mode. See [Tunnels over virtual network
+  cards](docs/agent.md#tunnels-over-virtual-network-cards).
 - **Configured interfaces that do not exist no longer slow each update down.** The
   kernel started `modprobe` whenever the agent asked for such a name, and the agent
   waited for it while no packet passed. With a hundred names that took seconds.

@@ -674,7 +674,7 @@ impl Guard {
             }
             // What the host sends is its own.
             LinkRole::Egress => crate::persist::remove_pin(&hook.path)?,
-            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress => {}
+            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress | LinkRole::Card => {}
         }
         Ok(())
     }

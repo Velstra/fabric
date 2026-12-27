@@ -647,8 +647,8 @@ impl AttachMode {
 enum HookKind {
     Ingress,
     Egress,
-    /// Moves broadcasts, filters nothing.
-    Replication,
+    /// Filters nothing.
+    Passive,
 }
 
 impl HookKind {
@@ -657,7 +657,9 @@ impl HookKind {
         match role {
             LinkRole::Xdp(_) => Self::Ingress,
             LinkRole::Egress => Self::Egress,
-            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress => Self::Replication,
+            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress | LinkRole::Card => {
+                Self::Passive
+            }
         }
     }
 }
@@ -774,6 +776,10 @@ impl<L> InterfaceLink<L> {
         if let Some(pin) = &mut self.pin {
             pin.path = crate::persist::renamed_pin(&pin.path, name);
         }
+    }
+
+    pub(crate) fn ifindex(&self) -> u32 {
+        self.ifindex
     }
 
     pub(crate) fn is_current(&self, iface: &str) -> bool {
@@ -1394,6 +1400,7 @@ impl Firewall {
             persist: persist.as_ref(),
             mode,
             configured: configured_interfaces(cfg, ifaces),
+            tunnels: tunnel_interfaces(cfg),
         };
         for iface in &in_order {
             if !hooks.links.contains_key(iface) {
@@ -1504,6 +1511,7 @@ impl Firewall {
         fw.es_hooks.sync(&mut fw.ebpf, cfg, fw.persist.as_ref());
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
+        fw.follow_cards();
         fw.reconcile_auto_attach(&kernel_interfaces()?);
         fw.remember_guests();
         fw.with_hooks(|fw| {
@@ -1530,7 +1538,8 @@ impl Firewall {
             return Ok(());
         };
         let ingress = (self.xdp_links.values_mut())
-            .chain(self.closed_ingress.values_mut().map(|(_, link)| link));
+            .chain(self.closed_ingress.values_mut().map(|(_, link)| link))
+            .chain(self.hook_order.cards.links_mut());
         for link in ingress {
             link.pin = None;
         }
@@ -1557,6 +1566,7 @@ impl Firewall {
         };
         let held: HashSet<&std::path::Path> = (self.xdp_links.values())
             .chain(self.closed_ingress.values().map(|(_, link)| link))
+            .chain(self.hook_order.cards.links())
             .filter_map(InterfaceLink::pin_path)
             .chain(
                 (self.egress_attached.values())
@@ -1844,8 +1854,11 @@ impl Firewall {
                         "native"
                     };
                     hook.insert("xdp".into(), mode.into());
-                    if let Some(warning) = devices.warning(name) {
-                        hook.insert("warning".into(), warning.into());
+                    let tunnel = self.hook_order.cards.warning(name).map(str::to_owned);
+                    let warnings: Vec<_> =
+                        devices.warning(name).into_iter().chain(tunnel).collect();
+                    if !warnings.is_empty() {
+                        hook.insert("warning".into(), warnings.join("; ").into());
                     }
                 }
                 None => {
@@ -2155,8 +2168,16 @@ impl Firewall {
     }
 
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
+        self.with_hook_order(mode, |hooks| hooks.attach(iface))
+    }
+
+    fn with_hook_order<T>(
+        &mut self,
+        mode: AttachMode,
+        change: impl FnOnce(&mut crate::hook_order::Hooks<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
-        crate::hook_order::Hooks {
+        change(&mut crate::hook_order::Hooks {
             ebpf: &mut self.ebpf,
             links: &mut self.xdp_links,
             attached: &mut self.attached,
@@ -2167,8 +2188,23 @@ impl Firewall {
             persist: self.persist.as_ref(),
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
+            tunnels: tunnel_interfaces(&self.applied),
+        })
+    }
+
+    /// Have a program on every card that needs one for the tunnels, and on no
+    /// other. Cards come and go, below a bond for example.
+    pub fn follow_cards(&mut self) {
+        let mode = self.attach_mode;
+        let result = self.with_hooks(|fw| {
+            fw.with_hook_order(mode, |hooks| {
+                hooks.cover_cards();
+                Ok(())
+            })
+        });
+        if let Err(error) = result {
+            warn!("the cards below tunnels: {error:#}");
         }
-        .attach(iface)
     }
 
     /// Attach the (already-loaded) program to one more interface and assign it a
@@ -3138,6 +3174,7 @@ impl Firewall {
         let reopened = self.reopen_configuration();
         self.applied_intent.finish(reopened)?;
         self.last_apply_error = None;
+        self.follow_cards();
         // After the gate reopened: a packet that races a deletion meets the
         // new policy. Best effort, like the FlowSpec purge — the policy is in
         // force either way, and a connection the walk misses keeps running
@@ -7316,6 +7353,26 @@ fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
 }
 
 /// The interfaces the XDP hook belongs on.
+/// The interfaces that tunnel packets leave by, and so arrive on.
+fn tunnel_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(overlay) = &cfg.overlay {
+        names.insert(overlay.underlay_iface.clone());
+        names.extend(cfg.tunnels.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.mac_routes.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.irb_routes.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.flood_vteps.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.mac_aliases.iter().map(|to| to.out_iface.clone()));
+    }
+    if let Some(srv6) = &cfg.srv6 {
+        names.insert(srv6.underlay_iface.clone());
+        names.extend(cfg.srv6_routes.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.srv6_floods.iter().map(|to| to.out_iface.clone()));
+        names.extend(cfg.srv6_irb_routes.iter().map(|to| to.out_iface.clone()));
+    }
+    names
+}
+
 fn configured_interfaces(cfg: &RuntimeConfig, primary: &[String]) -> BTreeSet<String> {
     let named = cfg.interfaces.iter().map(|interface| &interface.name);
     named.chain(primary).cloned().collect()
@@ -7878,15 +7935,17 @@ fn attach_unpinned(
     ifindex: u32,
     mode: AttachMode,
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
-    use aya::programs::links::FdLink;
     let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    Ok((chosen, own_link(iface, ifindex, link)?))
+}
+
+/// One that ends with this process.
+fn own_link(iface: &str, ifindex: u32, link: XdpLink) -> Result<InterfaceLink<XdpLink>> {
+    use aya::programs::links::FdLink;
     let link = FdLink::try_from(link).context("the XDP attachment is not a bpf_link")?;
     let id = link.info().context("reading the new link")?.id();
     let link = XdpLink::try_from(link).context("re-typing the new link")?;
-    Ok((
-        chosen,
-        InterfaceLink::new(iface, ifindex, link, Some(id), None)?,
-    ))
+    InterfaceLink::new(iface, ifindex, link, Some(id), None)
 }
 
 fn attach_xdp_fresh(
@@ -7911,6 +7970,54 @@ fn attach_xdp_fresh(
         Some(e) => anyhow!("could not attach XDP program to {iface}: {e}"),
         None => anyhow!("no XDP attach mode was attempted for {iface}"),
     })
+}
+
+/// Attach `program` to the card `iface`, natively or not at all: take over the
+/// attachment of the previous agent if there is one.
+pub(crate) fn attach_to_card(
+    program: &mut Xdp,
+    iface: &str,
+    persist: Option<&crate::persist::Persist>,
+) -> Result<InterfaceLink<XdpLink>> {
+    let ifindex = if_nametoindex(iface)?;
+    let path = persist.map(|persist| {
+        let role = crate::persist::LinkRole::Card;
+        (persist, persist.link_path(role, iface))
+    });
+    if let Some((persist, path)) = &path
+        && path.exists()
+    {
+        match swap_pinned::<XdpLink>(path, ifindex, |link, _| {
+            let id = program.attach_to_link(link)?;
+            Ok(program.take_link(id)?)
+        }) {
+            Ok((link, link_id)) => {
+                let pin = LinkPin {
+                    path: path.clone(),
+                    link_id,
+                    settled: persist.settled(),
+                };
+                return InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin));
+            }
+            Err(error) => {
+                warn!("{iface}: not taking over {}: {error:#}", path.display());
+                crate::persist::detach_pinned(path, ifindex)?;
+            }
+        }
+    }
+    let mut attach = || -> Result<XdpLink> {
+        let id = program.attach(iface, XdpMode::Driver)?;
+        Ok(program.take_link(id)?)
+    };
+    if let Some((persist, path)) = &path {
+        match pin_link::<XdpLink>(attach()?, path, persist) {
+            Ok((link, pin)) => {
+                return InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin));
+            }
+            Err(error) => warn!("{iface}: {error:#}; its program will not survive the agent"),
+        }
+    }
+    own_link(iface, ifindex, attach()?)
 }
 
 /// Swap `program` into the previous agent's pinned XDP attachment on `iface`
@@ -8095,6 +8202,7 @@ fn is_drop_counter(counter: Counter) -> bool {
             | Counter::SynproxyRejected
             | Counter::ForwardTtlExceeded
             | Counter::EgressDropped
+            | Counter::OverlayDropChecksum
     )
 }
 
