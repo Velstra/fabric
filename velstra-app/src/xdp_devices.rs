@@ -120,7 +120,12 @@ impl XdpDevices {
 
     pub fn attached(&mut self, iface: &str, native: bool) -> Result<()> {
         self.failed.remove(iface);
-        self.set(iface, if native { Hook::Native } else { Hook::Generic })
+        let hook = if native { Hook::Native } else { Hook::Generic };
+        // Also if the look at the interface fails that `set` takes first.
+        if let Some((known, _)) = self.hooked.get_mut(iface) {
+            *known = hook;
+        }
+        self.set(iface, hook)
     }
 
     fn set(&mut self, iface: &str, hook: Hook) -> Result<()> {
