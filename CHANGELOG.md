@@ -116,6 +116,10 @@
   [Answers to refused packets](docs/agent.md#answers-to-refused-packets). The same
   holds for the message that a packet is [too big for the
   tunnel](docs/overlay.md#path-mtu).
+- **A host can have more than 64 ports on segments.** The table for the MSS limit that
+  each of them gets had no room for more, and the agent refused the whole
+  configuration: `inserting mss clamp`. It has 1024 entries now, as many as the table
+  of the segments.
 - **A refused IPv6 packet counts once.** `rejected` went up by two for each one that
   got an answer.
 - **Guests can run VXLAN or Geneve tunnels of their own** inside their segment, on

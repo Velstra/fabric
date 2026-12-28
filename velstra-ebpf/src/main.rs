@@ -418,10 +418,11 @@ static PORT_ADDRS_V6: HashMap<PortAddr6, u8> = HashMap::with_max_entries(8192, 0
 /// traffic perfectly and hangs on anything large. Clamping the option as the SYN
 /// leaves is the fix that does not depend on anybody else's ICMP.
 ///
-/// Empty by default. This used to be an nftables table rendered next to the data
-/// plane; it is the last packet-touching thing that was not eBPF.
+/// Every port on a segment has an entry, so there is room for as many as in
+/// [`IFACE_VNI`]. This used to be an nftables table rendered next to the data plane;
+/// it is the last packet-touching thing that was not eBPF.
 #[map]
-static MSS_CLAMP: HashMap<u32, u16> = HashMap::with_max_entries(64, 0);
+static MSS_CLAMP: HashMap<u32, u16> = HashMap::with_max_entries(1024, 0);
 
 /// Per-interface NPTv6 (RFC 6296) prefix translation: boundary ifindex → the
 /// stateless mapping between an internal and an external IPv6 prefix. On TC egress

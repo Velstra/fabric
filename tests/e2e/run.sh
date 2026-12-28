@@ -3149,6 +3149,47 @@ answers() { # mode
   wait "$probe" 2>/dev/null || true
 }
 
+# Every port on a segment has an MSS limit of its own, derived from the tunnel.
+scenario_many_ports() {
+  section "A host with many ports on a segment"
+  if ! have python3; then skip "python3 missing; skipping"; return; fi
+  ns_add mph
+  ns_add mpa
+  ns_add mpb
+  veth_pair mph tap0 - mpa tap0c 192.168.111.1/24
+  veth_pair mph tap1 - mpb tap1c 192.168.111.2/24
+  nse mph ip link add uplink0 type dummy
+  nse mph ip addr add 10.20.0.1/24 dev uplink0
+  nse mph ip link set uplink0 up
+  local i
+  for i in $(seq 2 99); do nse mph ip link add "tap$i" type dummy; done
+  many_ports_config 10
+  agent_start mph -- --iface uplink0 --iface tap0 --iface tap1 --config "$WORKDIR/many.toml" \
+    --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
+  assert_cmd "two guests reach each other" -- ping_answered mpa 192.168.111.2
+  many_ports_config 100
+  assert_cmd "a reload with a hundred ports is taken" -- \
+    test "$(python3 -B bond-probe.py query "$WORKDIR/query.sock" reload)" = ok
+  assert_cmd "the guests still do" -- ping_answered mpa 192.168.111.2
+  agent_stop
+}
+
+many_ports_config() { # ports
+  local i
+  {
+    printf 'default_action = "pass"\n[overlay]\nlocal_vtep = "10.20.0.1"\nunderlay_iface = "uplink0"\n'
+    for i in 0 1; do
+      printf '[[neighbor]]\nvni = 5000\nip = "192.168.111.%d"\nmac = "%s"\n' $((i + 1)) \
+        "$(if [ $i = 0 ]; then nse mpa cat /sys/class/net/tap0c/address; else nse mpb cat /sys/class/net/tap1c/address; fi)"
+    done
+    printf '[[interface]]\nname = "tap0"\npolicy = 0\nvni = 5000\nbind_mac = "%s"\n' "$(nse mpa cat /sys/class/net/tap0c/address)"
+    printf '[[interface]]\nname = "tap1"\npolicy = 0\nvni = 5000\nbind_mac = "%s"\n' "$(nse mpb cat /sys/class/net/tap1c/address)"
+    for i in $(seq 2 $(($1 - 1))); do
+      printf '[[interface]]\nname = "tap%d"\npolicy = 0\nvni = 5000\n' "$i"
+    done
+  } >"$WORKDIR/many.toml"
+}
+
 # What the program itself sends out of a veth. Some kernels lose that in native mode,
 # as long as the other end receives without GRO, which is how a veth starts.
 scenario_answers_on_veth() {
@@ -3220,7 +3261,7 @@ ALL=(
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth both_ways source_validation
+  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth many_ports both_ways source_validation
 )
 
 main() {
