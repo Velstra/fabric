@@ -188,12 +188,12 @@ fn name_behind(path: &Path) -> io::Result<Option<String>> {
 /// veth points to another device, has none below it and has no type.
 pub(super) fn is_veth(iface: &str) -> anyhow::Result<bool> {
     let device = device(iface);
-    let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
-    let may_be = !matches!(read("iflink").trim(), "" | "0")
+    let read = |file: &str| std::fs::read_to_string(device.join(file));
+    let may_be = !matches!(read("iflink")?.trim(), "" | "0")
         && !device.join("tun_flags").exists()
         && !device.join("device").exists()
-        && !read("uevent").contains("DEVTYPE=")
-        && below(iface).is_ok_and(|lower| lower.is_empty());
+        && !read("uevent")?.contains("DEVTYPE=")
+        && below(iface)?.is_empty();
     Ok(may_be && crate::link_index::is_veth(iface)?)
 }
 
@@ -321,6 +321,7 @@ mod tests {
     fn the_loopback_of_this_host_is_a_virtual_device_and_no_veth() {
         assert_eq!(source("lo").unwrap(), Some(Source::Virtual));
         assert!(!is_veth("lo").unwrap());
+        assert!(is_veth("missing0").is_err(), "not a device of another kind");
         assert!(source("no-such-link").is_err());
     }
 }

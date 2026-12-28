@@ -66,7 +66,9 @@ impl Seen {
         self.is_veth = before
             .filter(|before| before.index == self.index)
             .and_then(|before| before.is_veth)
-            .or_else(|| checksums::is_veth(iface).ok());
+            .or_else(|| checksums::is_veth(iface).ok())
+            // The name may belong to another device by now, whose answer this is.
+            .filter(|_| index(iface).is_ok_and(|now| now == self.index));
         self
     }
 }
@@ -915,7 +917,12 @@ mod tests {
         assert_eq!(known.is_veth, Some(true));
         let other = now.clone().or_known("lo", Some(&before(index + 1)));
         assert_eq!(other.is_veth, Some(false));
-        assert_eq!(now.or_known("lo", None).is_veth, Some(false));
+        assert_eq!(now.clone().or_known("lo", None).is_veth, Some(false));
+        let renamed = Seen {
+            index: Some(index + 1),
+            ..now
+        };
+        assert_eq!(renamed.or_known("lo", None).is_veth, None);
     }
 
     #[test]
