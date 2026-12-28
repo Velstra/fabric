@@ -1308,13 +1308,19 @@ async fn config_attach_loop(firewall: Arc<Mutex<Firewall>>, mode: AttachMode) {
     loop {
         ticker.tick().await;
         for look in 1..=firewall::LOOKS {
-            let present = list_interfaces();
+            let host = match firewall::Observed::now() {
+                Ok(host) => host,
+                Err(error) => {
+                    warn!("listing the interfaces: {error:#}");
+                    break;
+                }
+            };
             let wait = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockWait);
             // Free between two looks: whoever waits for the firewall has it then.
             let mut fw = firewall.lock().await;
             drop(wait);
             let _hold = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockHold);
-            let rest = fw.reconcile_config_interfaces(&present, mode);
+            let rest = fw.reconcile_config_interfaces(host, mode);
             if rest == firewall::Rest::None || look == firewall::LOOKS {
                 fw.attach_waiting_primaries();
                 fw.follow_vlan_tags();

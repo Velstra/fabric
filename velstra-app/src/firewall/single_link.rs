@@ -6,7 +6,8 @@
 //!
 //! - One that appears runs programs that drop everything ([`super::closed`]). It gets
 //!   its entries, the host is looked at again, and only then its hooks are switched
-//!   over to the programs that apply the rules.
+//!   over to the programs that apply the rules. That takes two goes: nobody has to
+//!   wait for the firewall while the host is read.
 //! - One that goes takes its entries along, so that none is there for the next link
 //!   with its number.
 //!
@@ -19,23 +20,25 @@
 
 use std::{
     borrow::BorrowMut,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::{self, Write as _},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use aya::{
     Pod,
-    maps::{DevMapHash, HashMap, MapData, MapError},
+    maps::{DevMapHash, HashMap as BpfHashMap, MapData, MapError},
     programs::XdpMode,
 };
-use log::{info, warn};
-use velstra_common::{PolicyId, RateBucket};
-use velstra_config::{HaConfig, ResolvedInterface, RuntimeConfig};
+use log::{debug, info, warn};
+use velstra_common::{PolicyId, PortNumber, RateBucket};
+use velstra_config::{ResolvedInterface, RuntimeConfig};
 
 use super::{
-    AttachMode, Ebpf, Firewall, InterfaceIpv4, PreparedHostConfig, attach_egress, closed::lock,
-    egress_interfaces, local_egress_address_key, port_rate_bucket, prepare_host_config,
+    AttachMode, Ebpf, Firewall, InterfaceIpv4, PreparedHostConfig, attach_egress,
+    closed::{lock, needs_an_order},
+    egress_interfaces, if_nametoindex, local_egress_address_key, port_rate_bucket,
     program_link_layer, register_redirect, resolve_reply_policy,
 };
 use crate::link_index::is_gone;
@@ -59,79 +62,46 @@ pub enum Rest {
 }
 
 /// The interfaces that nothing but one `[[interface]]` with a policy names.
-fn alone(cfg: &RuntimeConfig) -> BTreeSet<&str> {
-    // Every field is here, so that a new one that names an interface is not missed.
-    let RuntimeConfig {
-        ha,
-        policies,
-        interfaces,
-        routes,
-        overlay,
-        tunnels,
-        mac_routes,
-        irb_routes,
-        flood_vteps,
-        es_ports,
-        es_pins,
-        mac_aliases,
-        npt66,
-        srv6,
-        srv6_routes,
-        srv6_floods,
-        srv6_irb_routes,
-        spb,
-        virtual_addresses: _,
-        conntrack: _,
-        services: _,
-        port_forwards: _,
-        synproxy: _,
-        neighbors: _,
-        nd_neighbors: _,
-        conntrack_sync: _,
-        flow_export: _,
-        srv6_local_sids: _,
-        fail_closed: _,
-        state: _,
-    } = cfg;
-    let mut seen = BTreeSet::new();
-    let twice = (interfaces.iter()).filter(|i| !seen.insert(i.name.as_str()));
-    let mut elsewhere: BTreeSet<&str> = twice.map(|i| i.name.as_str()).collect();
-    elsewhere.extend(ha.iter().flat_map(named_by_ha));
-    elsewhere.extend(
-        (policies.iter())
-            .flat_map(|policy| &policy.port_rules)
-            .map(|rule| rule.in_interface.as_str()),
-    );
-    elsewhere.extend(routes.iter().map(|r| r.out_iface.as_str()));
-    elsewhere.extend(overlay.iter().map(|o| o.underlay_iface.as_str()));
-    elsewhere.extend(tunnels.iter().map(|t| t.out_iface.as_str()));
-    elsewhere.extend(mac_routes.iter().map(|r| r.out_iface.as_str()));
-    elsewhere.extend(irb_routes.iter().map(|r| r.out_iface.as_str()));
-    elsewhere.extend(flood_vteps.iter().map(|v| v.out_iface.as_str()));
-    elsewhere.extend(es_ports.iter().map(|p| p.iface.as_str()));
-    elsewhere.extend(es_pins.iter().map(|p| p.iface.as_str()));
-    elsewhere.extend(mac_aliases.iter().map(|a| a.out_iface.as_str()));
-    elsewhere.extend(npt66.iter().map(|n| n.interface.as_str()));
-    elsewhere.extend(srv6.iter().map(|s| s.underlay_iface.as_str()));
-    elsewhere.extend(srv6_routes.iter().map(|r| r.out_iface.as_str()));
-    elsewhere.extend(srv6_floods.iter().map(|f| f.out_iface.as_str()));
-    elsewhere.extend(srv6_irb_routes.iter().map(|r| r.out_iface.as_str()));
-    elsewhere.extend(spb.iter().flat_map(|spb| spb.all_interfaces()));
+pub(super) fn alone(cfg: &RuntimeConfig) -> BTreeSet<String> {
+    let mut named = Named::default();
+    // This shows every field at every depth, also one that is new.
+    write!(named, "{cfg:?}").expect("counting names cannot fail");
     // Without either, nobody asks which segment an interface is on.
-    let has_segments = overlay.is_some() || srv6.is_some();
-    (interfaces.iter())
-        .filter(|i| has_only_a_policy(i) && !elsewhere.contains(i.name.as_str()))
+    let has_segments = cfg.overlay.is_some() || cfg.srv6.is_some();
+    (cfg.interfaces.iter())
+        .filter(|i| has_only_a_policy(i) && named.count.get(&i.name) == Some(&1))
         .filter(|i| i.vni == 0 || !has_segments)
-        .map(|i| i.name.as_str())
+        .map(|i| i.name.clone())
         .collect()
 }
 
-fn named_by_ha(ha: &HaConfig) -> impl Iterator<Item = &str> {
-    (ha.interfaces.iter())
-        .chain(&ha.control_interfaces)
-        .chain(&ha.disabled)
-        .chain(&ha.wireguard)
-        .map(String::as_str)
+/// How often each text is in what is written here, which quotes them.
+#[derive(Default)]
+struct Named {
+    count: HashMap<String, usize>,
+    open: Option<String>,
+    is_escaped: bool,
+}
+
+impl fmt::Write for Named {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        for c in part.chars() {
+            match &mut self.open {
+                None if c == '"' => self.open = Some(String::new()),
+                None => {}
+                Some(text) if self.is_escaped || (c != '"' && c != '\\') => {
+                    text.push(c);
+                    self.is_escaped = false;
+                }
+                Some(_) if c == '\\' => self.is_escaped = true,
+                Some(text) => {
+                    *self.count.entry(std::mem::take(text)).or_default() += 1;
+                    self.open = None;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A policy, and what [`write_entries`] can write beside it.
@@ -186,6 +156,8 @@ struct Look<'a> {
     now: &'a PreparedHostConfig,
     /// The numbers of the interfaces with an XDP hook.
     filtered: &'a BTreeSet<u32>,
+    /// Links that have their entries and wait for their hooks.
+    written: &'a BTreeSet<String>,
     /// The hosts that packets are sent on to with another address: their answers come
     /// in under the policy of the link they are on.
     targets: &'a BTreeSet<[u8; 4]>,
@@ -208,7 +180,8 @@ fn changes(look: &Look, is_hooked: impl Fn(&str) -> bool) -> Option<Changes> {
         let is_alone = look.alone.contains(name);
         // A device can be made again with the number of the one before. Then only the
         // hook tells.
-        let lost_its_hook = is_alone && is.is_some() && !is_hooked(name);
+        let lost_its_hook =
+            is_alone && is.is_some() && !is_hooked(name) && !look.written.contains(name);
         if was == is && !lost_its_hook {
             continue;
         }
@@ -232,7 +205,7 @@ fn changes(look: &Look, is_hooked: impl Fn(&str) -> bool) -> Option<Changes> {
             changes.new.insert(name.clone());
         }
     }
-    if changes.is_empty() {
+    if changes.is_empty() && look.written.is_empty() {
         return Some(changes);
     }
     let numbers = |host: &PreparedHostConfig, names: &mut dyn Iterator<Item = &String>| {
@@ -241,7 +214,7 @@ fn changes(look: &Look, is_hooked: impl Fn(&str) -> bool) -> Option<Changes> {
             .map(|port| port.ifindex)
             .collect::<BTreeSet<u32>>()
     };
-    let new = numbers(now, &mut changes.new.iter());
+    let new = numbers(now, &mut changes.new.iter().chain(look.written));
     let gone = numbers(before, &mut changes.gone.keys());
     let is_apart = !belongs(now, &new, look.filtered) && !belongs(before, &gone, look.filtered);
     let interfaces = &look.cfg.interfaces;
@@ -268,7 +241,7 @@ fn targets(cfg: &RuntimeConfig, mapped: impl Iterator<Item = [u8; 4]>) -> BTreeS
 }
 
 /// Remove `key`, if it is there.
-pub(crate) fn remove_entry<T, K, V>(map: &mut HashMap<T, K, V>, key: &K) -> Result<()>
+pub(crate) fn remove_entry<T, K, V>(map: &mut BpfHashMap<T, K, V>, key: &K) -> Result<()>
 where
     T: BorrowMut<MapData>,
     K: Pod,
@@ -287,11 +260,11 @@ where
 fn table<'a, K: Pod, V: Pod>(
     ebpf: &'a mut Ebpf,
     name: &str,
-) -> Result<HashMap<&'a mut MapData, K, V>> {
+) -> Result<BpfHashMap<&'a mut MapData, K, V>> {
     let map = ebpf
         .map_mut(name)
         .with_context(|| format!("{name} map missing"))?;
-    HashMap::try_from(map).with_context(|| format!("opening {name}"))
+    BpfHashMap::try_from(map).with_context(|| format!("opening {name}"))
 }
 
 /// Remove the entry of `index` in the map `name`, if there is one.
@@ -319,12 +292,13 @@ fn remove_entries(ebpf: &mut Ebpf, index: u32) -> Result<()> {
     clear::<u32>(ebpf, "IFACE_L3", index)?;
     clear::<u16>(ebpf, "MSS_CLAMP", index)?;
     clear::<RateBucket>(ebpf, "PORT_LIMITS", index)?;
+    clear::<PortNumber>(ebpf, crate::port_numbers::MAP, index)?;
     write_addresses(ebpf, index, &BTreeSet::new())
 }
 
 /// The host's own addresses on the link with this number are `wanted`, and no others.
 fn write_addresses(ebpf: &mut Ebpf, index: u32, wanted: &BTreeSet<[u8; 8]>) -> Result<()> {
-    let mut map: HashMap<_, [u8; 8], u8> = table(ebpf, "LOCAL_EGRESS_ADDRS")?;
+    let mut map: BpfHashMap<_, [u8; 8], u8> = table(ebpf, "LOCAL_EGRESS_ADDRS")?;
     let written: Vec<[u8; 8]> = map.keys().collect::<Result<_, _>>()?;
     let of_link = local_egress_address_key(index, [0; 4]);
     for key in written {
@@ -373,6 +347,11 @@ fn write_entries(
     register_redirect(&mut redirects(ebpf)?, index)
 }
 
+fn closes_the_gate<T>(why: &str) -> Option<T> {
+    debug!("not to be followed with the gate open: {why}");
+    None
+}
+
 impl Firewall {
     /// The interfaces that may come and go with the gate open. The ports of guests,
     /// if a controller names them, are not among them.
@@ -380,10 +359,10 @@ impl Firewall {
         if self.guests.close {
             return BTreeSet::new();
         }
-        (alone(&self.applied).into_iter())
+        (self.alone.iter())
             .filter(|name| !self.guests.attaches(name))
-            .filter(|name| !self.primary.iter().any(|primary| primary == name))
-            .map(String::from)
+            .filter(|name| !self.primary.contains(name))
+            .cloned()
             .collect()
     }
 
@@ -392,8 +371,9 @@ impl Firewall {
     pub(super) fn coming_links(&self) -> BTreeSet<String> {
         let mut coming = self.single_links();
         coming.retain(|name| {
-            !(self.xdp_links.contains_key(name)
-                || self.failed_links.contains(name)
+            !(needs_an_order(name)
+                || self.xdp_links.contains_key(name)
+                || self.reported_links.contains(name)
                 || self.unhooked.contains(name)
                 || self.unclosed.contains(name))
         });
@@ -409,170 +389,143 @@ impl Firewall {
         mode: AttachMode,
     ) -> Option<Result<Rest>> {
         self.failed_links.retain(|name| now.ipv4.contains_key(name));
+        self.reported_links
+            .retain(|name| now.ipv4.contains_key(name));
+        // A route that was learned meanwhile may name a link.
+        if *cfg != self.applied {
+            return closes_the_gate("the configuration has changed");
+        }
         let alone = self.single_links();
-        let changes = self.changes(cfg, &alone, &self.applied_host, now)?;
+        let targets = targets(cfg, self.runtime_mappings.values().map(|value| value.0));
+        let look = Look {
+            cfg,
+            alone: &alone,
+            before: &self.applied_host,
+            now,
+            filtered: &self.filtered(),
+            written: &self.written,
+            targets: &targets,
+        };
+        let Some(changes) = changes(&look, |name| self.xdp_links.contains_key(name)) else {
+            return closes_the_gate("more than single links has changed");
+        };
         let is_explained = (self.config_attached.keys())
             .filter(|name| !self.xdp_links.contains_key(*name))
             .all(|name| changes.gone.contains_key(name));
-        if changes.is_empty() || !is_explained || self.lacks_an_egress_hook(cfg, &changes) {
+        if let Some(name) = changes.new.iter().find(|name| needs_an_order(name)) {
+            return closes_the_gate(&format!("{name} may stand on others"));
+        }
+        if !is_explained {
+            return closes_the_gate("a hook is gone, but not its link");
+        }
+        if let Some(name) = self.lacks_an_egress_hook(cfg, &changes) {
+            return closes_the_gate(&format!("{name} has no hook at its egress"));
+        }
+        if changes.is_empty() && self.written.is_empty() {
             return None;
         }
-        if !changes.new.is_empty()
+        if !(changes.new.is_empty() && self.written.is_empty())
             && let Err(error) = self.prepare_egress(cfg)
         {
             warn!("loading the egress hook: {error:#}");
             return None;
         }
-        Some(self.apply_single_links(cfg, &alone, changes, now, mode))
+        Some(self.apply_single_links(cfg, changes, now, mode))
     }
 
-    fn changes(
-        &self,
-        cfg: &RuntimeConfig,
-        alone: &BTreeSet<String>,
-        before: &PreparedHostConfig,
-        now: &PreparedHostConfig,
-    ) -> Option<Changes> {
-        let targets = targets(cfg, self.runtime_mappings.values().map(|value| value.0));
-        let look = Look {
-            cfg,
-            alone,
-            before,
-            now,
-            filtered: &self.filtered(),
-            targets: &targets,
-        };
-        changes(&look, |name| self.xdp_links.contains_key(name))
+    /// An interface that is filtered in one direction only, and not because it is new
+    /// or went away since the host was read.
+    fn lacks_an_egress_hook(&self, cfg: &RuntimeConfig, changes: &Changes) -> Option<String> {
+        (egress_interfaces(cfg, &self.egress_candidates(cfg), true).into_iter())
+            .filter(|name| self.xdp_links.contains_key(name) && !changes.touch(name))
+            .find(|name| !self.egress_attached.contains_key(name) && !is_gone(name))
     }
 
-    /// Whether an interface is filtered in one direction only, and not because it is
-    /// new.
-    fn lacks_an_egress_hook(&self, cfg: &RuntimeConfig, changes: &Changes) -> bool {
-        (egress_interfaces(cfg, &self.egress_candidates(cfg), true).iter())
-            .filter(|name| self.xdp_links.contains_key(*name) && !changes.touch(name))
-            .any(|name| !self.egress_attached.contains_key(name))
-    }
-
-    /// Fails if the maps may have entries that belong to no link.
+    /// One go: forget links that are gone, open those that got their entries the last
+    /// time, and write the entries of new ones. Whatever finds no time waits for the
+    /// next go. Fails if the maps may have entries that belong to no link.
     fn apply_single_links(
         &mut self,
         cfg: &RuntimeConfig,
-        alone: &BTreeSet<String>,
         changes: Changes,
         now: &PreparedHostConfig,
         mode: AttachMode,
     ) -> Result<Rest> {
         let started = Instant::now();
-        self.with_hooks(|fw| fw.drop_hooks_of(changes.gone.keys()));
-        for (name, index) in &changes.gone {
-            self.remove_entries_of(name, *index)?;
-            if !changes.new.contains(name) {
-                info!("{name} is gone, and its entries with it");
+        let gone = Vec::from_iter(&changes.gone);
+        for (at, some) in gone.chunks(AT_ONCE).enumerate() {
+            if at > 0 && started.elapsed() > HOLD {
+                return Ok(Rest::More);
+            }
+            self.with_hooks(|fw| fw.drop_hooks_of(some.iter().map(|(name, _)| *name)));
+            for (name, index) in some {
+                self.remove_entries_of(name, **index)?;
+                if !changes.new.contains(*name) {
+                    info!("{name} is gone, and its entries with it");
+                }
             }
         }
         for name in &changes.readdressed {
             let port = &now.ipv4[name];
             write_addresses(&mut self.ebpf, port.ifindex, &addresses(port))?;
             self.applied_host.ipv4.insert(name.clone(), port.clone());
+            self.host_written = Instant::now();
         }
-        if changes.new.is_empty() {
-            return Ok(Rest::None);
+
+        // `now` was read after their entries were written, and they fit it.
+        let ready = self.written.clone();
+        if !ready.is_empty() {
+            let failed = self.with_hooks(|fw| fw.open_single_links(cfg, &ready, mode, started));
+            self.stay_closed(failed);
+            if !changes.new.is_empty() && started.elapsed() > HOLD {
+                return Ok(Rest::More);
+            }
         }
 
         // Those that failed the last time wait until all others had their turn.
         let is_fresh = |fw: &Self, name: &String| !fw.failed_links.contains(name);
-        let mut known = BTreeSet::new();
         if !changes.new.iter().any(|name| is_fresh(self, name)) {
-            known = std::mem::take(&mut self.failed_links);
+            self.failed_links.clear();
         }
         let mut waiting: Vec<&String> = (changes.new.iter())
-            .filter(|name| is_fresh(self, name))
+            .filter(|name| is_fresh(self, name) && !is_gone(name))
             .collect();
         let mut later = waiting.split_off(waiting.len().min(AT_ONCE));
-
         // Most are closed since they appeared.
-        let mut failed = Vec::new();
         for (at, name) in waiting.iter().enumerate() {
             if at > 0 && started.elapsed() > HOLD {
                 later.extend(waiting.split_off(at));
                 break;
             }
             if let Err(error) = lock(&self.guard).close(name)
-                && !known.contains(*name)
+                && !self.reported_links.contains(*name)
             {
                 warn!("closing a new link: {error:#}");
             }
         }
-        self.with_hooks(|_| ());
-        let mut written = BTreeSet::new();
+        if !waiting.is_empty() {
+            self.with_hooks(|_| ());
+        }
+        let mut failed = Vec::new();
         for name in waiting {
             match self.write_entries_of(cfg, name, now)? {
-                None => _ = written.insert(name.clone()),
+                None => _ = self.written.insert(name.clone()),
                 Some(error) => failed.push((name.clone(), error)),
             }
         }
-        // They were written for the host as it was a moment ago.
-        let seen = prepare_host_config(cfg);
-        let settled = self.settled(cfg, alone, &written, &seen);
-        for name in written.difference(&settled) {
-            info!("{name} stays closed until the next look: the host has changed");
-            self.remove_entries_of(name, now.ipv4[name].ifindex)?;
-        }
-        failed.extend(self.with_hooks(|fw| fw.open_single_links(cfg, &settled, mode, started)));
+        self.stay_closed(failed);
+        let is_left = !later.is_empty() || !self.written.is_empty();
+        Ok(if is_left { Rest::More } else { Rest::None })
+    }
+
+    /// Try these again after all others, and say so once.
+    fn stay_closed(&mut self, failed: Vec<(String, anyhow::Error)>) {
         for (name, error) in failed {
-            // Once is enough, it is tried again all the time.
-            if !known.contains(&name) {
+            if self.reported_links.insert(name.clone()) {
                 warn!("{name} stays closed: {error:#}");
             }
             self.failed_links.insert(name);
         }
-        let has_waiting = (settled.iter())
-            .any(|name| !self.xdp_links.contains_key(name) && !self.failed_links.contains(name));
-        let is_left = !later.is_empty() || settled.len() < written.len() || has_waiting;
-        Ok(if is_left { Rest::More } else { Rest::None })
-    }
-
-    /// Those of `written` that the host has as the maps have them, if nothing on it
-    /// has changed that needs the closed gate.
-    fn settled(
-        &self,
-        cfg: &RuntimeConfig,
-        alone: &BTreeSet<String>,
-        written: &BTreeSet<String>,
-        seen: &Result<PreparedHostConfig>,
-    ) -> BTreeSet<String> {
-        let seen = match seen {
-            Ok(seen) => seen,
-            Err(error) => {
-                info!("looking at new links again: {error:#}");
-                return BTreeSet::new();
-            }
-        };
-        // They have no hook yet, and that is no change.
-        let before = &self.applied_host;
-        let is_as_written = |name: &str| before.ipv4.get(name) == seen.ipv4.get(name);
-        let targets = targets(cfg, self.runtime_mappings.values().map(|value| value.0));
-        let look = Look {
-            cfg,
-            alone,
-            before,
-            now: seen,
-            filtered: &self.filtered(),
-            targets: &targets,
-        };
-        let is_hooked = |name: &str| self.xdp_links.contains_key(name) || written.contains(name);
-        if changes(&look, is_hooked).is_none() {
-            return BTreeSet::new();
-        }
-        let filtered = self.filtered();
-        (written.iter())
-            .filter(|name| is_as_written(name))
-            .filter(|name| {
-                let index = BTreeSet::from([seen.ipv4[*name].ifindex]);
-                !belongs(seen, &index, &filtered)
-            })
-            .cloned()
-            .collect()
     }
 
     /// Give each of `names`, whose entries are written, its hooks: the one at the
@@ -590,8 +543,11 @@ impl Firewall {
             if at > 0 && started.elapsed() > HOLD {
                 break;
             }
-            match self.open_single_link(cfg, name, mode) {
+            let opened = self.open_single_link(cfg, name, mode);
+            self.written.remove(name);
+            match opened {
                 Ok(chosen) => {
+                    self.reported_links.remove(name);
                     let port = cfg.interfaces.iter().find(|port| port.name == *name);
                     let (policy, vni) = port.map_or((0, 0), |port| (port.policy, port.vni));
                     info!(
@@ -626,6 +582,13 @@ impl Firewall {
         name: &str,
         mode: AttachMode,
     ) -> Result<XdpMode> {
+        // The name may have gone to another device meanwhile, which has no entries.
+        let written = self.applied_host.ipv4.get(name).map(|port| port.ifindex);
+        let is_written_for = |index| {
+            ensure!(written == Some(index), "it is another device now");
+            Ok(())
+        };
+        is_written_for(if_nametoindex(name)?)?;
         let judged = egress_interfaces(cfg, &self.egress_candidates(cfg), true);
         if judged.iter().any(|judged| judged == name) && !self.egress_attached.contains_key(name) {
             let failed = attach_egress(
@@ -641,6 +604,7 @@ impl Firewall {
         }
         let chosen = self.attach_xdp(name, mode)?;
         let index = self.xdp_links[name].ifindex;
+        is_written_for(index)?;
         self.config_attached.insert(name.to_owned(), index);
         Ok(chosen)
     }
@@ -665,6 +629,7 @@ impl Firewall {
         }
         (self.applied_host.ipv4).insert(name.to_owned(), port.clone());
         self.applied_host.links.follow(name, &now.links);
+        self.host_written = Instant::now();
         Ok(None)
     }
 
@@ -674,11 +639,20 @@ impl Firewall {
             .with_context(|| format!("removing the entries of {name}"))?;
         self.applied_host.ipv4.remove(name);
         self.applied_host.links.forget(name);
+        self.written.remove(name);
+        self.host_written = Instant::now();
         Ok(())
     }
 
+    /// Before the entries of `names` go. One whose device is still there is closed.
     fn drop_hooks_of<'a>(&mut self, names: impl Iterator<Item = &'a String>) {
         for name in names {
+            let is_closed =
+                self.closed_ingress.contains_key(name) && self.closed_egress.contains_key(name);
+            if !is_closed && !is_gone(name) {
+                // It is tried again, and reported, before it gets its entries anew.
+                let _ = self.close_port(name);
+            }
             self.xdp_links.remove(name);
             self.egress_attached.remove(name);
             self.forget_attachment(name);
@@ -771,10 +745,11 @@ mod tests {
         change(&mut links);
         let look = Look {
             cfg,
-            alone: &alone(cfg).into_iter().map(String::from).collect(),
+            alone: &alone(cfg),
             before: &prepared(cfg, host()),
             now: &prepared(cfg, links),
             filtered: &[2, 3, 7].into(),
+            written: &BTreeSet::new(),
             targets: &targets(cfg, std::iter::empty()),
         };
         changes(&look, |name| !without_hook.contains(&name))
@@ -826,6 +801,27 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_found_wherever_the_configuration_has_it() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        struct Deep(Option<Vec<(u8, &'static str)>>);
+        let mut named = Named::default();
+        write!(
+            named,
+            "{:?}",
+            Deep(Some(vec![(1, "a\"b"), (2, "vpn1"), (3, "vpn1")]))
+        )
+        .unwrap();
+        write!(named, "{:?}", ["vpn10", "", "\\"]).unwrap();
+        let count = |name: &str| named.count.get(name).copied();
+        assert_eq!(count("vpn1"), Some(2));
+        assert_eq!(count("vpn10"), Some(1));
+        assert_eq!(count("a\"b"), Some(1));
+        assert_eq!(count("\\"), Some(1));
+        assert_eq!(count("vpn"), None);
+    }
+
+    #[test]
     fn links_that_only_come_and_go_need_no_closed_gate() {
         let cfg = plain();
         assert!(after(&cfg, &[], |_| {}).unwrap().is_empty());
@@ -856,6 +852,42 @@ mod tests {
         let same = after(&cfg, &["vpn0"], |_| {}).unwrap();
         assert_eq!(same.gone["vpn0"], 7);
         assert_eq!(names(&same.new), ["vpn0"]);
+    }
+
+    #[test]
+    fn a_link_that_waits_for_its_hooks_is_no_change() {
+        let cfg = plain();
+        let had = || {
+            let mut links = host();
+            links.push(session("vpn1", 8));
+            links
+        };
+        let look = |links: Vec<Interface>| {
+            let look = Look {
+                cfg: &cfg,
+                alone: &alone(&cfg),
+                before: &prepared(&cfg, had()),
+                now: &prepared(&cfg, links),
+                filtered: &[2, 3, 7].into(),
+                written: &["vpn1".to_owned()].into(),
+                targets: &BTreeSet::new(),
+            };
+            changes(&look, |name| name != "vpn1")
+        };
+        let but = |change: fn(&mut Interface)| {
+            let mut links = had();
+            change(&mut links[4]);
+            look(links)
+        };
+        assert!(look(had()).unwrap().is_empty());
+        // Another device has the name now: its entries are to be written anew.
+        let other = but(|link| link.index = 9).unwrap();
+        assert_eq!(other.gone["vpn1"], 8);
+        assert_eq!(names(&other.new), ["vpn1"]);
+        let bare = but(|link| link.addresses.clear()).unwrap();
+        assert_eq!(names(&bare.readdressed), ["vpn1"]);
+        // It was put on top of a filtered one meanwhile.
+        assert_eq!(but(|link| link.below = vec![2]), None);
     }
 
     #[test]

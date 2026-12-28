@@ -936,9 +936,15 @@ pub struct Firewall {
     /// had it before, or that no closed hook protects, has it all the same; a
     /// guest's port is down then.
     unhooked: BTreeSet<String>,
+    /// The interfaces that nothing else in `applied` names (see [`single_link`]).
+    alone: BTreeSet<String>,
+    /// Those of them that have their entries, but not their hooks yet.
+    written: BTreeSet<String>,
     /// Links that could not be opened with the gate open (see [`single_link`]).
     /// They are tried again after all others.
     failed_links: BTreeSet<String>,
+    /// Those that failed since they came, which the log has already.
+    reported_links: BTreeSet<String>,
     /// Those of both that were taken down, for the guard to keep, with the index.
     taken_down: BTreeMap<String, u32>,
     /// A device with a hook has another name since the last reconcile.
@@ -949,6 +955,8 @@ pub struct Firewall {
     /// [`reconfigure`]: Firewall::reconfigure
     applied: RuntimeConfig,
     applied_host: PreparedHostConfig,
+    /// When it last changed. What was read of the host before that is out of date.
+    host_written: Instant,
     applied_intent: AppliedIntent,
     last_apply_error: Option<String>,
     /// Exactly what the six policy tries hold, so a reconfigure writes only
@@ -1520,11 +1528,15 @@ impl Firewall {
             unclosed: BTreeSet::new(),
             left_open: BTreeSet::new(),
             unhooked,
+            alone: single_link::alone(cfg),
+            written: BTreeSet::new(),
             failed_links: BTreeSet::new(),
+            reported_links: BTreeSet::new(),
             taken_down: BTreeMap::new(),
             renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),
+            host_written: Instant::now(),
             applied_intent: AppliedIntent { current: true },
             last_apply_error: None,
             base: cfg.clone(),
@@ -1845,9 +1857,8 @@ impl Firewall {
     /// happens matters: an HA takeover calls this before it opens forwarding
     /// (see `ha::monitor`). An unchanged inventory writes nothing.
     pub fn refresh_host_inventory(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
         // The links of sessions can wait for the poll.
-        let _ = self.reconcile_config_interfaces(&present, self.attach_mode);
+        let _ = self.reconcile_config_interfaces(Observed::now()?, self.attach_mode);
         Ok(())
     }
 
@@ -1856,8 +1867,7 @@ impl Firewall {
     /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
         for _ in 0..LOOKS {
-            let present = kernel_interfaces()?;
-            if self.reconcile_config_interfaces(&present, self.attach_mode) == Rest::None {
+            if self.reconcile_config_interfaces(Observed::now()?, self.attach_mode) == Rest::None {
                 break;
             }
         }
@@ -2221,8 +2231,10 @@ impl Firewall {
         self.egress_attached.retain(|name, link| {
             (desired.contains(name) || unclosed.contains(name)) && link.is_current(name)
         });
+        // The ingress of a single link may have no place for a program.
+        let single = self.single_links();
         self.closed_egress
-            .retain(|name, _| self.closed_ingress.contains_key(name));
+            .retain(|name, _| self.closed_ingress.contains_key(name) || single.contains(name));
     }
 
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
@@ -2463,7 +2475,11 @@ impl Firewall {
     ///
     /// Links that only came or went are followed with the packet gate open, a few in
     /// one call: call it again while there is [`Rest::More`].
-    pub fn reconcile_config_interfaces(&mut self, present: &[String], mode: AttachMode) -> Rest {
+    pub fn reconcile_config_interfaces(&mut self, host: Observed, mode: AttachMode) -> Rest {
+        if host.began < self.host_written {
+            return Rest::More;
+        }
+        let present = &host.present;
         let hook_counts = (
             self.xdp_links.len(),
             self.bum_attached.len(),
@@ -2504,7 +2520,7 @@ impl Firewall {
         // can leave `applied` ahead of the source inputs restored by the caller;
         // applied_intent excludes that state from the additive path below.
         let merged = self.merged_config();
-        let prepared = match prepare_host_config(&merged) {
+        let prepared = match prepare_host_config_from(&merged, || host.links) {
             Ok(prepared) => {
                 self.torn_inventory_polls = 0;
                 prepared
@@ -2579,7 +2595,7 @@ impl Firewall {
                 // of the observed target, so existing readers need no drain.
                 // Do not touch epochs, NAT/flow state, or temporary grant timers.
                 match self.add_observed_local_addresses(&merged, prepared, additions) {
-                    Ok(observed) => self.applied_host = observed,
+                    Ok(observed) => self.host_is(observed),
                     // An insertion may have partly succeeded. Retain the old
                     // snapshot and close the gate: a closed full refresh removes
                     // any partial keys before reopening traffic. It comes at once,
@@ -2610,6 +2626,13 @@ impl Firewall {
         }
         self.activate_held_links(false);
         Rest::None
+    }
+
+    /// The maps are for `host` now.
+    fn host_is(&mut self, host: PreparedHostConfig) {
+        self.applied_host = host;
+        self.host_written = Instant::now();
+        self.written.clear();
     }
 
     /// The maps may be half of what they should be, because of `error`: write them
@@ -3065,6 +3088,7 @@ impl Firewall {
         // still flows: a configuration that cannot fit costs no blip (DP-17).
         let blocks = !reset && !self.runtime_blocks.is_empty();
         let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared, blocks)?;
+        let alone = single_link::alone(&merged);
         self.prepare_egress(&merged)?;
         self.applied_intent.begin();
         let previous = self.applied.clone();
@@ -3200,7 +3224,7 @@ impl Firewall {
                 })();
                 match rollback {
                     Ok(()) => {
-                        self.applied_host = previous_host.clone();
+                        self.host_is(previous_host.clone());
                         self.last_apply_error = Some(format!("{error:#}"));
                         if reopen_rollback && host_still_current {
                             // Early map failures never reach the candidate's
@@ -3245,10 +3269,11 @@ impl Firewall {
         self.es_hooks
             .sync(&mut self.ebpf, &merged, self.persist.as_ref());
         self.retag_state(&merged);
+        self.alone = alone;
         self.applied = merged;
         self.remember_guests();
         self.route_ifindices = prepared.route_ifindices.clone();
-        self.applied_host = prepared;
+        self.host_is(prepared);
         // Still behind the closed gate.
         self.with_hooks(|fw| {
             fw.attach_configured_ports(fw.attach_mode);
@@ -4860,7 +4885,23 @@ fn local_address_additions(
     Some(additions)
 }
 
-type ReadInterfaces = fn() -> Result<Vec<crate::host_inventory::Interface>>;
+/// The interfaces of the host. Reading them takes a while when many change, so it is
+/// done before the firewall is locked.
+pub struct Observed {
+    began: Instant,
+    present: Vec<String>,
+    links: Result<Vec<crate::host_inventory::Interface>>,
+}
+
+impl Observed {
+    pub fn now() -> Result<Self> {
+        Ok(Self {
+            began: Instant::now(),
+            present: kernel_interfaces()?,
+            links: crate::host_inventory::read(),
+        })
+    }
+}
 
 fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
     prepare_host_config_from(cfg, crate::host_inventory::read)
@@ -4868,7 +4909,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
 
 fn prepare_host_config_from(
     cfg: &RuntimeConfig,
-    read: ReadInterfaces,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
 ) -> Result<PreparedHostConfig> {
     let _timing = timing::Span::start(timing::Phase::HostPrepare);
     let overlay = match cfg.overlay.as_ref() {
@@ -4912,7 +4953,10 @@ fn prepare_host_config_from(
 
 type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
 
-fn observe_host(cfg: &RuntimeConfig, read: ReadInterfaces) -> Result<HostView> {
+fn observe_host(
+    cfg: &RuntimeConfig,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
+) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
     host_view(cfg, read()?)
 }

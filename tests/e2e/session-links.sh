@@ -34,7 +34,7 @@ on_node() { nsenter -t "$KEEPER" -m -n "$@"; }
 
 agent() {
   LAST_LOG="$WORKDIR/agent-$RANDOM.log"
-  nsenter -t "$KEEPER" -m -n env RUST_LOG=info "$BIN" run --xdp-mode skb --stats-interval 1 \
+  nsenter -t "$KEEPER" -m -n env RUST_LOG=info,velstra::firewall::single_link=debug "$BIN" run --xdp-mode skb --stats-interval 1 \
     --iface lan0 --config "$WORKDIR/node.toml" --query-socket "$WORKDIR/query.sock" \
     >"$LAST_LOG" 2>&1 &
   LAST_PID=$!
@@ -95,6 +95,8 @@ sys.exit(any(hooks.get(name, {}).get("xdp") != "generic" for name in sys.argv[1:
 }
 program_of() { nse node ip -details link show "$1" 2>/dev/null | grep -o 'name velstra[a-z_]*' | head -1; }
 is_closed() { [ "$(program_of "$1")" = "name velstra_closed" ]; }
+egress_program_of() { on_node bpftool net show dev "$1" | grep -o 'egress.*velstra[a-z_]*' | tr '\n' ' '; }
+egress_is_closed() { [[ "$(egress_program_of "$1")" == *velstra_closed* ]]; }
 has_no_program() { [ -z "$(program_of "$1")" ]; }
 closures() { grep -c 'configuration gate closed' "$LAST_LOG"; }
 
@@ -116,7 +118,7 @@ print(sum(number(e["key"]) == index for e in json.load(sys.stdin)))' "$index")))
   done
   echo "$n"
 }
-OF_A_LINK="IFACE_POLICY IFACE_VNI IFACE_L3 MSS_CLAMP PORT_LIMITS TX_PORTS LOCAL_EGRESS_ADDRS XDP_DEVICES"
+OF_A_LINK="IFACE_POLICY IFACE_VNI IFACE_L3 MSS_CLAMP PORT_LIMITS TX_PORTS LOCAL_EGRESS_ADDRS XDP_DEVICES PORT_NUMBERS"
 index_of() { nse node cat "/sys/class/net/$1/ifindex"; }
 
 # Between the other two interfaces, all the time.
@@ -150,7 +152,7 @@ went_on() { # what
   else
     bad "$1: $LOST of $SENT packets between other interfaces are lost, the gate closed $CLOSURES times"
     echo "       the receiver had no room for $(nse wan nstat -asz UdpRcvbufErrors | awk '/Rcvbuf/ {print $2}') of them"
-    grep 'configuration gate\|stays\|WARN' "$LAST_LOG" | tail -5 | cut -c1-300 | sed 's/^/       /'
+    grep 'configuration gate\|stays\|WARN\|not to be followed' "$LAST_LOG" | tail -5 | cut -c1-300 | sed 's/^/       /'
   fi
 }
 
@@ -284,6 +286,18 @@ address_later() {
   sleep 2.5
   without=$(entries_of "$index" LOCAL_EGRESS_ADDRS)
   if [ "$with $without" = "1 0" ]; then ok "the agent follows it"; else bad "entries: $with, then $without"; fi
+  # A server may set it without the peer first, and then once more with it.
+  local round
+  for round in 1 2 3 4 5; do
+    printf 'addr add %s/32 dev ses1\naddr del %s/32 dev ses1\naddr add %s/32 peer 10.9.1.1 dev ses1\n' \
+      "$SERVER" "$SERVER" "$SERVER" | on_links
+    sleep "0.$((round * 3 % 10))"
+    echo "addr flush dev ses1" | on_links
+    sleep "0.$((round * 7 % 10))"
+  done
+  echo "addr add $SERVER/32 peer 10.9.1.1 dev ses1" | on_links
+  sleep 2.5
+  if [ "$(entries_of "$index" LOCAL_EGRESS_ADDRS)" = 1 ]; then ok "also if it changes quickly"; else bad "it misses a quick change"; fi
   logout ses1 | on_links
   sleep 2.5
   stream_ends
@@ -361,8 +375,82 @@ full() {
   sleep 3
 }
 
+# What every map of the agent has, as "name id entries hash" lines.
+maps_as() { # file
+  python3 - "$LAST_PID" >"$WORKDIR/$1" <<'EOF'
+import glob, hashlib, json, re, subprocess, sys
+ids = set()
+for path in glob.glob(f"/proc/{sys.argv[1]}/fdinfo/*"):
+    try:
+        ids |= set(re.findall(r"^map_id:\s*(\d+)", open(path).read(), re.M))
+    except OSError:
+        pass  # closed meanwhile
+def bpftool(*words):
+    return subprocess.run(["bpftool", "-j", "map", *words], capture_output=True, text=True).stdout
+for number in sorted(ids, key=int):
+    shown = json.loads(bpftool("show", "id", number) or "{}")
+    # The programs of the tail calls are no rules, and rings cannot be read.
+    if shown.get("type") in (None, "prog_array", "ringbuf", "perf_event_array"):
+        continue
+    entries = json.loads(bpftool("dump", "id", number) or "[]")
+    text = "\n".join(sorted(json.dumps(entry, sort_keys=True) for entry in entries))
+    print(shown.get("name"), number, len(entries), hashlib.sha256(text.encode()).hexdigest())
+EOF
+}
+differ() { # two files: the names of the maps that are not the same
+  diff "$WORKDIR/$1" "$WORKDIR/$2" | awk '/^[<>]/ {print $2}' | sort -u
+}
+rewrite() { # interfaces...: write all maps anew, for the same configuration
+  configure rule=7199 "$@"
+  [ "$(query reload)" = ok ] || bad "the reload failed"
+  configure "$@"
+  [ "$(query reload)" = ok ] || bad "the reload failed"
+}
+
+# Two maps may differ. Only what comes out of a tunnel is looked up in LOCAL_VNIS, and
+# there is none. PORT_NUMBERS says which hook a link has, until the next rewrite.
+MAY_DIFFER="LOCAL_VNIS
+PORT_NUMBERS"
+
+# Whatever else a full rewrite writes for these links, they have already.
+same_maps() {
+  section "session links — a full rewrite finds nothing to change"
+  local names=(ses1 ses2 ses3:1300 ses4) changed always
+  configure "${names[@]}"
+  [ "$(query reload)" = ok ] || bad "the reload failed"
+  { login ses1 1; login ses2 2; } | on_links
+  wait_for 8 all_filtered ses1 ses2 || bad "they are not filtered"
+  BEFORE=$(closures)
+  { logout ses1; login ses3 3; login ses4 4; } | on_links
+  wait_for 8 all_filtered ses2 ses3 ses4 || bad "they are not filtered"
+  login ses1 5 | on_links
+  wait_for 8 all_filtered ses1 || bad "it is not filtered"
+  sleep 2.5
+  [ "$(closures)" = "$BEFORE" ] || bad "the gate closed, so nothing here proves anything"
+  maps_as followed
+  rewrite "${names[@]}"
+  maps_as rewritten
+  # What changes at every rewrite: counters, and the number of the rewrite.
+  rewrite "${names[@]}"
+  maps_as control
+  always=$(differ rewritten control)
+  changed=$(differ followed rewritten | grep -vxF "${always:-none}" | grep -vxF "$MAY_DIFFER")
+  note "$(wc -l <"$WORKDIR/followed") maps; every rewrite changes: $(tr '\n' ' ' <<<"$always")"
+  if grep -qE 'IFACE|TX_PORTS|LOCAL_EGRESS|XDP_DEVICES|MSS_CLAMP|DST_RULES' <<<"$always"; then
+    bad "every rewrite changes what this is about"
+  elif [ -z "$changed" ]; then
+    ok "the maps are the same"
+  else
+    bad "a rewrite changes $(tr '\n' ' ' <<<"$changed")"
+    grep -hF "$changed" "$WORKDIR/followed" "$WORKDIR/rewritten" | sed 's/^/       /'
+  fi
+  { logout ses1; logout ses2; logout ses3; logout ses4; } | on_links
+  sleep 3
+}
+
 # No place for the program at its egress: the hook fails, not the entries.
 login_crowded() {
+  SAID=$(grep -c 'ses1 stays closed' "$LAST_LOG")
   login ses1 1 | head -1 | on_links
   rm -f "$WORKDIR/crowd"
   nse node tc qdisc add dev tmp1 clsact
@@ -372,6 +460,11 @@ login_crowded() {
   _AGENTS+=("$CROWD")
   wait_for 5 test -s "$WORKDIR/crowd" || bad "cannot take the places"
   login ses1 1 | tail -n +2 | on_links
+}
+said_once() { # name; SAID is how often the log had it before
+  local n
+  n=$(($(grep -c "$1 stays closed" "$LAST_LOG") - SAID))
+  if [ "$n" = 1 ]; then ok "the agent says so once"; else bad "the agent says so $n times"; fi
 }
 uncrowd() {
   kill "$CROWD"
@@ -385,6 +478,7 @@ no_hook() {
   if wait_for 4 all_filtered ses2 ses3; then ok "the others are filtered"; else bad "the others wait for it"; fi
   sleep 3
   if is_closed ses1; then ok "it takes nothing in"; else bad "it runs $(program_of ses1)"; fi
+  said_once ses1
   uncrowd
   nse node tc filter del dev ses1 egress prio 1
   if wait_for 4 is_filtered ses1; then ok "it is filtered once there is a place"; else bad "it stays closed: $(query port ses1)"; fi
@@ -392,6 +486,34 @@ no_hook() {
   sleep 2.5
   stream_ends
   went_on "a hook that fails"
+}
+
+# Another program has the ingress, in the mode that keeps the one of the agent out. By
+# then the hook at the egress has the rules already.
+no_ingress_hook() {
+  local id
+  section "session links — one gets no ingress hook"
+  SAID=$(grep -c 'ses1 stays closed' "$LAST_LOG")
+  stream_begins
+  id=$(bpftool -j prog show | python3 -c '
+import json, sys
+print(next(p["id"] for p in json.load(sys.stdin) if p["type"] == "xdp" and p.get("name") == "velstra_closed"))')
+  login ses1 1 | head -1 | on_links
+  on_node bpftool net attach xdpdrv id "$id" dev tmp1 || bad "no program at the ingress"
+  { login ses1 1 | tail -n +2; login ses2 2; } | on_links
+  if wait_for 4 all_filtered ses2; then ok "the other is filtered"; else bad "the other waits for it"; fi
+  sleep 5
+  said_once ses1
+  if is_filtered ses1; then bad "it is called filtered"; else ok "it is not called filtered"; fi
+  if wait_for 1 egress_is_closed ses1; then ok "nothing leaves by it"; else
+    bad "at its egress is [$(egress_program_of ses1)]"
+  fi
+  on_node bpftool net detach xdpdrv dev ses1
+  if wait_for 4 is_filtered ses1; then ok "it is filtered once the other program is gone"; else bad "it stays closed: $(query port ses1)"; fi
+  { logout ses1; logout ses2; } | on_links
+  sleep 2.5
+  stream_ends
+  went_on "a hook that fails after the other"
 }
 
 # Closed since it came. Who opens it once no configuration names it any more?
@@ -411,6 +533,7 @@ left_closed() {
   query reload >/dev/null
   login_crowded
   sleep 3
+  is_closed ses1 || bad "it runs $(program_of ses1), so nothing here proves anything"
   agent_killed
   if is_closed ses1; then ok "it stays closed without an agent"; else bad "without an agent it runs $(program_of ses1)"; fi
   configure ses2
@@ -446,11 +569,16 @@ main() {
   address_later
   renamed
   reload
+  same_maps
+  # shellcheck disable=SC2046 # a list
+  configure $(all)
+  query reload >/dev/null
   full
   # shellcheck disable=SC2046 # a list
   configure $(all)
   query reload >/dev/null
   no_hook
+  no_ingress_hook
   left_closed
 }
 

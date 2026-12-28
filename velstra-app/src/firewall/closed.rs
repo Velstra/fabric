@@ -158,6 +158,28 @@ fn kind_connects_a_guest(device: &Path) -> bool {
     !peer.is_empty() && peer != read("ifindex") && !read("uevent").contains("DEVTYPE=")
 }
 
+/// Whether `name` is there and its hook has to wait for those of others.
+pub(super) fn needs_an_order(name: &str) -> bool {
+    !stands_alone(&Path::new("/sys/class/net").join(name)) && !is_gone(name)
+}
+
+/// Whether the device can get its hook before others are looked at, as the link of a
+/// session can. A card, a bond and what is above or below another device cannot: a
+/// program on one of them decides which the kernel accepts on the others, so the order
+/// matters ([`hook_order`]). A bond with a program refuses some members, and filters
+/// those it has.
+fn stands_alone(device: &Path) -> bool {
+    let Ok(uevent) = std::fs::read_to_string(device.join("uevent")) else {
+        return false;
+    };
+    let kind = (uevent.lines()).find_map(|line| line.strip_prefix("DEVTYPE="));
+    matches!(kind, None | Some("ppp" | "wireguard"))
+        && !device.join("device").exists()
+        && ["lower_", "upper_"]
+            .iter()
+            .all(|side| hook_order::linked_at(device, side).is_ok_and(|other| other.is_empty()))
+}
+
 type Ingress = (XdpMode, InterfaceLink<XdpLink>);
 type Egress = InterfaceLink<SchedClassifierLink>;
 
@@ -178,13 +200,16 @@ struct Hooks {
     egress: Option<Egress>,
     /// Whether `ingress` runs the closed program already.
     is_ingress_closed: bool,
+    /// Whether `egress` does.
+    is_egress_closed: bool,
 }
 
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
 /// passes in between. One in a mode that is not to be used on `iface` comes off
-/// first, and a filter at the TC ingress hook stands in for it. After an error
-/// `hooks` has what is still on the port. That is all of them if the programs
-/// could not be loaded, but a hook that could not be switched over is gone.
+/// first, and a filter at the TC ingress hook stands in for it. One direction is
+/// closed also if the other cannot be. After an error `hooks` has what is still on
+/// the port. That is all of them if the programs could not be loaded, but a hook
+/// that could not be switched over is gone.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
@@ -194,6 +219,18 @@ fn close(
 ) -> Result<()> {
     load(ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
     if_nametoindex(iface)?;
+    let ingress = close_ingress(ebpf, iface, mode, persist, hooks);
+    let egress = close_egress(ebpf, iface, persist, hooks);
+    ingress.and(egress)
+}
+
+fn close_ingress(
+    ebpf: &mut Ebpf,
+    iface: &str,
+    mode: AttachMode,
+    persist: Option<&Persist>,
+    hooks: &mut Hooks,
+) -> Result<()> {
     let modes = mode.candidates_on(iface)?;
     let before = hooks.ingress.as_ref().map(|(mode, _)| *mode);
     let is_held = hook_order::has_other_mode(iface, before, modes, persist)?;
@@ -213,6 +250,15 @@ fn close(
         // If that fails, attaching the policy tries it again.
         hook_order::opened(iface);
     }
+    Ok(())
+}
+
+fn close_egress(
+    ebpf: &mut Ebpf,
+    iface: &str,
+    persist: Option<&Persist>,
+    hooks: &mut Hooks,
+) -> Result<()> {
     let program: &mut SchedClassifier = ebpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("missing {TC_PROGRAM}"))?
@@ -226,6 +272,7 @@ fn close(
         attach_first(iface),
     )?;
     hooks.egress = Some(egress);
+    hooks.is_egress_closed = true;
     Ok(())
 }
 
@@ -405,23 +452,25 @@ impl Firewall {
         let mut hooks = Hooks {
             ingress: self.xdp_links.remove(name).map(|link| (mode, link)),
             egress: self.egress_attached.remove(name),
-            is_ingress_closed: false,
+            ..Hooks::default()
         };
         if hooks.ingress.is_none() {
             hooks.ingress = self.closed_ingress.remove(name);
             hooks.is_ingress_closed = hooks.ingress.is_some();
         }
-        let is_egress_closed = self.closed_egress.contains_key(name);
-        hooks.egress = hooks.egress.or_else(|| self.closed_egress.remove(name));
+        if hooks.egress.is_none() {
+            hooks.egress = self.closed_egress.remove(name);
+            hooks.is_egress_closed = hooks.egress.is_some();
+        }
         let persist = self.persist.as_ref();
         let closed = close(&mut self.ebpf, name, self.attach_mode, persist, &mut hooks);
-        self.put_back(name, hooks, closed.is_ok() || is_egress_closed);
+        self.put_back(name, hooks);
         closed
     }
 
     /// Keep `hooks` where they belong: those of the closed programs apart from
     /// those that still enforce a policy.
-    fn put_back(&mut self, name: &str, hooks: Hooks, is_egress_closed: bool) {
+    fn put_back(&mut self, name: &str, hooks: Hooks) {
         if hooks.is_ingress_closed || hooks.ingress.is_none() {
             self.forget_attachment(name);
         }
@@ -434,7 +483,7 @@ impl Firewall {
             }
             None => {}
         }
-        let links = match is_egress_closed {
+        let links = match hooks.is_egress_closed {
             true => &mut self.closed_egress,
             false => &mut self.egress_attached,
         };
@@ -842,6 +891,7 @@ impl Guard {
         self.is_watched(name)
             && !is_closed
             && !is_gone(name)
+            && !(self.links.contains(name) && needs_an_order(name))
             && !if_nametoindex(name).is_ok_and(|index| self.hooked.contains(&index))
     }
 
@@ -878,7 +928,7 @@ impl Guard {
         let mut hooks = Hooks {
             ingress: self.ingress.remove(name),
             egress: self.egress.remove(name),
-            is_ingress_closed: false,
+            ..Hooks::default()
         };
         let closed = self
             .ebpf()
@@ -1103,6 +1153,30 @@ mod tests {
             &[("tun_flags", "0x1002\n"), ("ifindex", "8\n")]
         ));
         assert!(!device("gone", &[]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_link_without_others_is_closed_before_the_rest_is_looked_at() {
+        let root = std::env::temp_dir().join(format!("velstra-alone-{}", std::process::id()));
+        let device = |name: &str, uevent: &str, beside: &[&str]| {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("uevent"), uevent).unwrap();
+            for name in beside {
+                std::fs::create_dir(path.join(name)).unwrap();
+            }
+            stands_alone(&path)
+        };
+        assert!(device("tun", "INTERFACE=x\n", &[]));
+        assert!(device("ppp", "DEVTYPE=ppp\nINTERFACE=x\n", &["queues"]));
+        assert!(device("wg", "DEVTYPE=wireguard\n", &[]));
+        assert!(!device("bond", "DEVTYPE=bond\n", &[]));
+        assert!(!device("vlan", "DEVTYPE=vlan\n", &[]));
+        assert!(!device("team", "INTERFACE=x\n", &["lower_eth0"]));
+        assert!(!device("member", "INTERFACE=x\n", &["upper_bond0"]));
+        assert!(!device("card", "INTERFACE=x\n", &["device"]));
+        assert!(!stands_alone(&root.join("gone")));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

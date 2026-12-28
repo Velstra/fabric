@@ -65,9 +65,9 @@ stateDiagram-v2
 
 ### Links that come and go
 
-The session of a VPN or PPP server has a link of its own. With a local `--config`, such a link appears and goes without closing the gate, so the traffic of the other interfaces goes on. This applies to a link that only one `[[interface]]` names, with nothing but `policy`, `mss`, `rate-limit-mbit` and `activate`. A link that `--iface`, `--auto-attach`, a route, `in-interface`, an underlay, `[ha]` or another section names closes the gate, and so does one on top of or below a filtered interface, as a VLAN is.
+The session of a VPN or PPP server has a link of its own. With a local `--config`, such a link appears and goes without closing the gate, so the traffic of the other interfaces goes on. This applies to a link that only one `[[interface]]` names, with nothing but `policy`, `mss`, `rate-limit-mbit` and `activate`. A link that `--iface`, `--auto-attach`, a route, `in-interface`, an underlay, `[ha]` or another section names closes the gate, and so does one on top of or below another, as a VLAN or a member of a bond is. A bond, a bridge or a network card that appears closes it too.
 
-The new link itself is closed as soon as it is there. It opens once its rules, its addresses and its hooks are in place, which takes up to 2 seconds, and longer if many come at once. If one of these steps fails, only this link stays closed, and the agent tries again every 2 seconds. When a link goes, its entries go with it, so the next link with the same number starts without them.
+The new link itself is closed as soon as it is there. It opens once its rules, its addresses and its hooks are in place, which takes up to 2 seconds, and longer if many come at once. If one of these steps fails, only this link stays closed, the log says why once, and the agent tries again every 2 seconds. When a link goes, its entries go with it, so the next link with the same number starts without them.
 
 The gate closes once, as for any other change of the host, if the link
 
