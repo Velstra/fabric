@@ -57,29 +57,35 @@ impl Refused {
     }
 }
 
-/// What to say about tunnel packets refused on `iface`; nothing if a guest is there.
+/// What to say about tunnel packets refused on `iface`; nothing if only a guest can be
+/// there.
 fn about(
     iface: &str,
     cfg: &RuntimeConfig,
     guests: &GuestPorts,
     primary: &[String],
 ) -> Option<String> {
+    let refused = |why: &str, remedy: &str| {
+        Some(format!(
+            "tunnel packets of a peer arrive on {iface} and are dropped as untrusted, because \
+             {why}. If {iface} is an underlay and no tenant's port, {remedy}"
+        ))
+    };
+    if (cfg.interfaces.iter()).any(|port| port.strict_source && port.name == iface) {
+        return refused("it has `strict_source`", "remove that");
+    }
     let is_guest = mark(iface, cfg, guests, primary) == Some(UNDERLAY_NEVER)
         || (cfg.interfaces.iter()).any(|port| port.name == iface && port.guest & PORT_GUEST != 0);
     if is_guest {
         return None;
     }
-    let (why, remedy) = match &cfg.underlay_ifaces {
-        Some(_) => ("`underlay_ifaces` does not name it", "add it there"),
-        None => (
+    match &cfg.underlay_ifaces {
+        Some(_) => refused("`underlay_ifaces` does not name it", "add it there"),
+        None => refused(
             "it is on a segment, by its `vni` or the number of its policy",
             "name all underlays in `underlay_ifaces`",
         ),
-    };
-    Some(format!(
-        "tunnel packets of a peer arrive on {iface} and are dropped as untrusted, because {why}. \
-         If {iface} is an underlay and no tenant's port, {remedy}"
-    ))
+    }
 }
 
 impl Firewall {
@@ -207,6 +213,11 @@ mod tests {
         port.unwrap().strict_source = true;
         assert_eq!(of(&cfg, "tap0"), Some(UNDERLAY_NEVER), "also as an --iface");
         assert_eq!(of(&cfg, "eth1"), None);
+        let text = about("tap0", &cfg, &guests(None, None), &[]).unwrap();
+        assert!(
+            text.contains("strict_source"),
+            "it may be an underlay: {text}"
+        );
     }
 
     #[test]
