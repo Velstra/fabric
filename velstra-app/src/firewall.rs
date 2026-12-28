@@ -5811,7 +5811,8 @@ const MAX_TORN_INVENTORY_POLLS: u32 = 3;
 
 /// How often the maps are written while the gate is closed, if the host keeps
 /// changing, and after what time no further try begins. The next one comes with the
-/// poll.
+/// poll, and the gate stays closed until then. A list of the addresses that the
+/// kernel interrupted counts as a change here.
 const REWRITE_TRIES: u32 = 3;
 const REWRITE_LIMIT: Duration = Duration::from_secs(1);
 
