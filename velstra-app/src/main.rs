@@ -542,6 +542,11 @@ async fn run(args: RunArgs) -> Result<()> {
         feed = Some((from, Arc::new(std::sync::Mutex::new(store))));
         started
     };
+    // Now, and not when the first link comes. If it fails, `link_watch` tries it
+    // again and reports it.
+    if let Err(error) = firewall::prepare(&guard) {
+        log::debug!("loading what closes new links: {error:#}");
+    }
     drop(guard);
     let firewall = Arc::new(Mutex::new(firewall));
     let store = feed.as_ref().map(|(_, store)| store.clone());

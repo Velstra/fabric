@@ -647,23 +647,33 @@ pub fn lock(guard: &SharedGuard) -> MutexGuard<'_, Guard> {
 }
 
 /// Load what closes a port, so that it takes no time later. Returns whether it is
-/// loaded; it is not while there is no port to close.
+/// loaded; it is not while there is no port to close, or while another thread is at
+/// it.
+///
+/// Best before the agent is ready: the object has many per-CPU maps, and while they
+/// are made, the kernel may lack such memory for a device that comes up. Its IPv6
+/// addresses then have no route to their network.
 pub fn prepare(guard: &SharedGuard) -> Result<bool> {
     {
         let mut guard = lock(guard);
-        if guard.guests.close {
+        if guard.guests.close || guard.ebpf.is_some() {
             load(guard.ebpf()?, &[CLOSED_PROGRAM, TC_PROGRAM])?;
             return Ok(true);
         }
-        if guard.links.is_empty() {
+        if guard.links.is_empty() || guard.is_loading {
             return Ok(false);
         }
+        guard.is_loading = true;
     }
     // The firewall may be at work already, and does not wait for this.
-    let mut ebpf = small_object()?;
-    load(&mut ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
-    release_maps(&mut ebpf);
-    lock(guard).ebpf.get_or_insert(ebpf);
+    let loaded = small_object().and_then(|mut ebpf| {
+        load(&mut ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
+        release_maps(&mut ebpf);
+        Ok(ebpf)
+    });
+    let mut guard = lock(guard);
+    guard.is_loading = false;
+    guard.ebpf.get_or_insert(loaded?);
     Ok(true)
 }
 
@@ -721,6 +731,8 @@ fn small_object() -> Result<Ebpf> {
 /// recovery filter. And guests' ports without a hook are closed.
 pub struct Guard {
     ebpf: Option<Ebpf>,
+    /// Whether [`prepare`] is making `ebpf`.
+    is_loading: bool,
     mode: AttachMode,
     persist: Option<Persist>,
     guests: GuestPorts,
@@ -748,6 +760,7 @@ impl Guard {
     ) -> Self {
         Self {
             ebpf: None,
+            is_loading: false,
             mode,
             persist,
             guests,

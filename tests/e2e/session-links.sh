@@ -49,6 +49,25 @@ agent_killed() {
   wait "$LAST_PID" 2>/dev/null
 }
 
+# The programs that close a new link. Loading them takes per-CPU memory, which a
+# device that comes up at that moment lacks for its IPv6 route.
+closing_programs() {
+  bpftool -j prog show | python3 -c '
+import json, sys
+print(*sorted(p["id"] for p in json.load(sys.stdin) if p.get("name", "").startswith("velstra_closed")))'
+}
+loaded_at_start() {
+  section "session links — what closes them is there from the start"
+  local first
+  first=$(closing_programs)
+  sleep 3
+  if [ -n "$first" ] && [ "$(closing_programs)" = "$first" ]; then
+    ok "nothing is loaded after the agent is live"
+  else
+    bad "nothing is loaded after the agent is live [${first:-none}, then $(closing_programs)]"
+  fi
+}
+
 # Interfaces are "name" or "name:mss". The second rule makes a reload one that counts.
 configure() { # [rule=PORT] interfaces...
   local entry extra=
@@ -562,6 +581,7 @@ main() {
   # shellcheck disable=SC2046 # a list
   configure $(all)
   agent || return
+  loaded_at_start
   one
   many
   again
