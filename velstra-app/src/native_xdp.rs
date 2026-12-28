@@ -23,7 +23,8 @@ pub fn unfit(iface: &str) -> Option<String> {
 /// every frame. The kernel hands such a frame to the other end of a veth pair, and
 /// some versions do not wake that end up for it.
 pub fn loses_answers(iface: &str) -> Option<String> {
-    crate::xdp_devices::checksums::is_veth(iface).then(|| {
+    let is_veth = crate::xdp_devices::checksums::is_veth(iface).unwrap_or(false);
+    is_veth.then(|| {
         "it is a veth, where the kernel can lose what a native program sends back, such as a \
          reset, an ARP answer or a redirected packet"
             .to_owned()

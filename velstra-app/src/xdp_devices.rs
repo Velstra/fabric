@@ -55,6 +55,20 @@ enum Hook {
 struct Seen {
     index: Option<u32>,
     members: BTreeSet<u32>,
+    /// `None` if the kernel did not say. A device stays what it is, and asking waits
+    /// for changes of interfaces, so it is asked once for each index.
+    is_veth: Option<bool>,
+}
+
+impl Seen {
+    /// What is known already, if this is still the same device.
+    fn or_known(mut self, iface: &str, before: Option<&Seen>) -> Self {
+        self.is_veth = before
+            .filter(|before| before.index == self.index)
+            .and_then(|before| before.is_veth)
+            .or_else(|| checksums::is_veth(iface).ok());
+        self
+    }
 }
 
 pub struct XdpDevices {
@@ -150,7 +164,8 @@ impl XdpDevices {
 
     fn set(&mut self, iface: &str, hook: Hook) -> Result<()> {
         self.misses_tags.remove(iface);
-        self.hooked.insert(iface.to_owned(), (hook, see(iface)?));
+        let seen = see(iface)?.or_known(iface, self.hooked.get(iface).map(|(_, seen)| seen));
+        self.hooked.insert(iface.to_owned(), (hook, seen));
         self.tags_due = true;
         self.write()
     }
@@ -346,7 +361,7 @@ impl XdpDevices {
         for (name, (_, seen)) in self.hooked.iter().filter(|_| self.has_tunnels) {
             let Some(index) = seen.index else { continue };
             let bits = match self.open_checksums(name) {
-                Ok(open) => checksums::bits(name, &open, self.underlay(name)),
+                Ok(open) => checksums::bits(seen.is_veth == Some(true), &open, self.underlay(name)),
                 Err(error) => {
                     log::debug!("looking below {name}: {error}");
                     self.checksums_written.get(&index).copied().unwrap_or(0)
@@ -523,9 +538,12 @@ fn table(hooked: &BTreeMap<String, (Hook, Seen)>) -> Table {
 /// moment later, see [`XdpDevices::rename`].
 fn see_again(iface: &str, before: &Seen) -> Result<Seen> {
     let now = see(iface)?;
-    match before.index.filter(|before| now.index != Some(*before)) {
-        Some(before) => interface_name(before).map_or(Ok(now), |name| see(&name)),
-        None => Ok(now),
+    let renamed = (before.index)
+        .filter(|before| now.index != Some(*before))
+        .and_then(interface_name);
+    match renamed {
+        Some(name) => Ok(see(&name)?.or_known(&name, Some(before))),
+        None => Ok(now.or_known(iface, Some(before))),
     }
 }
 
@@ -537,6 +555,7 @@ fn see(iface: &str) -> Result<Seen> {
     Ok(Seen {
         index: index(iface)?,
         members: below,
+        is_veth: None,
     })
 }
 
@@ -869,7 +888,11 @@ mod tests {
                 _ => (None, &[]),
             };
             let members = members.iter().copied().collect();
-            Seen { index, members }
+            Seen {
+                index,
+                members,
+                is_veth: None,
+            }
         };
         let hooked = hooked
             .iter()
@@ -878,6 +901,22 @@ mod tests {
     }
 
     const BOND: [(u32, u32); 3] = [(2, 10), (3, 10), (10, 10)];
+
+    #[test]
+    fn a_device_keeps_its_kind_until_its_index_changes() {
+        let before = |index| Seen {
+            index: Some(index),
+            is_veth: Some(true),
+            ..Seen::default()
+        };
+        let now = see("lo").unwrap();
+        let index = now.index.unwrap();
+        let known = now.clone().or_known("lo", Some(&before(index)));
+        assert_eq!(known.is_veth, Some(true));
+        let other = now.clone().or_known("lo", Some(&before(index + 1)));
+        assert_eq!(other.is_veth, Some(false));
+        assert_eq!(now.or_known("lo", None).is_veth, Some(false));
+    }
 
     #[test]
     fn a_member_stands_for_its_bond_only_where_the_program_runs_on_it() {

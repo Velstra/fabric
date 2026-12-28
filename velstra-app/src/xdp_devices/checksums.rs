@@ -106,13 +106,13 @@ pub fn unwraps_all(open: &Open, underlay: UnderlayChecksums) -> bool {
     }
 }
 
-pub fn bits(iface: &str, open: &Open, underlay: UnderlayChecksums) -> u32 {
+pub fn bits(is_veth: bool, open: &Open, underlay: UnderlayChecksums) -> u32 {
     let complete = if unwraps_all(open, underlay) {
         COMPLETE
     } else {
         0
     };
-    let any = if is_veth(iface) { SENDS_ANY } else { 0 };
+    let any = if is_veth { SENDS_ANY } else { 0 };
     complete | any
 }
 
@@ -186,15 +186,15 @@ fn name_behind(path: &Path) -> io::Result<Option<String>> {
 
 /// Most devices are told apart without asking the kernel, which takes longer: a
 /// veth points to another device, has none below it and has no type.
-pub(crate) fn is_veth(iface: &str) -> bool {
+pub(crate) fn is_veth(iface: &str) -> anyhow::Result<bool> {
     let device = device(iface);
     let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
-    !matches!(read("iflink").trim(), "" | "0")
+    let may_be = !matches!(read("iflink").trim(), "" | "0")
         && !device.join("tun_flags").exists()
         && !device.join("device").exists()
         && !read("uevent").contains("DEVTYPE=")
-        && below(iface).is_ok_and(|lower| lower.is_empty())
-        && crate::link_index::is_veth(iface).unwrap_or(false)
+        && below(iface).is_ok_and(|lower| lower.is_empty());
+    Ok(may_be && crate::link_index::is_veth(iface)?)
 }
 
 #[cfg(test)]
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn the_loopback_of_this_host_is_a_virtual_device_and_no_veth() {
         assert_eq!(source("lo").unwrap(), Some(Source::Virtual));
-        assert!(!is_veth("lo"));
+        assert!(!is_veth("lo").unwrap());
         assert!(source("no-such-link").is_err());
     }
 }
