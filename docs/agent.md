@@ -37,14 +37,6 @@ Name the bond with `--iface`, not its members. In native mode the kernel runs th
 - **Set a member down before you remove it from the bond.**
 - **Some bonds have no native mode**: `balance-tlb`, `balance-alb`, `broadcast`, `802.3ad` or `balance-xor` with `xmit_hash_policy vlan+srcmac`, and any bond with a member whose driver lacks native XDP. With `--xdp-mode auto` they fall back to generic mode, in which the program sees no VLAN tags, so the same holds for their VLANs. Give the bond and its VLANs the same policy there.
 
-### Veth interfaces get generic mode
-
-With `--xdp-mode auto` a veth, which is what a container has, gets generic mode. In native mode many kernels lose what the program itself sends out of a veth: resets and other answers to refused packets, ARP and neighbour answers, and frames for another port of the segment. That happens as long as the other end of the pair receives without GRO, which is the default. What the host routes to the veth is not affected. The kernel's fix is "veth: schedule the peer's NAPI after XDP_TX when only GRO is enabled" (in 6.12.119 and 6.18.65). It helps only if GRO is on at the other end, so the mode does not depend on the kernel.
-
-`--xdp-mode driver` is obeyed on a veth. The agent then warns once at its start: `native XDP mode on veth0: it is a veth, where the kernel can lose what a native program sends back`. Turn GRO on at the other end of every pair if you need that mode, on a kernel with the fix. A bond of veths still gets native mode with `auto`.
-
-An agent that takes over native hooks on veths from the one before replaces them at its start. What these interfaces receive meanwhile is dropped.
-
 ### Cards that get generic mode
 
 With `--xdp-mode auto` the agent uses generic mode on these cards, and on a bond with such a member, because a program in native mode would not see every frame or could not take it. With `--xdp-mode driver` it refuses them. The log names the reason.
@@ -168,7 +160,9 @@ The next agent on the node knows which ports were taken down, and brings them up
 
 ### XDP mode
 
-With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP, the interface is [a veth](#veth-interfaces-get-generic-mode) or the [card does not suit it](#cards-that-get-generic-mode). `driver` and `skb` ask for one of the two. Neither can send every frame to every interface, and the kernel drops what does not work. This matters where the datapath itself sends a frame on: between the ports of an overlay segment, between a port and the tunnel, and for a `[[route]]`. What the host routes is not affected.
+With `--xdp-mode auto`, the default, a hook runs in the driver of its interface (native), or in generic mode if the driver has no support for XDP or the [card does not suit it](#cards-that-get-generic-mode). `driver` and `skb` ask for one of the two. Neither can send every frame to every interface, and the kernel drops what does not work. This matters where the datapath itself sends a frame on: between the ports of an overlay segment, between a port and the tunnel, and for a `[[route]]`. What the host routes is not affected.
+
+**Native XDP on a veth, which is what a container has, can lose what the datapath sends out of it**: resets and other answers to refused packets, ARP and neighbour answers, and frames for another port of the segment. `auto` uses native mode there. The other end of the pair takes such frames only if it receives with GRO, which is off by default, and many kernels need a fix as well: "veth: schedule the peer's NAPI after XDP_TX when only GRO is enabled", in 6.12.119 and 6.18.65. Use `--xdp-mode skb` for such ports, as the manifests for Kubernetes do. What that changes for the offloads is below.
 
 **Native XDP cannot send to a VLAN, a bridge or a macvlan.** They have no driver that takes the frame. If one is a port of a segment, the frames for it get lost, and if the underlay is one, those into the tunnel. The agent says so on kernel 6.3 and later, and looks again every 10 seconds:
 

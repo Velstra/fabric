@@ -186,7 +186,7 @@ fn name_behind(path: &Path) -> io::Result<Option<String>> {
 
 /// Most devices are told apart without asking the kernel, which takes longer: a
 /// veth points to another device, has none below it and has no type.
-pub(crate) fn is_veth(iface: &str) -> anyhow::Result<bool> {
+pub(super) fn is_veth(iface: &str) -> anyhow::Result<bool> {
     let device = device(iface);
     let read = |file: &str| std::fs::read_to_string(device.join(file)).unwrap_or_default();
     let may_be = !matches!(read("iflink").trim(), "" | "0")

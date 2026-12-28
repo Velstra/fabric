@@ -213,7 +213,7 @@ other_mode() {
   on_node "$BIN" release-datapath >/dev/null
   STATE="$WORKDIR/state-mode"
   node_file "" $'[[interface]]\nname = "tap-late"\npolicy = 8'
-  XDP_MODE=driver agent_begin "${AUTO[@]}"
+  XDP_MODE=auto agent_begin "${AUTO[@]}"
   wait_for 20 live || { start_failed; return; }
   wait_for 10 refused || { bad "the file's policy is not in force"; return; }
   if late_is_closed; then bad "a guest with a policy that passes everything is closed"; fi
@@ -225,8 +225,7 @@ other_mode() {
   ip netns exec late ping -i 0.01 192.168.105.10 >"$WORKDIR/late.txt" 2>&1 &
   late=$!
   _AGENTS+=("$late")
-  # As after an upgrade from an agent for which `auto` was native on a veth.
-  XDP_MODE=auto hold_policy "the next agent uses generic mode" 3 agent_again TERM 1 "${AUTO[@]}"
+  hold_policy "the next agent uses generic mode" 3 agent_again TERM 1 "${AUTO[@]}"
   kill -INT "$late"
   wait "$late"
   answers=$(grep -c 'time=' "$WORKDIR/late.txt")

@@ -52,8 +52,6 @@ pub struct HookOrder {
     /// those were. Trying again would only interrupt them again.
     given_up: BTreeMap<String, Vec<String>>,
     pub cards: cards::Cards,
-    /// Whether the log says that answers can be lost. Once is enough for all ports.
-    has_warned_of_answers: bool,
 }
 
 impl HookOrder {
@@ -348,13 +346,6 @@ impl Hooks<'_> {
             && let Some(reason) = crate::native_xdp::unfit(iface)
         {
             warn!("{iface} has generic XDP mode, not the native one: {reason}");
-        }
-        if is_native
-            && !self.order.has_warned_of_answers
-            && let Some(reason) = crate::native_xdp::loses_answers(iface)
-        {
-            self.order.has_warned_of_answers = true;
-            warn!("native XDP mode on {iface}: {reason}. `--xdp-mode auto` avoids that");
         }
         Ok(mode)
     }

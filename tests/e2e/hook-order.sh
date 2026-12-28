@@ -40,15 +40,11 @@ scenario_hook_order() {
   order_release
 }
 
-order_topology() { # [card]
+order_topology() {
   ns_add ofw; ns_add oup
   ip link add ow0 netns ofw type veth peer name os0 netns oup
   nse ofw ethtool -K ow0 rxvlan off txvlan off >/dev/null
   nse oup ethtool -K os0 rxvlan off txvlan off >/dev/null
-  if [ "${1:-}" = card ]; then
-    as_card ofw ow0
-    nse ofw ethtool -K ow0 txvlan off >/dev/null
-  fi
   order_link ofw ow0 1 1; order_link oup os0 1 2
   nse ofw ip link add link ow0 name ow0.20 type vlan id 20
   nse oup ip link add link os0 name os0.20 type vlan id 20
@@ -101,8 +97,6 @@ order_hook() { python3 -B bond-probe.py hook "$WORKDIR/order.sock" "$1" 2>/dev/n
 
 order_is_generic() { case "$(order_hook "$1")" in generic*) ;; *) return 1 ;; esac; }
 
-order_is_not_generic() { case "$(order_hook "$1")" in generic*) return 1 ;; esac; }
-
 order_reload() { # interface that has to get its hook
   local i
   python3 -B bond-probe.py query "$WORKDIR/order.sock" reload >"$WORKDIR/order-reload"
@@ -154,7 +148,7 @@ order_case() { # mode, interfaces that have a zone, --, the one that gets one
   local mode=$1 last=${*: -1} before=() args=()
   shift
   while [ "$1" != -- ]; do before+=("$1"); args+=(--iface "$1"); shift; done
-  if [ "$mode" = auto ]; then order_topology card; else order_topology; fi
+  order_topology
   order_config "${before[@]}"
   if order_agent "$mode" "${args[@]}"; then
     order_zones "${before[@]}"
@@ -188,7 +182,7 @@ order_restart() { # arguments for the next one, which has all in its configurati
   local first=(${ORDER_FIRST:-ow0.20.30 ow0.20}) next=${ORDER_NEXT:-auto} args=() name
   for name in "${first[@]}"; do args+=(--iface "$name"); done
   section "The agent before had hooks on ${first[*]}, the next one is given $* ($next)"
-  order_topology "${ORDER_KIND-card}"
+  order_topology
   mkdir -p "$WORKDIR/order-bpf"
   mount -t bpf bpf "$WORKDIR/order-bpf" || { bad "a bpffs to pin state in"; return; }
   cat >"$WORKDIR/order-agent" <<-T
@@ -201,8 +195,7 @@ order_restart() { # arguments for the next one, which has all in its configurati
 persist = true'
   order_config "${first[@]}"
   echo "$pinned" >>"$WORKDIR/order.toml"
-  if order_agent "${ORDER_MODE:-auto}" "${args[@]}"; then
-    assert_cmd "ow0 is native if it has a hook" -- order_is_not_generic ow0
+  if order_agent auto "${args[@]}"; then
     agent_stop
     [ -z "${held:-}" ] || order_hold
     order_stream "${first[0]}"
@@ -210,9 +203,7 @@ persist = true'
     echo "$pinned" >>"$WORKDIR/order.toml"
     if order_agent "$next" "$@"; then
       order_stream_end
-      # In generic mode a bond sees no tags, and its zone judges its VLANs as well.
-      if [ "$next" = skb ] && [ "${ORDER_KIND-card}" = card ]; then order_zones ow0
-      else order_zones ow0.20.30 ow0.20 ow0; fi
+      order_zones ow0.20.30 ow0.20 ow0
       order_open
       [ "$next" = auto ] || assert_cmd "ow0 has the mode the next agent asks for" -- order_is_generic ow0
       agent_stop
@@ -230,12 +221,9 @@ persist = true'
 # The hook of the agent before is native, and the next one has to be generic.
 # The kernel takes no such hook beside it, and here it does not go by itself.
 order_other_mode() {
-  local held=yes ORDER_HOLD ORDER_NEXT=skb ORDER_FIRST ORDER_KIND ORDER_MODE
+  local held=yes ORDER_HOLD ORDER_NEXT=skb ORDER_FIRST
   for ORDER_FIRST in ow0 "ow0.20 ow0"; do
     ORDER_HOLD=""
-    # A veth, whose program sees the tags in both modes. A VLAN takes no native hook.
-    ORDER_KIND="" ORDER_MODE=driver
-    [ "$ORDER_FIRST" = ow0 ] || ORDER_KIND=card ORDER_MODE=auto
     order_restart --iface ow0
     [ -z "$ORDER_HOLD" ] || { kill "$ORDER_HOLD"; wait "$ORDER_HOLD" 2>/dev/null; }
   done
@@ -278,7 +266,7 @@ order_moves() { # wait until the agent begins to move hooks
 # The configuration names what is above first, and nothing has a hook yet.
 order_sorted() {
   section "Zones named from the top down"
-  order_topology card
+  order_topology
   nse ofw ip link add odummy type dummy
   order_config ow0.20.30 ow0.20 ow0
   if order_agent auto --iface odummy; then
@@ -294,7 +282,7 @@ order_sorted() {
 order_vanished() {
   local vlans i
   section "A VLAN goes away while the zone below it is attached"
-  order_topology card
+  order_topology
   mapfile -t vlans < <(order_vlans)
   order_config ow0.20 "${vlans[@]}"
   nse ofw ip link add odummy type dummy
