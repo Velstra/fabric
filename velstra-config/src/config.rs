@@ -3703,8 +3703,8 @@ mod tests {
         let sections = are_on!(
             ha virtual_addresses conntrack state default_action drop_icmp log stateful portal
             source_validation fail_closed blocklist blocklist_ingress_only port_rules policies
-            interfaces routes services port_forwards synproxy overlay tunnels mac_routes
-            irb_routes neighbors nd_neighbors flood_vteps ethernet_segments mac_aliases npt66
+            interfaces routes services port_forwards synproxy underlay_ifaces overlay tunnels
+            mac_routes irb_routes neighbors nd_neighbors flood_vteps ethernet_segments mac_aliases npt66
             conntrack_sync flow_export srv6 srv6_routes srv6_local_sids srv6_floods
             srv6_irb_routes spb
         );

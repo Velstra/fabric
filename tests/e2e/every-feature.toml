@@ -14,6 +14,7 @@ source_validation = "loose"
 fail_closed = true
 blocklist = ["192.0.2.0/24"]
 blocklist_ingress_only = true
+underlay_ifaces = ["wan0"]
 
 [state]
 connections = 65536
