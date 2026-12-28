@@ -123,6 +123,7 @@ SEEN=""
 answer() { # from-namespace to-namespace
   local pid
   rm -f "$WORKDIR/stop"
+  : >"$WORKDIR/ready" # not what the listener before said
   nse "$2" python3 -B "$PROBE" listen eth0 "$WORKDIR/stop" >"$WORKDIR/seen" 2>"$WORKDIR/ready" &
   pid=$!
   for _ in $(seq 200); do grep -q ready "$WORKDIR/ready" && break; sleep 0.05; done

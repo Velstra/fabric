@@ -468,6 +468,7 @@ order_member() {
     if [ "$(order_hook obond)" = native ]; then ok "natively"; else
       bad "natively [$(order_hook obond)]"
     fi
+    sleep 4 # the agent closes its gate when it sees that an address is new
     order_zones obond
     order_config obond ow0
     if order_reload ow0; then bad "its member gets none"; else ok "its member gets none"; fi

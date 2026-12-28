@@ -693,6 +693,7 @@ ping_answered() { # ns host
 # reached the tenant's port in SEEN.
 through_tunnel() { # name,name
   local listener _
+  : >"$WORKDIR/seen.err" # not what the listener before said
   ip netns exec orc python3 -B tunnel-probe.py listen tap0c >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
   listener=$!
   for _ in $(seq 100); do grep -q ready "$WORKDIR/seen.err" && break; sleep 0.05; done
@@ -1130,10 +1131,12 @@ wrap_on() { # ns dev hook kind src dst inner-dmac
 
 # Listen on an interface until `heard`, which leaves the names in SEEN.
 hear() { # ns dev
+  : >"$WORKDIR/seen.err" # not what the listener before said
   ip netns exec "$1" python3 -B tunnel-probe.py listen "$2" >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
   LISTENER=$!
   local _
-  for _ in $(seq 100); do grep -q ready "$WORKDIR/seen.err" && break; sleep 0.05; done
+  for _ in $(seq 400); do grep -q ready "$WORKDIR/seen.err" && return; sleep 0.05; done
+  bad "nothing listens on $2 in $1"
 }
 
 heard() {
@@ -1146,7 +1149,10 @@ heard() {
 assert_heard() { # label yes|no name
   local is=no
   case "$SEEN" in *" $3 "*) is=yes ;; esac
-  if [ "$is" = "$2" ]; then ok "$1"; else bad "$1 (heard:$SEEN)"; fi
+  if [ "$is" = "$2" ]; then ok "$1"; return; fi
+  bad "$1 (heard:$SEEN)"
+  _dump "$LAST_LOG"
+  grep -vE '^[[:space:]]|^(counter|drop rate)' "$LAST_LOG" | tail -12 | sed 's/^/       /' >&2
 }
 
 # A VLAN as a tenant's port. Unlike a veth or a card it has no transmit function
@@ -1399,6 +1405,7 @@ not() { ! "$@"; }
 # machine, and less than any transfer that waits for lost segments.
 transfer() { # from to address
   local server status
+  : >"$WORKDIR/transfer" # not what the server before said
   nse "$2" timeout 10 python3 -c '
 import socket, sys
 with socket.create_server((sys.argv[1], 9100)) as server:

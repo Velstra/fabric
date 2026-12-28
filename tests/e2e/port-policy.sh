@@ -242,6 +242,7 @@ config() { # encap policy
 # however long a loaded machine takes to send them; leaves what arrived in SEEN.
 listen_start() { # [namespace dev]
   rm -f "$WORKDIR/listen.stop"
+  : >"$WORKDIR/listen.err" # not what the listener before said
   nse "${1:-ppb}" python3 -B "$PROBE" listen "${2:-eth0}" "$WORKDIR/listen.stop" \
     >"$WORKDIR/listen" 2>"$WORKDIR/listen.err" &
   LISTENER=$!

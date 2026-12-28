@@ -287,6 +287,7 @@ scenario_cni_standalone() {
   assert_cmd "the interface of the pod gets its hook" -- \
     wait_for 10 grep -q "auto-attached $veth" "$LAST_LOG"
 
+  : >"$WORKDIR/seen.err" # not what the listener before said
   ip netns exec avm python3 -B tunnel-probe.py listen tap0c >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
   local listener=$!
   wait_for 5 grep -q ready "$WORKDIR/seen.err"
