@@ -665,7 +665,8 @@ during_an_update() {
   quiet u0
 }
 another_port() {
-  sleep "0.0$(($1 % 6))" # the moment that counts is short
+  # The moment that counts is short, and on a fast machine 5 to 20 ms away.
+  sleep "0.0$(printf %02d $(($1 * 7 % ($1 > 20 ? 60 : 30))))"
   echo "link add tap-u$1 type veth peer name eth0 netns u$1"
   echo "link set tap-u$1 up"
 }
