@@ -5354,16 +5354,6 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]);
     let next_hdr = hdr[6];
 
-    // Only this header is unwrapped, here and on another node.
-    if next_hdr == velstra_common::srv6::IPPROTO_ETHERNET {
-        let to = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_DST)? };
-        let to = u64::from_le_bytes([to[0], to[1], to[2], to[3], to[4], to[5], 0, 0]);
-        if tenant::srv6_leaves(ingress::ifindex(), to) {
-            bump(Counter::Srv6DropUntrusted);
-            return Ok(xdp_action::XDP_DROP);
-        }
-    }
-
     // B3: on a tenant port, a Neighbor Solicitation for a known address is
     // answered locally (ND suppression). A miss / non-NS falls through to the
     // firewall below, so ICMPv6 is still filtered and policed as before.
@@ -5382,6 +5372,22 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     // header's next-header — that distinction is the whole point of the walk.
     let upper = walk_ipv6_ext(ctx, next_hdr);
     let proto = upper.proto;
+    // A node on the way may take a routing header off, and then the next one sees
+    // the frame at once. What is behind a chain without an end cannot be told: it is
+    // for nobody (address 0), so it leaves no tenant's port.
+    let unfollowed = is_ipv6_ext(proto);
+    if unfollowed || proto == velstra_common::srv6::IPPROTO_ETHERNET {
+        let to = if unfollowed {
+            0
+        } else {
+            let to = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_DST)? };
+            u64::from_le_bytes([to[0], to[1], to[2], to[3], to[4], to[5], 0, 0])
+        };
+        if tenant::srv6_leaves(ingress::ifindex(), to) {
+            bump(Counter::Srv6DropUntrusted);
+            return Ok(xdp_action::XDP_DROP);
+        }
+    }
     // What the rules cannot be asked about does not leave a guest whose policy
     // can refuse something: a chain not followed to its end, or one that ends
     // before the ports.

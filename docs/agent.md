@@ -231,7 +231,9 @@ What `--auto-attach` or `--guest-prefix` covers is the port of a guest, although
 
 Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. A packet for nobody is also what a guest without a `vni` sends, so it cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
 
-On a host with an `[srv6]` section the same holds for Ethernet in IPv6 (next header 143). Such a packet of a guest goes on only to the MAC address of a port of its segment on this host, one with a `bind_mac` or from the controller. For a SID of the host, for another node or from a guest without a `vni` it is dropped and counted as `srv6_drop_untrusted`. Guests on different hosts cannot use SRv6 of their own between them.
+On a host with an `[srv6]` section the same holds for Ethernet in IPv6 (next header 143), also behind extension headers. It goes on only to the MAC address of a port of the same segment on this host, one with a `bind_mac` or from the controller. For a SID of the host, for another node or from a port without a `vni` it is dropped and counted as `srv6_drop_untrusted`, and so is every IPv6 packet with more than eight extension headers, because what is behind them is not read. Guests on different hosts cannot use SRv6 of their own between them.
+
+This holds for every interface that counts as a tenant's port, not only for those of guests: with `underlay_ifaces`, for each one with a policy that is not on the list, and without it, for each one with a policy and no `vni`. So a router with an `[srv6]` section does not pass on the Ethernet in IPv6 of others that arrives on such an interface. If it has to, put that interface on the list. Known peers can then send to the SIDs of the host over it.
 
 ### While no agent runs
 

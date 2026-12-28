@@ -130,6 +130,10 @@
   `srv6_drop_untrusted`, on a host with an `[srv6]` section. It used to be judged by
   the rules of the port. Between two ports of a segment on one host it still passes.
 - **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
+  This holds behind extension headers too, and for every interface that counts as a
+  tenant's port. A router with an `[srv6]` section passes on the Ethernet in IPv6 of
+  others only if it arrives on an underlay. See
+  [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
   a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port
   that is a veth. A virtual network card can leave the checksum open, and it

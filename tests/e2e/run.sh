@@ -870,7 +870,7 @@ scenario_overlay_tenant_ingress() {
 
 # The host routes IPv6 for these ports, and another node trusts its peers.
 tenant_srv6_leaves() { # MAC behind tap0
-  local vmac=$1 before name hmac
+  local vmac=$1 before name hmac kind
   nse tih sysctl -qw net.ipv6.conf.all.forwarding=1
   nse tih ip -6 neigh replace fc00:0:1::66 lladdr "$(nse tiu cat /sys/class/net/under0/address)" dev uplink0
   before="$(snapshot "$LAST_LOG")"
@@ -878,14 +878,21 @@ tenant_srv6_leaves() { # MAC behind tap0
   for name in seg0:tis plain0:tip; do
     hmac="$(nse tih cat "/sys/class/net/${name%:*}/address")"
     nse "${name#*:}" python3 -B tunnel-probe.py wrap srv6 "${name%:*}c" "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" "${name%:*}"
-    # What is no tunnel is routed as ever.
-    nse "${name#*:}" python3 -B tunnel-probe.py wrap plain6 "${name%:*}c" "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" "udp-${name%:*}"
+    # A node on the way may take these headers off. What is no tunnel is routed as ever.
+    for kind in srv6-srh srv6-opts srv6-deep plain6 plain6-srh; do
+      nse "${name#*:}" python3 -B tunnel-probe.py wrap "$kind" "${name%:*}c" "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" "$kind-${name%:*}"
+    done
   done
   heard
   assert_heard "from a port on a segment none is routed to a SID of another node" no seg0
   assert_heard "from a guest without one neither" no plain0
-  assert_heard "other IPv6 of the first is routed" yes udp-seg0
-  assert_heard "and of the second" yes udp-plain0
+  for name in seg0 plain0; do
+    assert_heard "nor behind a segment routing header, from $name" no "srv6-srh-$name"
+    assert_heard "nor behind options" no "srv6-opts-$name"
+    assert_heard "nor behind more headers than the agent reads" no "srv6-deep-$name"
+    assert_heard "other IPv6 from $name is routed" yes "plain6-$name"
+    assert_heard "with a segment routing header as well" yes "plain6-srh-$name"
+  done
   settle
   assert_rose "$LAST_LOG" "$before" srv6_drop_untrusted 2 "both are counted"
 

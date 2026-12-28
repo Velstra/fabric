@@ -6,7 +6,11 @@
     tunnel-probe.py wrap KIND DEV DMAC SRC DST VNI INNER_DMAC NAME
                                                    for `overlay_tenant_ingress`: a frame in a
                                                    tunnel of KIND vxlan, geneve or srv6,
-                                                   or UDP over IPv6 for KIND plain6
+                                                   or UDP over IPv6 for KIND plain6.
+                                                   KIND srv6-srh, srv6-opts and srv6-deep
+                                                   have a segment routing header, options or
+                                                   nine headers before the frame, and
+                                                   plain6-srh has one before UDP
 """
 import re
 import signal
@@ -61,6 +65,18 @@ def too_big(mark, sport):
     return ipv6(S6, D6, 58, body[:2] + struct.pack("!H", csum(pseudo + body)) + body[4:])
 
 
+def routed(proto, segment, body):
+    """`body` of the protocol `proto` behind a segment routing header."""
+    return struct.pack("!BBBBBBH", proto, 2, 4, 1, 0, 0, 0) + socket.inet_pton(socket.AF_INET6, segment) + body
+
+
+def optional(proto, body, count):
+    """`body` of the protocol `proto` behind `count` headers with destination options."""
+    for _ in range(count):
+        proto, body = 60, struct.pack("!BBBB4x", proto, 0, 1, 4) + body
+    return body
+
+
 def wrapped(kind, dmac, src, dst, vni, inner_dmac, name):
     """What another node sends, with the frame `name` for `inner_dmac` in it."""
     outer = bytes.fromhex(dmac.replace(":", "")) + bytes.fromhex("020000000b03")
@@ -69,6 +85,12 @@ def wrapped(kind, dmac, src, dst, vni, inner_dmac, name):
     inner += b"\x08\x00" + ipv4(udp(mark))
     if kind == "srv6":
         return outer + b"\x86\xdd" + ipv6(src, dst, 143, inner)
+    if kind == "srv6-srh":
+        return outer + b"\x86\xdd" + ipv6(src, dst, 43, routed(143, dst, inner))
+    if kind in ("srv6-opts", "srv6-deep"):
+        return outer + b"\x86\xdd" + ipv6(src, dst, 60, optional(143, inner, 1 if kind == "srv6-opts" else 9))
+    if kind == "plain6-srh":
+        return outer + b"\x86\xdd" + ipv6(src, dst, 43, routed(17, dst, udp(mark)))
     if kind == "plain6":  # no tunnel at all
         return outer + b"\x86\xdd" + ipv6(src, dst, 17, udp(mark))
     first, dport = (0x08000000, 4789) if kind == "vxlan" else (0x6558, 6081)
