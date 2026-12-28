@@ -81,6 +81,12 @@
 
 ### Changed
 
+- **The link of a VPN or PPP session comes and goes without a pause for the other
+  interfaces.** With a local configuration, a link that only an `[[interface]]`
+  names no longer closes the packet gate. It is closed itself until its rules are
+  in force. It still closes the gate if it brings an address that the host does not
+  have yet and a rule uses `dst-local`. See [Links that come and
+  go](docs/agent.md#links-that-come-and-go).
 - **With a controller, a guest's port without a policy is closed.** A port that a
   configuration no longer names used to lose its filter. `--auto-attach` without
   a valid `--auto-policy` closes ports the configuration does not name, and
@@ -177,7 +183,8 @@
 - **Addresses that arrive one after the other no longer stop all traffic for up to
   two seconds.** If another one came while the agent added the first, it closed
   the packet gate until the next poll. That can happen when a member of a
-  high-availability pair takes over. The agent now adds the later ones as well.
+  high-availability pair takes over. The agent now adds the later ones as well,
+  and stays open if the kernel cannot finish the list because it still changes.
 - **A restarted controller waits for the routes from Wren** before it answers
   agents, until BGP has converged. They used to lose the learned routes
   meanwhile. If all sessions are up and there is no route, it waits 30 seconds,

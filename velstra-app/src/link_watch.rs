@@ -1,4 +1,4 @@
-//! Close the port of a new guest at once.
+//! Close the port of a new guest, and the link of a new session, at once.
 //!
 //! The firewall looks for new interfaces every two seconds, and not at all while
 //! it loads or applies a configuration. A guest may send all that time. So a
@@ -9,14 +9,16 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use log::{error, warn};
 
-use crate::firewall::{SharedGuard, lock};
+use crate::firewall::{SharedGuard, close_new_ports, lock, prepare};
 
+/// If what closes a port could not be loaded, try it again after this long.
+const LOAD_AGAIN: Duration = Duration::from_secs(10);
 /// Reports can get lost, so look again after this long without one.
 const INTERVAL: Duration = Duration::from_secs(1);
 const RECEIVE: usize = 64 * 1024;
@@ -44,24 +46,32 @@ fn run(guard: &SharedGuard) {
     let links = LinkReports::open()
         .inspect_err(|error| warn!("looking for new ports every second only: {error:#}"))
         .ok();
-    if let Err(error) = lock(guard).prepare() {
-        error!("new guests are not filtered at once: {error:#}");
-    }
+    let mut prepare_at = Some(Instant::now());
+    let mut has_failed = false;
     let mut gone = Vec::new();
     let mut buffer = vec![0; RECEIVE];
     let mut problem = String::new();
     loop {
-        let mut guard = lock(guard);
         for ifindex in gone.drain(..) {
-            guard.forget_device(ifindex);
+            lock(guard).forget_device(ifindex);
         }
-        let now = guard
-            .close_guests()
+        if prepare_at.is_some_and(|at| at <= Instant::now()) {
+            match prepare(guard) {
+                Ok(true) => prepare_at = None,
+                Ok(false) => {}
+                Err(error) => {
+                    if !std::mem::replace(&mut has_failed, true) {
+                        error!("new ports are not closed at once: {error:#}");
+                    }
+                    prepare_at = Some(Instant::now() + LOAD_AGAIN);
+                }
+            }
+        }
+        let now = close_new_ports(guard)
             .err()
             .map_or(String::new(), |e| format!("{e:#}"));
-        drop(guard);
         if now != problem && !now.is_empty() {
-            error!("guests are not filtered yet: {now}");
+            error!("new ports are not filtered yet: {now}");
         }
         problem = now;
         match &links {

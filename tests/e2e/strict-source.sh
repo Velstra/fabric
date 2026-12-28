@@ -42,6 +42,9 @@ ss_case() { # veth|tun source_validation vxlan|srv6
   nse ssx ip link del ses1
   ss_link "$1" 1
   if ss_attached 2; then ok "the link of a new login gets its hook"; else bad "the link of a new login gets its hook"; fi
+  # Without a segment it gets its rules while the other interfaces go on.
+  [ "${SS_POLICY:-7}" != 0 ] ||
+    assert_cmd "without closing the gate" -- grep -q 'attached config interface ses1 .*the other interfaces went on' "$LAST_LOG"
   ss_strict "$1"
   ss_tunnel "$1"
   ss_config "$2"

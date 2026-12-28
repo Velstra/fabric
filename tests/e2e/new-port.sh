@@ -91,7 +91,33 @@ open_for() { # name [since]
     END { print int(ms > 0 ? ms : 0) }' "$WORKDIR/heard.txt"
 }
 silence_of() { # name: ms
-  awk -v of="10.7.${NUMBER[$1]}.2" '$1 == of { print int($4 * 1000) }' "$WORKDIR/heard.txt"
+  silence_from "10.7.${NUMBER[$1]}.2"
+}
+silence_from() { awk -v of="$1" '$1 == of { print int($4 * 1000) }' "$WORKDIR/heard.txt"; }
+# Sends like a guest, all the time, over a link that the agent has no hook on. If it is
+# silent too, the machine has stopped the programs of this test and not the agent a guest.
+FREE=10.8.0
+unfiltered() {
+  ns_add free
+  nse node ip link add free0 type veth peer name eth0 netns free
+  nse node ip addr add "$FREE.1/24" dev free0
+  nse free ip addr add "$FREE.2/24" dev eth0
+  nse node ip link set free0 up
+  nse free ip link set eth0 up
+  ip netns exec free python3 ./probe.py flood "$PORT" "$FREE.1" &
+  _AGENTS+=("$!")
+}
+# Whether a guest that runs was stopped for too long. Says so.
+is_stopped() { # ms
+  local free
+  [ "${1:-99999}" -gt 1000 ] || return 1
+  free=$(silence_from "$FREE.2")
+  if [ "${free:-99999}" -gt 1000 ]; then
+    bad "a guest that runs is silent for ${1:-ever} ms, and a link without a filter for ${free:-ever} ms: this machine is too busy for the test"
+  else
+    bad "a guest that runs is stopped for ${1:-ever} ms, a link without a filter is silent for $free ms at most"
+  fi
+  updates
 }
 updates() {
   grep 'configuration gate\|starts again\|refreshing\|slow phase' "$LAST_LOG" | tail -60 | sed 's/^/       /'
@@ -449,12 +475,8 @@ in_a_row() {
   rewrites=$(($(grep -c 'gate closed for a full rewrite' "$LAST_LOG") - rewrites))
   silence=$(silence_of r0)
   [ "$rewrites" -ge 3 ] || bad "only $rewrites updates, so nothing here proves anything"
-  if [ "${silence:-99999}" -le 1000 ]; then
+  is_stopped "$silence" ||
     ok "a guest that runs is never stopped for more than $silence ms, in $rewrites updates"
-  else
-    bad "a guest that runs is stopped for ${silence:-ever} ms"
-    updates
-  fi
   for n in "${arriving[@]}"; do open+=("$(open_for "$n")"); done
   report "the ports that appear" "$(longest "${open[@]}")"
   if grep -q 'configuration gate open again after [0-9]* ms' "$LAST_LOG"; then
@@ -486,9 +508,8 @@ address_meanwhile() {
   updates_go_on
   again=$(($(grep -c 'starts again' "$LAST_LOG") - again))
   silence=$(silence_of q0)
-  if [ "${silence:-99999}" -gt 1000 ]; then
-    bad "a guest that runs is stopped for ${silence:-ever} ms"
-    updates
+  if is_stopped "$silence"; then
+    :
   elif [ "$again" -lt 2 ]; then
     bad "only $again updates were hit, so nothing here proves anything"
   else
@@ -528,9 +549,8 @@ for n in range(1, 101):
   listened
   hit=$(($(grep -c 'while its addresses were added' "$LAST_LOG") - hit))
   silence=$(silence_of j0)
-  if [ "${silence:-99999}" -gt 1000 ]; then
-    bad "a guest that runs is stopped for ${silence:-ever} ms"
-    updates
+  if is_stopped "$silence"; then
+    :
   elif [ "$hit" -lt 1 ]; then
     bad "the agent was never hit, so nothing here proves anything"
   else
@@ -570,8 +590,10 @@ removed_meanwhile() {
   failed=$(($(grep -c 'failed to apply' "$LAST_LOG") - failed))
   again=$(($(grep -c 'starts again' "$LAST_LOG") - again))
   silence=$(silence_of v0)
-  if [ "$failed" -gt 0 ] || [ "${silence:-99999}" -gt 1000 ]; then
-    bad "$failed updates fail, and a guest that runs is stopped for ${silence:-ever} ms"
+  if is_stopped "$silence"; then
+    :
+  elif [ "$failed" -gt 0 ]; then
+    bad "$failed updates fail"
     grep 'failed to apply' "$LAST_LOG" | tail -2 | cut -c1-600 | sed 's/^/       /'
     updates
   elif [ "$again" -lt 2 ]; then
@@ -643,7 +665,8 @@ during_an_update() {
   quiet u0
 }
 another_port() {
-  sleep "0.0$(($1 % 6))" # the moment that counts is short
+  # The moment that counts is short, and on a fast machine 5 to 20 ms away.
+  sleep "0.0$(printf %02d $(($1 * 7 % ($1 > 20 ? 60 : 30))))"
   echo "link add tap-u$1 type veth peer name eth0 netns u$1"
   echo "link set tap-u$1 up"
 }
@@ -823,6 +846,7 @@ main() {
   machine node 10
   machine c1 1
   node_keeper || { echo "error: cannot mount a bpffs" >&2; exit 1; }
+  unfiltered
   mkdir "$WORKDIR/nodes"
   configure ""
   single_controller --config-dir "$WORKDIR/nodes"

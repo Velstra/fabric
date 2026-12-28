@@ -512,10 +512,14 @@ fn uppers(iface: &str) -> Result<BTreeSet<String>> {
 
 /// The interfaces the kernel calls `upper_` or `lower_` of `iface`.
 pub fn linked(iface: &str, prefix: &str) -> Result<BTreeSet<String>> {
-    let path = Path::new("/sys/class/net").join(iface);
+    linked_at(&Path::new("/sys/class/net").join(iface), prefix)
+}
+
+/// [`linked`], for the interface with this directory.
+pub fn linked_at(path: &Path, prefix: &str) -> Result<BTreeSet<String>> {
     let read = || -> std::io::Result<BTreeSet<String>> {
         let mut found = BTreeSet::new();
-        for entry in std::fs::read_dir(&path)? {
+        for entry in std::fs::read_dir(path)? {
             if let Some(name) = entry?
                 .file_name()
                 .to_str()

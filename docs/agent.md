@@ -91,6 +91,20 @@ stateDiagram-v2
   Restoring --> HeldClosed: restore failed
 ```
 
+### Links that come and go
+
+The session of a VPN or PPP server has a link of its own. With a local `--config`, such a link appears and goes without closing the gate, so the traffic of the other interfaces goes on. This applies to a link that only one `[[interface]]` names, with nothing but `policy`, `mss`, `rate-limit-mbit`, `strict_source` and `activate`. A link that `--iface`, `--auto-attach`, a route, `in-interface`, an underlay, `[ha]` or another section names closes the gate, and so does one on top of or below another, as a VLAN or a member of a bond is. A bond, a bridge or a network card that appears closes it too.
+
+The new link itself is closed as soon as it is there. It opens once its rules, its addresses and its hooks are in place, which takes up to 2 seconds, and longer if many come at once. If one of these steps fails, only this link stays closed, the log says why once, and the agent tries again every 2 seconds. When a link goes, its entries go with it, so the next link with the same number starts without them.
+
+The agent loads what closes such links before it is ready, if its configuration names one. If a `reload` brings the first one, it loads that after the reload, in about a second. A link that appears in that time is not closed until it has its hooks.
+
+The gate closes once, as for any other change of the host, if the link
+
+- brings an address that the host does not have yet, and a rule has `dst-local`. Give all sessions the same server address, or list the address in `virtual_addresses`. An IPv6 link-local address counts too, and every link has its own unless you set it,
+- changes the zone in which the answers of a port forward or a load balancer backend arrive,
+- gets another name while it is filtered.
+
 ### What a tracked connection admits
 
 A stateful zone tracks a connection when a packet of it comes in and the rules admit it, or when one leaves through an interface of the zone. In the first case both directions pass from then on. In the second case only the answers do: a packet of the side that opened the connection, coming in through an interface of the zone, is judged by the rules like a new one. If they admit it, both directions pass.

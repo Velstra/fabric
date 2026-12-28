@@ -13,9 +13,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use aya::{
     Ebpf,
     maps::lpm_trie::{Key, LpmTrie},
@@ -31,8 +32,8 @@ use velstra_config::RuntimeConfig;
 
 use super::{
     AttachMode, Firewall, InterfaceLink, attach_tc, attach_with_fallback, if_nametoindex,
-    kernel_interfaces, link_is_down, load_programs, program_link_layer, set_link, set_link_up,
-    swap_pinned,
+    kernel_interfaces, link_is_down, load_programs, program_link_layer, retain_current, set_link,
+    set_link_up, swap_pinned,
 };
 use crate::{
     hook_order,
@@ -49,6 +50,9 @@ const RECOVERY_MAPS: [&str; 2] = [RECOVERY_SOURCES, "IFACE_L3"];
 
 /// Ahead of the filters others may have added, on kernels without TCX.
 const NETLINK_PRIORITY: u16 = 1;
+
+/// How long the guard is free between two ports.
+const TURN: Duration = Duration::from_millis(1);
 
 /// Bounds the names kept of ports whose device is gone.
 const MAX_KNOWN: usize = 8192;
@@ -161,8 +165,40 @@ fn kind_connects_a_guest(device: &Path) -> bool {
     !peer.is_empty() && peer != read("ifindex") && !read("uevent").contains("DEVTYPE=")
 }
 
+/// Whether `name` is there and its hook has to wait for those of others.
+pub(super) fn needs_an_order(name: &str) -> bool {
+    !stands_alone(&Path::new("/sys/class/net").join(name)) && !is_gone(name)
+}
+
+/// Whether the device can get its hook before others are looked at, as the link of a
+/// session can. A card, a bond and what is above or below another device cannot: a
+/// program on one of them decides which the kernel accepts on the others, so the order
+/// matters ([`hook_order`]). A bond with a program refuses some members, and filters
+/// those it has.
+fn stands_alone(device: &Path) -> bool {
+    let Ok(uevent) = std::fs::read_to_string(device.join("uevent")) else {
+        return false;
+    };
+    let kind = (uevent.lines()).find_map(|line| line.strip_prefix("DEVTYPE="));
+    matches!(kind, None | Some("ppp" | "wireguard"))
+        && !device.join("device").exists()
+        && ["lower_", "upper_"]
+            .iter()
+            .all(|side| hook_order::linked_at(device, side).is_ok_and(|other| other.is_empty()))
+}
+
 type Ingress = (XdpMode, InterfaceLink<XdpLink>);
 type Egress = InterfaceLink<SchedClassifierLink>;
+
+pub(super) fn retain_current_ingress(hooks: &mut BTreeMap<String, Ingress>) {
+    let stale: Vec<String> = (hooks.iter())
+        .filter(|(name, (_, link))| !link.is_current(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for (_, link) in stale.iter().filter_map(|name| hooks.remove(name)) {
+        link.retire();
+    }
+}
 
 /// The hooks on a port that is being closed.
 #[derive(Default)]
@@ -171,22 +207,42 @@ struct Hooks {
     egress: Option<Egress>,
     /// Whether `ingress` runs the closed program already.
     is_ingress_closed: bool,
+    /// Whether `egress` does.
+    is_egress_closed: bool,
 }
 
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
 /// passes in between. One in a mode that is not to be used on `iface` comes off
-/// first, and a filter at the TC ingress hook stands in for it. After an error
-/// `hooks` has what is still on the port. That is all of them if the programs
-/// could not be loaded, but a hook that could not be switched over is gone.
+/// first, and a filter at the TC ingress hook stands in for it. If the ingress cannot
+/// be closed, the port of a guest is taken down, and the egress of another one is
+/// closed `anyway`. After an error `hooks` has what is still on the port. That is all
+/// of them if the programs could not be loaded, but a hook that could not be switched
+/// over is gone.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
     mode: AttachMode,
     persist: Option<&Persist>,
     hooks: &mut Hooks,
+    anyway: bool,
 ) -> Result<()> {
     load(ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
     if_nametoindex(iface)?;
+    let ingress = close_ingress(ebpf, iface, mode, persist, hooks);
+    if ingress.is_err() && !anyway {
+        return ingress;
+    }
+    let egress = close_egress(ebpf, iface, persist, hooks);
+    ingress.and(egress)
+}
+
+fn close_ingress(
+    ebpf: &mut Ebpf,
+    iface: &str,
+    mode: AttachMode,
+    persist: Option<&Persist>,
+    hooks: &mut Hooks,
+) -> Result<()> {
     let modes = mode.candidates_on(iface)?;
     let before = hooks.ingress.as_ref().map(|(mode, _)| *mode);
     let is_held = hook_order::has_other_mode(iface, before, modes, persist)?;
@@ -206,6 +262,15 @@ fn close(
         // If that fails, attaching the policy tries it again.
         hook_order::opened(iface);
     }
+    Ok(())
+}
+
+fn close_egress(
+    ebpf: &mut Ebpf,
+    iface: &str,
+    persist: Option<&Persist>,
+    hooks: &mut Hooks,
+) -> Result<()> {
     let program: &mut SchedClassifier = ebpf
         .program_mut(TC_PROGRAM)
         .ok_or_else(|| anyhow!("missing {TC_PROGRAM}"))?
@@ -219,6 +284,7 @@ fn close(
         attach_first(iface),
     )?;
     hooks.egress = Some(egress);
+    hooks.is_egress_closed = true;
     Ok(())
 }
 
@@ -305,6 +371,13 @@ impl Firewall {
 
     /// Tell `guard` which ports are guests' and which it has to leave alone.
     pub(super) fn tell(&mut self, guard: &mut Guard) {
+        guard.links = self.single_links();
+        if !self.guests.close {
+            // The configuration does not name them any more.
+            let is_named = |name: &String| self.applied.interfaces.iter().any(|i| i.name == *name);
+            self.closed_ingress.retain(|name, _| is_named(name));
+            self.closed_egress.retain(|name, _| is_named(name));
+        }
         guard.down.append(&mut self.taken_down);
         guard.bring_up(|name| {
             (self.xdp_links.contains_key(name)
@@ -352,25 +425,9 @@ impl Firewall {
         for name in self.ports_to_close(cfg, &present) {
             let was_left_open = self.left_open.remove(&name);
             let filtered = was_left_open || self.xdp_links.contains_key(&name);
-            let mode = (self.attached.iter())
-                .find(|(attached, _)| *attached == name)
-                .map_or(XdpMode::Skb, |(_, mode)| *mode);
-            let mut hooks = Hooks {
-                ingress: self.xdp_links.remove(&name).map(|link| (mode, link)),
-                egress: self.egress_attached.remove(&name),
-                is_ingress_closed: false,
-            };
-            if hooks.ingress.is_none() {
-                hooks.ingress = self.closed_ingress.remove(&name);
-                hooks.is_ingress_closed = hooks.ingress.is_some();
-            }
-            let is_egress_closed = self.closed_egress.contains_key(&name);
-            hooks.egress = hooks.egress.or_else(|| self.closed_egress.remove(&name));
-            let persist = self.persist.as_ref();
-            let closed = close(&mut self.ebpf, &name, self.attach_mode, persist, &mut hooks);
+            let closed = self.close_port(&name);
             // Also if only its hook told that it is a guest's, and that is gone.
             self.guests.remember([name.clone()]);
-            self.put_back(&name, hooks, closed.is_ok() || is_egress_closed);
             match closed {
                 Ok(()) => warn!("{name} is closed: the configuration does not name this port"),
                 Err(_) if is_gone(&name) => {}
@@ -398,9 +455,35 @@ impl Firewall {
         Ok(())
     }
 
+    /// Switch the hooks of `name` over to the programs that drop everything, and
+    /// attach those that it lacks.
+    pub(super) fn close_port(&mut self, name: &str) -> Result<()> {
+        let mode = (self.attached.iter())
+            .find(|(attached, _)| attached == name)
+            .map_or(XdpMode::Skb, |(_, mode)| *mode);
+        let mut hooks = Hooks {
+            ingress: self.xdp_links.remove(name).map(|link| (mode, link)),
+            egress: self.egress_attached.remove(name),
+            ..Hooks::default()
+        };
+        if hooks.ingress.is_none() {
+            hooks.ingress = self.closed_ingress.remove(name);
+            hooks.is_ingress_closed = hooks.ingress.is_some();
+        }
+        if hooks.egress.is_none() {
+            hooks.egress = self.closed_egress.remove(name);
+            hooks.is_egress_closed = hooks.egress.is_some();
+        }
+        let persist = self.persist.as_ref();
+        let (mode, anyway) = (self.attach_mode, !self.guests.close);
+        let closed = close(&mut self.ebpf, name, mode, persist, &mut hooks, anyway);
+        self.put_back(name, hooks);
+        closed
+    }
+
     /// Keep `hooks` where they belong: those of the closed programs apart from
     /// those that still enforce a policy.
-    fn put_back(&mut self, name: &str, hooks: Hooks, is_egress_closed: bool) {
+    fn put_back(&mut self, name: &str, hooks: Hooks) {
         if hooks.is_ingress_closed || hooks.ingress.is_none() {
             self.forget_attachment(name);
         }
@@ -413,7 +496,7 @@ impl Firewall {
             }
             None => {}
         }
-        let links = match is_egress_closed {
+        let links = match hooks.is_egress_closed {
             true => &mut self.closed_egress,
             false => &mut self.egress_attached,
         };
@@ -444,7 +527,7 @@ impl Firewall {
         ports
     }
 
-    fn forget_attachment(&mut self, name: &str) {
+    pub(super) fn forget_attachment(&mut self, name: &str) {
         self.attached.retain(|(attached, _)| attached != name);
         self.config_attached.remove(name);
         self.auto_attached.remove(name);
@@ -543,7 +626,8 @@ impl Firewall {
     }
 
     pub fn closed_ports(&self) -> impl Iterator<Item = &String> {
-        self.closed_ingress.keys()
+        let coming = self.coming_links();
+        (self.closed_ingress.keys()).filter(move |name| !coming.contains(*name))
     }
 }
 
@@ -569,6 +653,81 @@ pub fn lock(guard: &SharedGuard) -> MutexGuard<'_, Guard> {
     guard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Load what closes a port, so that it takes no time later. Returns whether it is
+/// loaded; it is not while there is no port to close. If another thread is at it, this
+/// waits for that.
+///
+/// Best before the agent is ready: the object has many per-CPU maps, and while they
+/// are made, the kernel may lack such memory for a device that comes up. Its IPv6
+/// addresses then have no route to their network.
+pub fn prepare(guard: &SharedGuard) -> Result<bool> {
+    let loading = lock(guard).loading.clone();
+    let _turn = loading.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut guard = lock(guard);
+        if guard.guests.close || guard.ebpf.is_some() {
+            load(guard.ebpf()?, &[CLOSED_PROGRAM, TC_PROGRAM])?;
+            return Ok(true);
+        }
+        if guard.links.is_empty() {
+            return Ok(false);
+        }
+    }
+    // The firewall may be at work already, and does not wait for this.
+    let loaded = small_object().and_then(|mut ebpf| {
+        load(&mut ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
+        release_maps(&mut ebpf);
+        Ok(ebpf)
+    });
+    lock(guard).ebpf.get_or_insert(loaded?);
+    Ok(true)
+}
+
+/// Close the ports that no hook filters, as [`Guard::close_guests`] does, but let the
+/// firewall have the guard in between.
+pub fn close_new_ports(guard: &SharedGuard) -> Result<()> {
+    let open = lock(guard).open_ports()?;
+    let close = |name: String| {
+        let closed = lock(guard).close(&name);
+        // Whoever waits for a lock gets it only if it is free for a moment.
+        std::thread::sleep(TURN);
+        closed.err()
+    };
+    in_one(open.into_iter().filter_map(close))
+}
+
+/// One error that names them all.
+fn in_one(errors: impl Iterator<Item = anyhow::Error>) -> Result<()> {
+    let errors: Vec<String> = errors.map(|error| format!("{error:#}")).collect();
+    ensure!(errors.is_empty(), "could not close {}", errors.join("; "));
+    Ok(())
+}
+
+fn release_maps(ebpf: &mut Ebpf) {
+    let unused: Vec<String> = (ebpf.maps())
+        .map(|(name, _)| name.to_owned())
+        .filter(|name| !RECOVERY_MAPS.contains(&name.as_str()))
+        .collect();
+    for name in unused {
+        ebpf.take_map(&name);
+    }
+}
+
+/// The object with its large tables cut down: nothing here uses them.
+fn small_object() -> Result<Ebpf> {
+    super::bump_memlock_rlimit();
+    let object = crate::btf::kernel_object(aya::include_bytes_aligned!(concat!(
+        env!("OUT_DIR"),
+        "/velstra"
+    )))?;
+    let mut loader = aya::EbpfLoader::new();
+    for (name, _) in crate::state_tables::Sizing::for_connections(1).maps() {
+        loader.map_max_entries(name, 1);
+    }
+    crate::spb::size_maps(&mut loader, None);
+    loader.load(&object).context("loading the eBPF object")
+}
+
 /// What protects the host before there is a configuration, and later the ports
 /// of new guests until the firewall knows them.
 ///
@@ -578,9 +737,14 @@ pub fn lock(guard: &SharedGuard) -> MutexGuard<'_, Guard> {
 /// recovery filter. And guests' ports without a hook are closed.
 pub struct Guard {
     ebpf: Option<Ebpf>,
+    /// Held by whoever makes `ebpf` in [`prepare`], before the lock of the guard.
+    loading: Arc<Mutex<()>>,
     mode: AttachMode,
     persist: Option<Persist>,
     guests: GuestPorts,
+    /// Links of the configuration that may come at any time (see
+    /// [`super::single_link`]). Each is closed until its rules are in force.
+    links: BTreeSet<String>,
     primary: Vec<String>,
     ingress: BTreeMap<String, Ingress>,
     egress: BTreeMap<String, Egress>,
@@ -594,6 +758,11 @@ pub struct Guard {
 }
 
 impl Guard {
+    /// Whether what closes a port is loaded.
+    pub(super) fn closes(&self) -> bool {
+        self.ebpf.is_some()
+    }
+
     pub fn new(
         mode: AttachMode,
         persist: Option<Persist>,
@@ -602,9 +771,11 @@ impl Guard {
     ) -> Self {
         Self {
             ebpf: None,
+            loading: Arc::default(),
             mode,
             persist,
             guests,
+            links: BTreeSet::new(),
             primary: primary.to_vec(),
             ingress: BTreeMap::new(),
             egress: BTreeMap::new(),
@@ -711,23 +882,17 @@ impl Guard {
         Ok(())
     }
 
-    /// Load what closes a port, so that it takes no time later.
-    pub fn prepare(&mut self) -> Result<()> {
-        load(self.ebpf()?, &[CLOSED_PROGRAM, TC_PROGRAM])
+    /// Whether the port `name` is to have a hook as soon as it is there.
+    fn is_watched(&self, name: &str) -> bool {
+        let is_a_guests = self.guests.close && self.guests.contains(name);
+        self.links.contains(name) || (is_a_guests && !self.primary.iter().any(|p| p == name))
     }
 
     /// Free the maps of this guard. What closes a port uses none, and a start that
     /// fails needs only those of the recovery filter.
     pub(super) fn release_maps(&mut self) {
-        let Some(ebpf) = &mut self.ebpf else {
-            return;
-        };
-        let unused: Vec<String> = (ebpf.maps())
-            .map(|(name, _)| name.to_owned())
-            .filter(|name| !RECOVERY_MAPS.contains(&name.as_str()))
-            .collect();
-        for name in unused {
-            ebpf.take_map(&name);
+        if let Some(ebpf) = &mut self.ebpf {
+            release_maps(ebpf);
         }
     }
 
@@ -743,24 +908,34 @@ impl Guard {
         self.close_guests()
     }
 
-    /// Close the guests' ports that no hook filters. Call it again when there may
-    /// be new ones.
+    /// Close the ports of guests that no hook filters. Call it again when there may be
+    /// new ones.
     pub fn close_guests(&mut self) -> Result<()> {
-        if !self.guests.close {
-            return Ok(());
+        let open = self.open_ports()?;
+        in_one(open.iter().filter_map(|name| self.close(name).err()))
+    }
+
+    /// Whether `name` is there, and is to be closed.
+    fn is_open(&self, name: &str) -> bool {
+        let is_closed = self.ingress.contains_key(name) && self.egress.contains_key(name);
+        self.is_watched(name)
+            && !is_closed
+            && !is_gone(name)
+            && !(self.links.contains(name) && needs_an_order(name))
+            && !if_nametoindex(name).is_ok_and(|index| self.hooked.contains(&index))
+    }
+
+    /// The ports of guests and the single links that no hook filters.
+    fn open_ports(&mut self) -> Result<Vec<String>> {
+        if !self.guests.close && (self.links.is_empty() || self.ebpf.is_none()) {
+            return Ok(Vec::new());
         }
-        self.ingress.retain(|name, (_, link)| link.is_current(name));
-        self.egress.retain(|name, link| link.is_current(name));
-        let is_closed =
-            |name: &String| self.ingress.contains_key(name) && self.egress.contains_key(name);
-        let mut open: Vec<String> = (kernel_interfaces()?.into_iter())
-            .filter(|name| self.guests.contains(name) && !self.primary.contains(name))
-            .filter(|name| !is_closed(name))
-            .filter(|name| !is_gone(name))
-            .filter(|name| !if_nametoindex(name).is_ok_and(|index| self.hooked.contains(&index)))
-            .collect();
+        retain_current_ingress(&mut self.ingress);
+        retain_current(&mut self.egress);
+        let mut open = kernel_interfaces()?;
+        open.retain(|name| self.is_open(name));
         if open.is_empty() {
-            return Ok(());
+            return Ok(open);
         }
         if let Some(persist) = &self.persist {
             persist.follow_devices()?;
@@ -771,41 +946,53 @@ impl Guard {
                 .collect();
             open.retain(|name| !pinned.contains(name));
         }
-        let mut failed = Vec::new();
-        for name in open {
-            let (mode, persist) = (self.mode, self.persist.clone());
-            let mut hooks = Hooks {
-                ingress: self.ingress.remove(&name),
-                egress: self.egress.remove(&name),
-                is_ingress_closed: false,
-            };
-            let closed = self
-                .ebpf()
-                .and_then(|ebpf| close(ebpf, &name, mode, persist.as_ref(), &mut hooks));
-            if hooks.ingress.is_none() {
-                match take_down(&name, self.persist.as_ref()) {
-                    Ok(index) => self.down.extend(index.map(|index| (name.clone(), index))),
-                    Err(error) => error!("{name} is open: {error:#}"),
-                }
-            }
-            // All that this guard attaches is closed.
-            (self.ingress).extend(hooks.ingress.map(|hook| (name.clone(), hook)));
-            (self.egress).extend(hooks.egress.map(|hook| (name.clone(), hook)));
-            match closed {
-                Ok(()) => info!("{name}: closed until there is a configuration"),
-                Err(_) if is_gone(&name) => {}
-                Err(error) => failed.push(format!("{name}: {error:#}")),
+        Ok(open)
+    }
+
+    /// Close `name`, unless it has a hook by now.
+    pub(super) fn close(&mut self, name: &str) -> Result<()> {
+        if !self.is_open(name) || (!self.guests.close && self.ebpf.is_none()) {
+            return Ok(());
+        }
+        let (mode, persist, anyway) = (self.mode, self.persist.clone(), !self.guests.close);
+        let mut hooks = Hooks {
+            ingress: self.ingress.remove(name),
+            egress: self.egress.remove(name),
+            ..Hooks::default()
+        };
+        let closed = self
+            .ebpf()
+            .and_then(|ebpf| close(ebpf, name, mode, persist.as_ref(), &mut hooks, anyway));
+        // A link of the configuration keeps the way it has to its peer.
+        if hooks.ingress.is_none() && self.guests.close {
+            match take_down(name, self.persist.as_ref()) {
+                Ok(index) => self
+                    .down
+                    .extend(index.map(|index| (name.to_owned(), index))),
+                Err(error) => error!("{name} is open: {error:#}"),
             }
         }
-        let closed: HashSet<String> = (self.ingress.keys())
+        // All that this guard attaches is closed.
+        (self.ingress).extend(hooks.ingress.map(|hook| (name.to_owned(), hook)));
+        (self.egress).extend(hooks.egress.map(|hook| (name.to_owned(), hook)));
+        let closed = match closed {
+            Ok(()) if self.links.contains(name) => {
+                info!("{name}: closed until its rules are in force");
+                Ok(())
+            }
+            Ok(()) => {
+                info!("{name}: closed until there is a configuration");
+                Ok(())
+            }
+            Err(_) if is_gone(name) => Ok(()),
+            Err(error) => Err(error.context(name.to_owned())),
+        };
+        let both: HashSet<String> = (self.ingress.keys())
             .filter(|name| self.egress.contains_key(*name))
             .cloned()
             .collect();
-        self.bring_up(|name| closed.contains(name));
-        if !failed.is_empty() {
-            bail!("could not close {}", failed.join("; "));
-        }
-        Ok(())
+        self.bring_up(|name| both.contains(name));
+        closed
     }
 
     /// The ports that are down because nothing can filter them.
@@ -865,21 +1052,9 @@ impl Guard {
         &self.guests
     }
 
-    /// The object with its large tables cut down: nothing here uses them.
     fn ebpf(&mut self) -> Result<&mut Ebpf> {
         if self.ebpf.is_none() {
-            super::bump_memlock_rlimit();
-            let object = crate::btf::kernel_object(aya::include_bytes_aligned!(concat!(
-                env!("OUT_DIR"),
-                "/velstra"
-            )))?;
-            let mut loader = aya::EbpfLoader::new();
-            for (name, _) in crate::state_tables::Sizing::for_connections(1).maps() {
-                loader.map_max_entries(name, 1);
-            }
-            crate::spb::size_maps(&mut loader, None);
-            let ebpf = loader.load(&object).context("loading the eBPF object")?;
-            self.ebpf = Some(ebpf);
+            self.ebpf = Some(small_object()?);
         }
         Ok(self.ebpf.as_mut().expect("just loaded"))
     }
@@ -1008,6 +1183,30 @@ mod tests {
             &[("tun_flags", "0x1002\n"), ("ifindex", "8\n")]
         ));
         assert!(!device("gone", &[]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_link_without_others_is_closed_before_the_rest_is_looked_at() {
+        let root = std::env::temp_dir().join(format!("velstra-alone-{}", std::process::id()));
+        let device = |name: &str, uevent: &str, beside: &[&str]| {
+            let path = root.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("uevent"), uevent).unwrap();
+            for name in beside {
+                std::fs::create_dir(path.join(name)).unwrap();
+            }
+            stands_alone(&path)
+        };
+        assert!(device("tun", "INTERFACE=x\n", &[]));
+        assert!(device("ppp", "DEVTYPE=ppp\nINTERFACE=x\n", &["queues"]));
+        assert!(device("wg", "DEVTYPE=wireguard\n", &[]));
+        assert!(!device("bond", "DEVTYPE=bond\n", &[]));
+        assert!(!device("vlan", "DEVTYPE=vlan\n", &[]));
+        assert!(!device("team", "INTERFACE=x\n", &["lower_eth0"]));
+        assert!(!device("member", "INTERFACE=x\n", &["upper_bond0"]));
+        assert!(!device("card", "INTERFACE=x\n", &["device"]));
+        assert!(!stands_alone(&root.join("gone")));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

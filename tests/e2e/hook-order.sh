@@ -107,6 +107,21 @@ order_reload() { # interface that has to get its hook
   return 1
 }
 
+# The agent looks at the addresses of the host every two seconds. After a change it
+# stops all traffic for a moment, which must not fall into a probe.
+order_settled() {
+  local seen now still=0
+  seen=$(grep -c 'configuration gate closed' "$LAST_LOG")
+  for _ in $(seq 60); do
+    sleep 0.5
+    now=$(grep -c 'configuration gate closed' "$LAST_LOG")
+    if [ "$now" = "$seen" ]; then still=$((still + 1)); else still=0; fi
+    [ "$still" -lt 6 ] || return 0
+    seen=$now
+  done
+  bad "the agent goes on writing its rules"
+}
+
 order_udp() { # label expected address port
   local got
   got="$(python3 -B bond-probe.py udp oup ofw "$3" "$4")"
@@ -301,7 +316,7 @@ order_vanished() {
     for i in "${vlans[@]}"; do
       case "$(order_hook "$i")" in generic* | native*) ;; *) bad "$i has its hook again" ;; esac
     done
-    sleep 3 # the agent closes its gate when it sees that an address is gone
+    order_settled
     order_zones ow0
     order_open
     agent_stop
@@ -322,7 +337,7 @@ order_left_closed() {
   printf 'default_action = "pass"\n' >"$WORKDIR/other.toml"
   agent_start ofw -- --iface ow0 --config "$WORKDIR/other.toml" || { bad "agent start"; order_gone; return; }
   other=$LAST_PID
-  for _ in $(seq 10); do
+  for _ in $(seq 40); do
     order_config "${vlans[@]}"
     order_agent skb --iface odummy || break
     order_config "${vlans[@]}" ow0
@@ -420,8 +435,11 @@ order_bridge() {
 order_bond_link() {
   nse ofw ip addr flush dev ow0
   nse ofw ip link set ow0 down
-  nse ofw ip link add obond type bond mode active-backup miimon 50
-  nse ofw ip link set ow0 master obond; nse ofw ip link set ow0 up
+  # It gets its name last: a running agent would hook it while it is empty, and
+  # then the kernel takes no member that has a program.
+  nse ofw ip link add obnew type bond mode active-backup miimon 50
+  nse ofw ip link set ow0 master obnew || bad "ow0 becomes a member"
+  nse ofw ip link set obnew name obond; nse ofw ip link set ow0 up
   order_link ofw obond 1 1
 }
 
@@ -468,7 +486,7 @@ order_member() {
     if [ "$(order_hook obond)" = native ]; then ok "natively"; else
       bad "natively [$(order_hook obond)]"
     fi
-    sleep 4 # the agent closes its gate when it sees that an address is new
+    order_settled
     order_zones obond
     order_config obond ow0
     if order_reload ow0; then bad "its member gets none"; else ok "its member gets none"; fi
@@ -510,6 +528,7 @@ order_release() {
       if [ "$(order_hook obond)" = native ]; then ok "natively"; else
         bad "natively [$(order_hook obond)]"
       fi
+      order_settled
       order_zones obond
       agent_stop
     else

@@ -6,8 +6,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     os::fd::AsFd,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -60,9 +61,12 @@ mod closed;
 pub(crate) use closed::rename;
 mod recheck;
 mod segment;
+mod single_link;
 mod underlay;
 
-pub use closed::{Guard, GuestPorts, SharedGuard, lock};
+pub use closed::{Guard, GuestPorts, SharedGuard, close_new_ports, lock, prepare};
+pub use single_link::Rest;
+pub(crate) use single_link::remove_entry;
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -732,10 +736,43 @@ impl LinkPin {
     }
 }
 
+/// Drop the links of `hooks` whose device is gone or has another name now. Nobody
+/// waits for the kernel to close them: it takes the lock of all network devices for
+/// that, which others may hold for long while many devices go.
+fn retain_current<L: Send + 'static>(hooks: &mut BTreeMap<String, InterfaceLink<L>>) {
+    let stale: Vec<String> = (hooks.iter())
+        .filter(|(name, link)| !link.is_current(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for link in stale.iter().filter_map(|name| hooks.remove(name)) {
+        link.retire();
+    }
+}
+
 impl<L> Drop for InterfaceLink<L> {
     fn drop(&mut self) {
         if let Some(pin) = self.pin.take() {
             pin.release();
+        }
+    }
+}
+
+impl<L: Send + 'static> InterfaceLink<L> {
+    fn retire(mut self) {
+        static CLOSER: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+        // One that is on a device filters it until it is closed.
+        if self.holds_its_device() {
+            return;
+        }
+        let closer = CLOSER.get_or_init(|| {
+            let (sender, links) = mpsc::channel::<Box<dyn Send>>();
+            let run = move || links.into_iter().for_each(drop);
+            let thread = std::thread::Builder::new().name("hook-closer".into());
+            thread.spawn(run).ok().map(|_| sender)
+        });
+        if let (Some(closer), Some(link)) = (closer, self.link.take()) {
+            // What cannot be sent is closed here.
+            let _ = closer.send(Box::new(link));
         }
     }
 }
@@ -833,11 +870,18 @@ pub struct Unfiltered {
     pub held: BTreeSet<String>,
     /// Guests' ports that this agent or the one before took down for that.
     pub down: BTreeSet<String>,
+    /// The links of sessions that stay closed, because they could not get their rules.
+    pub failed: BTreeSet<String>,
+    /// Those that are closed and get their hooks with the next look at the host.
+    pub waiting: BTreeSet<String>,
 }
 
 impl Unfiltered {
     pub fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.held.is_empty() && self.down.is_empty()
+        self.open.is_empty()
+            && self.held.is_empty()
+            && self.down.is_empty()
+            && self.waiting.is_empty()
     }
 }
 
@@ -906,6 +950,15 @@ pub struct Firewall {
     /// had it before, or that no closed hook protects, has it all the same; a
     /// guest's port is down then.
     unhooked: BTreeSet<String>,
+    /// The interfaces that nothing else in `applied` names (see [`single_link`]).
+    alone: BTreeSet<String>,
+    /// Those of them that have their entries, but not their hooks yet.
+    written: BTreeSet<String>,
+    /// Links that could not be opened with the gate open (see [`single_link`]).
+    /// They are tried again after all others.
+    failed_links: BTreeSet<String>,
+    /// Those that failed since they came, which the log has already.
+    reported_links: BTreeSet<String>,
     /// Those of both that were taken down, for the guard to keep, with the index.
     taken_down: BTreeMap<String, u32>,
     /// A device with a hook has another name since the last reconcile.
@@ -916,6 +969,8 @@ pub struct Firewall {
     /// [`reconfigure`]: Firewall::reconfigure
     applied: RuntimeConfig,
     applied_host: PreparedHostConfig,
+    /// When it last changed. What was read of the host before that is out of date.
+    host_written: Instant,
     applied_intent: AppliedIntent,
     last_apply_error: Option<String>,
     /// Exactly what the six policy tries hold, so a reconfigure writes only
@@ -1493,10 +1548,15 @@ impl Firewall {
             unclosed: BTreeSet::new(),
             left_open: BTreeSet::new(),
             unhooked,
+            alone: single_link::alone(cfg),
+            written: BTreeSet::new(),
+            failed_links: BTreeSet::new(),
+            reported_links: BTreeSet::new(),
             taken_down: BTreeMap::new(),
             renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),
+            host_written: Instant::now(),
             applied_intent: AppliedIntent { current: true },
             last_apply_error: None,
             base: cfg.clone(),
@@ -1673,7 +1733,19 @@ impl Firewall {
         self.with_hooks(|_| ());
         let down = lock(&self.guard).taken_down();
         let mut missing = self.missing_hooks();
-        missing.retain(|(_, name)| !down.contains(name));
+        let coming = self.coming_links();
+        let (mut failed, mut waiting) = (self.single_links())
+            .into_iter()
+            .filter(|name| self.closed_ingress.contains_key(name) && !coming.contains(name))
+            .partition::<BTreeSet<_>, _>(|name| self.reported_links.contains(name));
+        failed.retain(|name| !down.contains(name));
+        waiting.retain(|name| !down.contains(name));
+        missing.retain(|(_, name)| {
+            !(down.contains(name)
+                || coming.contains(name)
+                || failed.contains(name)
+                || waiting.contains(name))
+        });
         let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
             .filter_map(|persist| persist.link_pins().ok())
             .flatten()
@@ -1690,6 +1762,8 @@ impl Firewall {
             open: names(open).collect(),
             held: names(held).collect(),
             down,
+            failed,
+            waiting,
         }
     }
 
@@ -1815,8 +1889,8 @@ impl Firewall {
     /// happens matters: an HA takeover calls this before it opens forwarding
     /// (see `ha::monitor`). An unchanged inventory writes nothing.
     pub fn refresh_host_inventory(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        // The links of sessions can wait for the poll.
+        let _ = self.reconcile_config_interfaces(Observed::now()?, self.attach_mode);
         Ok(())
     }
 
@@ -1824,8 +1898,11 @@ impl Firewall {
     /// an interface may be there before the ingress hooks of others in its zone: a
     /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        for _ in 0..LOOKS {
+            if self.reconcile_config_interfaces(Observed::now()?, self.attach_mode) == Rest::None {
+                break;
+            }
+        }
         let desired = self.applied.clone();
         self.prepare_egress(&desired)?;
         self.with_hooks(|fw| {
@@ -1974,15 +2051,12 @@ impl Firewall {
 
     fn prune_stale_links(&mut self) {
         self.follow_renamed_devices();
-        self.closed_ingress
-            .retain(|name, (_, link)| link.is_current(name));
-        self.closed_egress
-            .retain(|name, link| link.is_current(name));
-        self.xdp_links.retain(|name, link| link.is_current(name));
+        closed::retain_current_ingress(&mut self.closed_ingress);
+        retain_current(&mut self.closed_egress);
+        retain_current(&mut self.xdp_links);
         self.bum_attached.retain(|name, link| link.is_current(name));
         self.es_hooks.prune();
-        self.egress_attached
-            .retain(|name, link| link.is_current(name));
+        retain_current(&mut self.egress_attached);
         self.attached
             .retain(|(name, _)| self.xdp_links.contains_key(name));
         crate::xdp_devices::lock(&self.xdp_devices)
@@ -2192,8 +2266,13 @@ impl Firewall {
         self.egress_attached.retain(|name, link| {
             (desired.contains(name) || unclosed.contains(name)) && link.is_current(name)
         });
-        self.closed_egress
-            .retain(|name, _| self.closed_ingress.contains_key(name));
+        // The ingress of a single link may have no place for a program. Once it has one
+        // that applies the rules, they may need none at the egress.
+        let single = self.single_links();
+        self.closed_egress.retain(|name, _| {
+            self.closed_ingress.contains_key(name)
+                || (single.contains(name) && !self.xdp_links.contains_key(name))
+        });
     }
 
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
@@ -2430,6 +2509,7 @@ impl Firewall {
             } = port;
             match self.attach_xdp(&name, mode) {
                 Ok(chosen) => {
+                    self.reported_links.remove(&name);
                     self.config_attached
                         .insert(name.clone(), self.xdp_links[&name].ifindex);
                     log::info!(
@@ -2457,16 +2537,24 @@ impl Firewall {
     /// declared — possibly *before* the CNI created it — without relying on an
     /// `--auto-attach` prefix. `program_interfaces` defers a not-yet-present
     /// interface's maps; this loop completes the job when it appears.
-    pub fn reconcile_config_interfaces(&mut self, present: &[String], mode: AttachMode) {
+    ///
+    /// Links that only came or went are followed with the packet gate open, a few in
+    /// one call: call it again while there is [`Rest::More`].
+    pub fn reconcile_config_interfaces(&mut self, host: Observed, mode: AttachMode) -> Rest {
+        if host.began < self.host_written {
+            return Rest::More;
+        }
+        let present = &host.present;
         let hook_counts = (
             self.xdp_links.len(),
             self.bum_attached.len(),
             self.egress_attached.len(),
         );
         let applied = self.applied.clone();
-        let hooks_unchanged = self.with_hooks(|fw| {
+        let (hooks_unchanged, only_links_changed) = self.with_hooks(|fw| {
             fw.prune_stale_links();
             fw.leave_unfit_native(mode);
+            let only_links_changed = !fw.renamed && hook_counts.1 == fw.bum_attached.len();
             let is_unchanged = hook_counts
                 == (
                     fw.xdp_links.len(),
@@ -2477,7 +2565,7 @@ impl Firewall {
             if let Err(error) = fw.close_ports_without_policy(&applied) {
                 warn!("{error:#}");
             }
-            is_unchanged
+            (is_unchanged, only_links_changed)
         });
         let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
 
@@ -2497,7 +2585,7 @@ impl Firewall {
         // can leave `applied` ahead of the source inputs restored by the caller;
         // applied_intent excludes that state from the additive path below.
         let merged = self.merged_config();
-        let prepared = match prepare_host_config(&merged) {
+        let prepared = match prepare_host_config_from(&merged, || host.links) {
             Ok(prepared) => {
                 self.torn_inventory_polls = 0;
                 prepared
@@ -2515,10 +2603,10 @@ impl Firewall {
                          keeping the last good inventory: {error:#}",
                         self.torn_inventory_polls
                     );
-                    return;
+                    return Rest::None;
                 }
                 self.block_host_refresh(&error);
-                return;
+                return Rest::None;
             }
         };
         let host_changed = prepared != self.applied_host;
@@ -2527,6 +2615,17 @@ impl Firewall {
             configuration_state != Some(CONFIG_READY) || !self.applied_intent.current;
         if recovery_required {
             log::info!("retrying configuration recovery while traffic remains blocked");
+        }
+        if only_links_changed
+            && (self.applied_intent).allows_address_refresh(configuration_state, true)
+            && let Some(followed) = self.follow_single_links(&merged, &prepared, mode)
+        {
+            let rest = followed.unwrap_or_else(|error| {
+                self.rewrite_after(&error, merged);
+                Rest::None
+            });
+            self.activate_held_links(false);
+            return rest;
         }
         let mut attachments_unchanged = hooks_unchanged && stale.is_empty();
         let mut changed = !attachments_unchanged || host_changed || recovery_required;
@@ -2561,22 +2660,15 @@ impl Firewall {
                 // of the observed target, so existing readers need no drain.
                 // Do not touch epochs, NAT/flow state, or temporary grant timers.
                 match self.add_observed_local_addresses(&merged, prepared, additions) {
-                    Ok(observed) => self.applied_host = observed,
+                    Ok(observed) => self.host_is(observed),
                     // An insertion may have partly succeeded. Retain the old
                     // snapshot and close the gate: a closed full refresh removes
                     // any partial keys before reopening traffic. It comes at once,
                     // because until then the whole node is stopped.
-                    Err(error) => {
-                        self.block_host_refresh(&error);
-                        let refreshed = prepare_host_config(&merged)
-                            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
-                        if let Err(error) = refreshed {
-                            warn!("refreshing live interface inventory failed: {error:#}");
-                        }
-                    }
+                    Err(error) => self.rewrite_after(&error, merged),
                 }
                 self.activate_held_links(false);
-                return;
+                return Rest::None;
             }
             // This also covers DHCP/secondary-address changes without a link
             // event. Quiesce once, refresh all derived permissions atomically,
@@ -2598,6 +2690,25 @@ impl Firewall {
             });
         }
         self.activate_held_links(false);
+        Rest::None
+    }
+
+    /// The maps are for `host` now.
+    fn host_is(&mut self, host: PreparedHostConfig) {
+        self.applied_host = host;
+        self.host_written = Instant::now();
+        self.written.clear();
+    }
+
+    /// The maps may be half of what they should be, because of `error`: write them
+    /// all, behind the closed gate.
+    fn rewrite_after(&mut self, error: &anyhow::Error, merged: RuntimeConfig) {
+        self.block_host_refresh(error);
+        let refreshed = prepare_host_config(&merged)
+            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
+        if let Err(error) = refreshed {
+            warn!("refreshing live interface inventory failed: {error:#}");
+        }
     }
 
     /// Add `additions`, which `prepared` has over the snapshot in force, while
@@ -2606,36 +2717,22 @@ impl Firewall {
     fn add_observed_local_addresses(
         &mut self,
         cfg: &RuntimeConfig,
-        mut prepared: PreparedHostConfig,
-        mut additions: BTreeSet<[u8; 8]>,
+        prepared: PreparedHostConfig,
+        additions: BTreeSet<[u8; 8]>,
     ) -> Result<PreparedHostConfig> {
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "additive address refresh requires a ready configuration"
         );
-        let mut tries = 1;
-        loop {
-            self.insert_local_addresses(&additions)?;
-            // Check every prepared host field, including observed overlay MACs,
-            // before acknowledging the snapshot. Never accept stale observations.
-            let observed = {
+        add_until_settled(
+            prepared,
+            additions,
+            |additions| self.insert_local_addresses(additions),
+            || {
                 let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
-                prepare_host_config(cfg)?
-            };
-            if observed == prepared {
-                return Ok(prepared);
-            }
-            additions = local_address_additions(&prepared, &observed)
-                .context("host inventory changed during additive local-address refresh")?;
-            log::info!("the host got more addresses while its addresses were added");
-            // The maps grant less than the host has, never more, so the rest can
-            // wait for the next look at the host.
-            if tries == REWRITE_TRIES {
-                return Ok(prepared);
-            }
-            tries += 1;
-            prepared = observed;
-        }
+                prepare_host_config(cfg)
+            },
+        )
     }
 
     fn insert_local_addresses(&mut self, additions: &BTreeSet<[u8; 8]>) -> Result<()> {
@@ -3056,6 +3153,7 @@ impl Firewall {
         // still flows: a configuration that cannot fit costs no blip (DP-17).
         let blocks = !reset && !self.runtime_blocks.is_empty();
         let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared, blocks)?;
+        let alone = single_link::alone(&merged);
         self.prepare_egress(&merged)?;
         self.applied_intent.begin();
         let previous = self.applied.clone();
@@ -3192,7 +3290,7 @@ impl Firewall {
                 })();
                 match rollback {
                     Ok(()) => {
-                        self.applied_host = previous_host.clone();
+                        self.host_is(previous_host.clone());
                         self.last_apply_error = Some(format!("{error:#}"));
                         if reopen_rollback && host_still_current {
                             // Early map failures never reach the candidate's
@@ -3237,10 +3335,11 @@ impl Firewall {
         self.es_hooks
             .sync(&mut self.ebpf, &merged, self.persist.as_ref());
         self.retag_state(&merged);
+        self.alone = alone;
         self.applied = merged;
         self.remember_guests();
         self.route_ifindices = prepared.route_ifindices.clone();
-        self.applied_host = prepared;
+        self.host_is(prepared);
         // Still behind the closed gate.
         self.with_hooks(|fw| {
             fw.attach_configured_ports(fw.attach_mode);
@@ -4767,6 +4866,44 @@ fn kernel_interfaces() -> Result<Vec<String>> {
         .context("listing host interfaces")
 }
 
+/// Insert `additions`, look at the host again, and go on with what came meanwhile.
+/// Returns the snapshot that the maps match then.
+fn add_until_settled(
+    mut prepared: PreparedHostConfig,
+    mut additions: BTreeSet<[u8; 8]>,
+    mut insert: impl FnMut(&BTreeSet<[u8; 8]>) -> Result<()>,
+    mut observe: impl FnMut() -> Result<PreparedHostConfig>,
+) -> Result<PreparedHostConfig> {
+    let mut tries = 1;
+    loop {
+        insert(&additions)?;
+        // Check every prepared host field, including observed overlay MACs,
+        // before acknowledging the snapshot. Never accept stale observations.
+        let observed = match observe() {
+            // It was read well a moment ago, so this is the last good snapshot,
+            // which a poll keeps as well (see `keep_last_inventory`).
+            Err(error) if crate::host_inventory::is_raced(&error) => {
+                log::info!("the host keeps changing while its addresses are added: {error:#}");
+                return Ok(prepared);
+            }
+            other => other?,
+        };
+        if observed == prepared {
+            return Ok(prepared);
+        }
+        additions = local_address_additions(&prepared, &observed)
+            .context("host inventory changed during additive local-address refresh")?;
+        log::info!("the host got more addresses while its addresses were added");
+        // The maps grant less than the host has, never more, so the rest can
+        // wait for the next look at the host.
+        if tries == REWRITE_TRIES {
+            return Ok(prepared);
+        }
+        tries += 1;
+        prepared = observed;
+    }
+}
+
 /// Plan a host-only refresh for the *same applied intent*. Every exclusion must
 /// take the ordinary closed-gate transaction instead. Exact old address tuples
 /// remain present; each new tuple has an already represented mask/network on
@@ -4817,7 +4954,23 @@ fn local_address_additions(
     Some(additions)
 }
 
-type ReadInterfaces = fn() -> Result<Vec<crate::host_inventory::Interface>>;
+/// The interfaces of the host. Reading them takes a while when many change, so it is
+/// done before the firewall is locked.
+pub struct Observed {
+    began: Instant,
+    present: Vec<String>,
+    links: Result<Vec<crate::host_inventory::Interface>>,
+}
+
+impl Observed {
+    pub fn now() -> Result<Self> {
+        Ok(Self {
+            began: Instant::now(),
+            present: kernel_interfaces()?,
+            links: crate::host_inventory::read(),
+        })
+    }
+}
 
 fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
     prepare_host_config_from(cfg, crate::host_inventory::read)
@@ -4825,7 +4978,7 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
 
 fn prepare_host_config_from(
     cfg: &RuntimeConfig,
-    read: ReadInterfaces,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
 ) -> Result<PreparedHostConfig> {
     let _timing = timing::Span::start(timing::Phase::HostPrepare);
     let overlay = match cfg.overlay.as_ref() {
@@ -4869,7 +5022,10 @@ fn prepare_host_config_from(
 
 type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
 
-fn observe_host(cfg: &RuntimeConfig, read: ReadInterfaces) -> Result<HostView> {
+fn observe_host(
+    cfg: &RuntimeConfig,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
+) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
     host_view(cfg, read()?)
 }
@@ -5836,9 +5992,13 @@ fn local_egress_addresses(
 /// changing under every observation for longer than that still closes the gate.
 const MAX_TORN_INVENTORY_POLLS: u32 = 3;
 
+/// How often the interfaces are looked at in a row while there is [`Rest::More`].
+pub const LOOKS: usize = 64;
+
 /// How often the maps are written while the gate is closed, if the host keeps
 /// changing, and after what time no further try begins. The next one comes with the
-/// poll.
+/// poll, and the gate stays closed until then. A list of the addresses that the
+/// kernel interrupted counts as a change here.
 const REWRITE_TRIES: u32 = 3;
 const REWRITE_LIMIT: Duration = Duration::from_secs(1);
 
@@ -8723,6 +8883,64 @@ mod tests {
             .prefixes
             .insert(([192, 0, 2, 100], [255, 255, 255, 0]));
         (previous, observed)
+    }
+
+    /// [`add_until_settled`] from one address to two, with what the host says after
+    /// each insertion. Returns the result and how many addresses were inserted.
+    fn add_while(answers: Vec<Result<PreparedHostConfig>>) -> (Result<PreparedHostConfig>, usize) {
+        let (previous, prepared) = address_addition_fixture();
+        let additions = local_address_additions(&previous, &prepared).unwrap();
+        let (mut inserted, mut answers) = (0, answers.into_iter());
+        let result = add_until_settled(
+            prepared,
+            additions,
+            |additions| {
+                inserted += additions.len();
+                Ok(())
+            },
+            || answers.next().expect("asked too often"),
+        );
+        (result, inserted)
+    }
+
+    fn with_another_address(host: &PreparedHostConfig, last: u8) -> PreparedHostConfig {
+        let mut host = host.clone();
+        (host.ipv4.values_mut().next().unwrap().prefixes)
+            .insert(([192, 0, 2, last], [255, 255, 255, 0]));
+        host
+    }
+
+    /// Addresses come in groups. The kernel then interrupts the listing of them,
+    /// which says nothing about those that were just added.
+    #[test]
+    fn an_interrupted_look_at_the_host_keeps_the_addresses_just_added() {
+        let torn = || crate::host_inventory::raced("interrupted netlink dump");
+        let (_, prepared) = address_addition_fixture();
+        let (result, inserted) = add_while(vec![Err(torn())]);
+        assert!(result.unwrap() == prepared);
+        assert_eq!(inserted, 1);
+
+        let more = with_another_address(&prepared, 101);
+        let (result, inserted) = add_while(vec![
+            Ok(more.clone()),
+            Err(torn().context("interface inventory still torn")),
+        ]);
+        assert!(result.unwrap() == more);
+        assert_eq!(inserted, 2);
+    }
+
+    #[test]
+    fn an_addition_fails_if_the_host_cannot_be_read_or_lost_an_address() {
+        let (previous, prepared) = address_addition_fixture();
+        assert!(
+            add_while(vec![Err(anyhow!("netlink request failed"))])
+                .0
+                .is_err()
+        );
+        // The address that was just added is gone again.
+        assert!(add_while(vec![Ok(previous)]).0.is_err());
+        let more = with_another_address(&prepared, 101);
+        assert!(add_while(vec![Ok(more), Ok(prepared)]).0.is_err());
     }
 
     #[test]

@@ -25,6 +25,8 @@ const ERRNO: usize = HEADER;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LinkNumbers {
     by_name: BTreeMap<String, u32>,
+    /// What is directly below each: what it is made on, and its members.
+    below: BTreeMap<u32, Vec<u32>>,
     /// The names that somebody relied on, found or not.
     asked: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -39,8 +41,41 @@ impl LinkNumbers {
                 .chain(own)
                 .map(|(name, index)| (name.clone(), index))
                 .collect(),
+            below: (links.iter())
+                .map(|link| (link.index, link.below.clone()))
+                .collect(),
             asked: Arc::default(),
         }
+    }
+
+    /// `name` has the number now that it has in `now`, or none.
+    pub(crate) fn follow(&mut self, name: &str, now: &Self) {
+        match now.peek(name) {
+            Some(index) => self.by_name.insert(name.to_owned(), index),
+            None => self.by_name.remove(name),
+        };
+        self.below.clone_from(&now.below);
+    }
+
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.by_name.remove(name);
+    }
+
+    /// Whether one of `upper` is on top of one of `lower`, directly or not.
+    pub(crate) fn rests_on(&self, upper: &BTreeSet<u32>, lower: &BTreeSet<u32>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open: Vec<u32> = upper.iter().copied().collect();
+        while let Some(index) = open.pop() {
+            for next in self.below.get(&index).into_iter().flatten() {
+                if lower.contains(next) {
+                    return true;
+                }
+                if seen.insert(*next) {
+                    open.push(*next);
+                }
+            }
+        }
+        false
     }
 
     /// As [`if_nametoindex`] would have answered at that moment.
