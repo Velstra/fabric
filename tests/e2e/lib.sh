@@ -101,11 +101,13 @@ agent_start() {
   shift
   [ "$1" = "--" ] && shift
   local log="$WORKDIR/agent-${ns}-$RANDOM.log"
-  # What an agent keeps for its next start must not reach another test.
-  local state="$WORKDIR/state-$RANDOM$RANDOM"
+  # What an agent keeps for its next start must not reach another test. With OLD set,
+  # it is the agent OLD_BIN, and Fabric 0.6 does not know the option.
+  local state=(--state-dir "$WORKDIR/state-$RANDOM$RANDOM")
+  if [ -n "${OLD:-}" ] && ! "$OLD_BIN" run --help 2>&1 | found -e --state-dir; then state=(); fi
   # Launch the executable directly: a background shell function leaves its
   # child alive when cleanup kills the function's subshell PID.
-  ip netns exec "$ns" "$BIN" run --xdp-mode "${VELSTRA_E2E_XDP_MODE:-skb}" --stats-interval 1 --state-dir "$state" "$@" >"$log" 2>&1 &
+  ip netns exec "$ns" "$BIN" run --xdp-mode "${VELSTRA_E2E_XDP_MODE:-skb}" --stats-interval 1 "${state[@]}" "$@" >"$log" 2>&1 &
   local pid=$!
   _AGENTS+=("$pid")
   LAST_LOG="$log"

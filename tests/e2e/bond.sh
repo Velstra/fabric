@@ -370,7 +370,8 @@ bond_restart() {
 }
 
 bond_replace() { # the agent before, its mode
-  local new=$BIN pid
+  local new=$BIN pid old=
+  [ "$1" = "$new" ] || old=1
   section "A zone on a bond: the agent is replaced ($(basename "$1"), $2)"
   bond_topology active-backup
   bond_config pass
@@ -379,7 +380,7 @@ bond_replace() { # the agent before, its mode
   mount -t bpf bpf "$WORKDIR/bond-bpf" || { bad "a bpffs to pin state in"; bond_gone; return; }
   BIN="$WORKDIR/bond-agent"
   bond_binary "$1"
-  if VELSTRA_E2E_XDP_MODE=$2 bond_start; then
+  if OLD=$old VELSTRA_E2E_XDP_MODE=$2 bond_start; then
     agent_stop
     python3 -B bond-probe.py stream bup bfw 10.71.1.1 8 9001 9002 >"$WORKDIR/bond-stream" &
     pid=$!

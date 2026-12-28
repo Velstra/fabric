@@ -235,7 +235,12 @@ restart() {
   refused psa psb "a port replaced in between gets nothing of it"
   arrives psa psb "until it sends itself" sends
   agent_stop
-  [ -z "${OLD_BIN:-}" ] || upgrade "$velstra"
+  if [ -n "${OLD_BIN:-}" ]; then
+    upgrade "$velstra"
+    # With an address of its own, a guest would reset the connections of later probes.
+    nse psa ip addr del $A4/24 dev eth0
+    nse psb ip addr del $B4/24 dev eth0
+  fi
   BIN=$velstra
   umount "$WORKDIR/bpf"
 }

@@ -1869,7 +1869,7 @@ still_open() { # label name...
 }
 
 running_connections() { # routed|nat
-  local nat=$1 flows=() all rest pid i version got crowd a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
+  local nat=$1 flows=() all rest pid i version old got crowd a1=10.41.0.2 a2=10.42.0.2 back=10.42.0.2
   section "Connections that are open while the hooks change: $nat"
   ns_add hlr; ns_add hl1; ns_add hl2
   nse hlr sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
@@ -1968,7 +1968,9 @@ running_connections() { # routed|nat
   if [ -n "${OLD_BIN:-}" ]; then
     for version in "$OLD_BIN" "$RUNNING_NEW"; do
       running_binary "$version"
-      running_agent || { bad "agent start"; return; }
+      old=
+      [ "$version" = "$RUNNING_NEW" ] || old=1
+      OLD=$old running_agent || { bad "agent start"; return; }
       assert_cmd "its connection state is taken over" -- \
         grep -q "adopting the connection state" "$LAST_LOG"
       # shellcheck disable=SC2086
