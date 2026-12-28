@@ -88,6 +88,11 @@ veth_pair() {
 # Add an IPv6 address to a device in a namespace.
 add6() { nse "$1" ip -6 addr add "$3" dev "$2" nodad; }
 
+# Whether a TCP server listens there. Its start can take a while on a busy machine.
+listens() { # namespace port
+  [ -n "$(nse "$1" ss -Hltn "sport = :$2")" ]
+}
+
 # --- agent ------------------------------------------------------------------
 # Start the agent inside a namespace. Sets LAST_LOG / LAST_PID.
 #   agent_start <ns> -- <agent args...>

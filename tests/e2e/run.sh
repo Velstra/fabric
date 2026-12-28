@@ -2794,7 +2794,7 @@ with socket.create_server((sys.argv[1], 9100), family=family) as server:
         left -= len(data)
 sys.exit(left > 0)' "$1" &
   local server=$!
-  sleep 0.5
+  within 10 listens svb 9100
   nse sva timeout 20 python3 -c '
 import socket, sys
 socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"

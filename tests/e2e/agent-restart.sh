@@ -176,7 +176,7 @@ files() {
   # are refused, and the node sends none that would create it again.
   ip netns exec stateful python3 ./probe.py tick 7001 &
   _AGENTS+=("$!")
-  sleep 0.5
+  wait_for 10 listens stateful 7001
   ip netns exec node python3 ./probe.py follow 7001 192.168.104.11 >"$WORKDIR/stream" &
   _AGENTS+=("$!")
   sleep 1
