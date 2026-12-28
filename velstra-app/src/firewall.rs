@@ -863,11 +863,16 @@ pub struct Unfiltered {
     pub down: BTreeSet<String>,
     /// The links of sessions that stay closed, because they could not get their rules.
     pub failed: BTreeSet<String>,
+    /// Those that are closed and get their hooks with the next look at the host.
+    pub waiting: BTreeSet<String>,
 }
 
 impl Unfiltered {
     pub fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.held.is_empty() && self.down.is_empty()
+        self.open.is_empty()
+            && self.held.is_empty()
+            && self.down.is_empty()
+            && self.waiting.is_empty()
     }
 }
 
@@ -1710,10 +1715,17 @@ impl Firewall {
         let down = lock(&self.guard).taken_down();
         let mut missing = self.missing_hooks();
         let coming = self.coming_links();
-        let mut failed = self.single_links();
-        failed.retain(|name| self.closed_ingress.contains_key(name) && !coming.contains(name));
+        let (mut failed, mut waiting) = (self.single_links())
+            .into_iter()
+            .filter(|name| self.closed_ingress.contains_key(name) && !coming.contains(name))
+            .partition::<BTreeSet<_>, _>(|name| self.reported_links.contains(name));
+        failed.retain(|name| !down.contains(name));
+        waiting.retain(|name| !down.contains(name));
         missing.retain(|(_, name)| {
-            !(down.contains(name) || coming.contains(name) || failed.contains(name))
+            !(down.contains(name)
+                || coming.contains(name)
+                || failed.contains(name)
+                || waiting.contains(name))
         });
         let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
             .filter_map(|persist| persist.link_pins().ok())
@@ -1732,6 +1744,7 @@ impl Firewall {
             held: names(held).collect(),
             down,
             failed,
+            waiting,
         }
     }
 
@@ -2231,10 +2244,13 @@ impl Firewall {
         self.egress_attached.retain(|name, link| {
             (desired.contains(name) || unclosed.contains(name)) && link.is_current(name)
         });
-        // The ingress of a single link may have no place for a program.
+        // The ingress of a single link may have no place for a program. Once it has one
+        // that applies the rules, they may need none at the egress.
         let single = self.single_links();
-        self.closed_egress
-            .retain(|name, _| self.closed_ingress.contains_key(name) || single.contains(name));
+        self.closed_egress.retain(|name, _| {
+            self.closed_ingress.contains_key(name)
+                || (single.contains(name) && !self.xdp_links.contains_key(name))
+        });
     }
 
     fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
@@ -2445,6 +2461,7 @@ impl Firewall {
             } = port;
             match self.attach_xdp(&name, mode) {
                 Ok(chosen) => {
+                    self.reported_links.remove(&name);
                     self.config_attached
                         .insert(name.clone(), self.xdp_links[&name].ifindex);
                     log::info!(

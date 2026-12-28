@@ -22,6 +22,7 @@ CLOSED=7002 # and this one not
 SERVER=10.9.0.1 # what every session calls the server
 SESSIONS=64
 PERSIST=${PERSIST:-true} # whether the hooks outlive the agent
+STATE=true               # whether the policies are stateful
 
 # The agent runs beside a bpffs that outlives it. `ip netns exec` has none.
 keeper() {
@@ -34,7 +35,8 @@ on_node() { nsenter -t "$KEEPER" -m -n "$@"; }
 
 agent() {
   LAST_LOG="$WORKDIR/agent-$RANDOM.log"
-  nsenter -t "$KEEPER" -m -n env RUST_LOG=info,velstra::firewall::single_link=debug "$BIN" run --xdp-mode skb --stats-interval 1 \
+  nsenter -t "$KEEPER" -m -n env NOTIFY_SOCKET="${NOTIFY:-}" \
+    RUST_LOG=info,velstra::firewall::single_link=debug "$BIN" run --xdp-mode skb --stats-interval 1 \
     --iface lan0 --config "$WORKDIR/node.toml" --query-socket "$WORKDIR/query.sock" \
     >"$LAST_LOG" 2>&1 &
   LAST_PID=$!
@@ -58,25 +60,33 @@ print(*sorted(p["id"] for p in json.load(sys.stdin) if p.get("name", "").startsw
 }
 loaded_at_start() {
   section "session links — what closes them is there from the start"
-  local first
-  first=$(closing_programs)
-  sleep 3
-  if [ -n "$first" ] && [ "$(closing_programs)" = "$first" ]; then
-    ok "nothing is loaded after the agent is live"
-  else
-    bad "nothing is loaded after the agent is live [${first:-none}, then $(closing_programs)]"
+  local first start late=
+  # Two threads of the agent may load them, so one start says little.
+  for start in 1 2 3 4; do
+    if [ "$start" != 1 ]; then
+      agent_killed
+      agent || return
+    fi
+    first=$(closing_programs)
+    sleep 2
+    [ -n "$first" ] && [ "$(closing_programs)" = "$first" ] ||
+      late+="[${first:-none}, then $(closing_programs)]"
+  done
+  if [ -z "$late" ]; then ok "nothing is loaded after the agent is live"; else
+    bad "nothing is loaded after the agent is live $late"
   fi
 }
 
-# Interfaces are "name" or "name:mss". The second rule makes a reload one that counts.
+# Interfaces are "name" or "name:mss". Without a policy that keeps STATE, and without
+# an MSS, none needs a program at the egress. The second rule makes a reload one that counts.
 configure() { # [rule=PORT] interfaces...
   local entry extra=
   case "${1:-}" in rule=*) extra=${1#rule=}; shift ;; esac
   {
     printf 'virtual_addresses = ["%s"]\n[state]\npersist = %s\n' "$SERVER" "$PERSIST"
-    printf '[[policy]]\nid = 1\nstateful = true\n'
-    printf '[[policy]]\nid = 2\ndefault_action = "drop"\nstateful = true\n'
-    printf '[[policy]]\nid = 3\ndefault_action = "drop"\nstateful = true\n'
+    printf '[[policy]]\nid = 1\nstateful = %s\n' "$STATE"
+    printf '[[policy]]\nid = 2\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
+    printf '[[policy]]\nid = 3\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
     printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\ndst-local = true\n' "$OPEN"
     [ -z "$extra" ] ||
       printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\n' "$extra"
@@ -227,6 +237,68 @@ one() {
   # shellcheck disable=SC2086 # a list
   if [ "$(entries_of "$index" $OF_A_LINK)" = 0 ]; then ok "it leaves no entries"; else bad "it leaves entries"; fi
   pkill -f "probe.py flood"
+}
+
+# The link is closed in both directions first, and here only the ingress gets a
+# program after that.
+stateless() {
+  section "session links — their rules need no program at the egress"
+  local STATE=false
+  configure ses1
+  [ "$(query reload)" = ok ] || bad "the reload failed"
+  stream_begins
+  login ses1 1 | on_links
+  client 1
+  wait_for 6 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
+  reaches_client "packets leave by a new link"
+  stream_ends
+  went_on "its login"
+  # The link is there before the configuration names it. That closes the gate.
+  configure
+  query reload >/dev/null
+  configure ses1
+  query reload >/dev/null
+  wait_for 6 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
+  reaches_client "packets leave by a link that a reload adds"
+  logout ses1 | on_links
+  sleep 2.5
+}
+reaches_client() { # what
+  local count
+  nse clients python3 ./probe.py count "$OPEN" >"$WORKDIR/client" &
+  _AGENTS+=("$!")
+  wait_for 5 test -s "$WORKDIR/client" || bad "nobody counts the packets"
+  nse node timeout 1 python3 ./probe.py stream "$OPEN" 10.9.1.1 >/dev/null
+  pkill -TERM -f "probe.py count $OPEN"
+  sleep 0.4
+  count=$(tail -n 1 "$WORKDIR/client")
+  if [ "$count" -gt 50 ]; then ok "$1 ($count)"; else
+    bad "$1: $count came out, its egress runs [$(egress_program_of ses1)]"
+  fi
+}
+
+# Links that are there before the agent: it is ready when they have their rules.
+at_the_start() {
+  section "session links — the agent starts and they are there"
+  local n=0 name names
+  names=$(all | head -8)
+  agent_killed
+  for name in $names; do n=$((n + 1)); login "$name" "$n"; done | on_links
+  rm -f "$WORKDIR/notify"
+  python3 ./probe.py notified "$WORKDIR/notify" sh -c \
+    "ip -netns node -details link show >'$WORKDIR/links'" >"$WORKDIR/ready.txt" &
+  _AGENTS+=("$!")
+  wait_for 5 test -S "$WORKDIR/notify"
+  NOTIFY="$WORKDIR/notify" agent || return
+  if ! wait_for 20 grep -q READY "$WORKDIR/ready.txt"; then
+    bad "the agent is never ready"
+  elif [ "$(grep -A9 '^[0-9]*: ses' "$WORKDIR/links" | grep -c 'name velstra ')" = 8 ]; then
+    ok "it is ready once they are filtered"
+  else
+    bad "it is ready before they are filtered"
+  fi
+  for name in $names; do logout "$name"; done | on_links
+  sleep 2.5
 }
 
 many() {
@@ -434,7 +506,7 @@ PORT_NUMBERS"
 # Whatever else a full rewrite writes for these links, they have already.
 same_maps() {
   section "session links — a full rewrite finds nothing to change"
-  local names=(ses1 ses2 ses3:1300 ses4) changed always
+  local names=(ses1 ses2 ses3:1300 ses4) changed always hooks
   configure "${names[@]}"
   [ "$(query reload)" = ok ] || bad "the reload failed"
   { login ses1 1; login ses2 2; } | on_links
@@ -447,6 +519,7 @@ same_maps() {
   sleep 2.5
   [ "$(closures)" = "$BEFORE" ] || bad "the gate closed, so nothing here proves anything"
   maps_as followed
+  hooks=$(programs_of ses1 ses2 ses3 ses4)
   rewrite "${names[@]}"
   maps_as rewritten
   # What changes at every rewrite: counters, and the number of the rewrite.
@@ -463,8 +536,18 @@ same_maps() {
     bad "a rewrite changes $(tr '\n' ' ' <<<"$changed")"
     grep -hF "$changed" "$WORKDIR/followed" "$WORKDIR/rewritten" | sed 's/^/       /'
   fi
+  if [ "$(programs_of ses1 ses2 ses3 ses4)" = "$hooks" ]; then
+    ok "and so are the programs of the links"
+  else
+    bad "a rewrite changes the programs of the links"
+    diff <(echo "$hooks") <(programs_of ses1 ses2 ses3 ses4) | sed 's/^/       /'
+  fi
   { logout ses1; logout ses2; logout ses3; logout ses4; } | on_links
   sleep 3
+}
+programs_of() { # names...
+  local name
+  for name in "$@"; do echo "$name: $(program_of "$name"), $(egress_program_of "$name")"; done
 }
 
 # No place for the program at its egress: the hook fails, not the entries.
@@ -589,6 +672,7 @@ main() {
   address_later
   renamed
   reload
+  stateless
   same_maps
   # shellcheck disable=SC2046 # a list
   configure $(all)
@@ -599,6 +683,7 @@ main() {
   query reload >/dev/null
   no_hook
   no_ingress_hook
+  at_the_start
   left_closed
 }
 

@@ -366,16 +366,21 @@ impl Firewall {
             .collect()
     }
 
-    /// The single links that wait for their hooks and have not failed to get them. That
-    /// is nothing to report.
+    /// The single links that are new, are closed meanwhile, and have not failed to get
+    /// their hooks. That is nothing to report. One whose rules the rest of the agent has
+    /// written, at its start for example, is not new. Locks the guard.
     pub(super) fn coming_links(&self) -> BTreeSet<String> {
+        if !super::closed::lock(&self.guard).closes() {
+            return BTreeSet::new();
+        }
         let mut coming = self.single_links();
         coming.retain(|name| {
-            !(needs_an_order(name)
-                || self.xdp_links.contains_key(name)
-                || self.reported_links.contains(name)
-                || self.unhooked.contains(name)
-                || self.unclosed.contains(name))
+            (self.written.contains(name) || !self.has_rules(name))
+                && !(needs_an_order(name)
+                    || self.xdp_links.contains_key(name)
+                    || self.reported_links.contains(name)
+                    || self.unhooked.contains(name)
+                    || self.unclosed.contains(name))
         });
         coming
     }
@@ -428,6 +433,8 @@ impl Firewall {
             && let Err(error) = self.prepare_egress(cfg)
         {
             warn!("loading the egress hook: {error:#}");
+            let waiting = changes.new.iter().chain(&self.written).cloned();
+            self.reported_links.extend(waiting.collect::<Vec<_>>());
             return None;
         }
         Some(self.apply_single_links(cfg, changes, now, mode))

@@ -69,6 +69,8 @@ The session of a VPN or PPP server has a link of its own. With a local `--config
 
 The new link itself is closed as soon as it is there. It opens once its rules, its addresses and its hooks are in place, which takes up to 2 seconds, and longer if many come at once. If one of these steps fails, only this link stays closed, the log says why once, and the agent tries again every 2 seconds. When a link goes, its entries go with it, so the next link with the same number starts without them.
 
+The agent loads what closes such links before it is ready, if its configuration names one. If a `reload` brings the first one, it loads that after the reload, in about a second. A link that appears in that time is not closed until it has its hooks.
+
 The gate closes once, as for any other change of the host, if the link
 
 - brings an address that the host does not have yet, and a rule has `dst-local`. Give all sessions the same server address, or list the address in `virtual_addresses`. An IPv6 link-local address counts too, and every link has its own unless you set it,

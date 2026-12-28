@@ -1036,7 +1036,10 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             let unfiltered = firewall.unfiltered_interfaces();
             let closed = firewall.closed_ports().cloned().collect::<BTreeSet<_>>();
             let closed = (closed.into_iter())
-                .filter(|name| !unfiltered.down.contains(name) && !unfiltered.failed.contains(name))
+                .filter(|name| {
+                    let elsewhere = [&unfiltered.down, &unfiltered.failed, &unfiltered.waiting];
+                    !elsewhere.iter().any(|names| names.contains(name))
+                })
                 .collect();
             (unfiltered, closed)
         };
@@ -1169,6 +1172,10 @@ fn status_line(unfiltered: &Unfiltered, closed: &BTreeSet<String>, lasting: bool
     if !unfiltered.down.is_empty() {
         let down = list(&unfiltered.down);
         parts.push(format!("Taken down, because it cannot be filtered: {down}"));
+    }
+    if !unfiltered.waiting.is_empty() {
+        let waiting = list(&unfiltered.waiting);
+        parts.push(format!("Closed until its rules are in force: {waiting}"));
     }
     if !unfiltered.failed.is_empty() {
         let failed = list(&unfiltered.failed);
