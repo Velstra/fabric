@@ -24,7 +24,7 @@ TUNSETOFFLOAD = 0x400454D0
 IFF_TAP, IFF_NO_PI, IFF_VNET_HDR = 0x2, 0x1000, 0x4000
 TUN_F_CSUM, TUN_F_TSO4 = 1, 2
 HEADER = struct.Struct("=BBHHHH")
-NEEDS_CSUM, GSO_TCPV4, GSO_TCPV6, GSO_UDP = 1, 1, 4, 5
+NEEDS_CSUM, GSO_TCPV4, GSO_TCPV6, GSO_UDP_L4 = 1, 1, 4, 5
 OWN, GATEWAY = bytes.fromhex("020000000a01"), bytes.fromhex("020000000b02")
 S4, D4 = "192.168.100.1", "192.168.100.2"
 FAR = "192.168.200.2"  # behind a tunnel, for which 1450 bytes are the most
@@ -112,8 +112,8 @@ CASES = [
 MERGED = [
     ("a segment", lambda data: ip(TCP, syn(REFUSED, data=data), 4), TCP, "34:16", GSO_TCPV4, 54),
     ("a segment over IPv6", lambda data: ip(TCP, syn(REFUSED, data=data), 6), TCP, "54:16", GSO_TCPV6, 74),
-    ("a datagram", lambda data: ip(UDP, udp(data), 4), ICMP, "34:6", GSO_UDP, 42),
-    ("a datagram over IPv6", lambda data: ip(UDP, udp(data), 6), ICMP6, "54:6", GSO_UDP, 62),
+    ("a datagram", lambda data: ip(UDP, udp(data), 4), ICMP, "34:6", GSO_UDP_L4, 42),
+    ("a datagram over IPv6", lambda data: ip(UDP, udp(data), 6), ICMP6, "54:6", GSO_UDP_L4, 62),
 ]
 
 

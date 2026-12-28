@@ -2943,6 +2943,7 @@ impl FileConfig {
             });
         }
 
+        let underlay_ifaces = resolve_underlays(self)?;
         let es_ports = crate::segment::resolve_segments(
             &self.ethernet_segments,
             &interfaces
@@ -3132,7 +3133,7 @@ impl FileConfig {
             state: self.state.resolve()?,
             policies,
             interfaces,
-            underlay_ifaces: resolve_underlays(self)?,
+            underlay_ifaces,
             routes,
             services,
             port_forwards,
@@ -3220,6 +3221,7 @@ fn resolve_underlays(file: &FileConfig) -> Result<Option<BTreeSet<String>>> {
         let what = match port.vni {
             Some(vni) if vni != 0 => format!("vni = {vni}"),
             _ if port.guest => "guest = true".to_owned(),
+            _ if port.esi.is_some() => "an esi".to_owned(),
             _ => continue,
         };
         bail!(
@@ -5034,7 +5036,11 @@ mod tests {
         let srv6 = "[srv6]\nlocal_src = \"fc00:0:1::1\"\nunderlay_iface = \"eth0\"";
         refused(r#"underlay_ifaces = ["eth1"]"#, srv6, "\"eth0\"");
         let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
-        for (stated, named) in [("vni = 7", "vni = 7"), ("guest = true", "guest = true")] {
+        for (stated, named) in [
+            ("vni = 7", "vni = 7"),
+            ("guest = true", "guest = true"),
+            ("esi = \"es1\"", "an esi"),
+        ] {
             let eth1 = "name = \"eth1\"";
             let rest = UPLINKS.replace(eth1, &format!("{eth1}\n{stated}"));
             refused(both, &rest, "\"eth1\"");

@@ -220,7 +220,7 @@ underlay_iface = "wan0"               # the tunnels leave here
 ```
 
 - With the list, tunnel packets are unwrapped on these interfaces and on no other. Their policies do not matter. An `out_iface` is not on the list by itself.
-- `underlay_iface` has to be on it. An interface on it cannot have `guest = true` or a `vni` other than 0. An empty list is an error.
+- `underlay_iface` has to be on it. An interface on it cannot have `guest = true`, an `esi` or a `vni` other than 0. An empty list is an error.
 - Name the interface that has the policy: the VLAN and not the card below it, the bond and not its members.
 - An interface that does not exist yet is unwrapped on once it appears. The list does not attach the agent to anything. That takes `--iface` or an `[[interface]]`.
 - A reload takes a changed list.

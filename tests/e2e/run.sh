@@ -1144,6 +1144,13 @@ underlays() { # vxlan|geneve|srv6
   assert_heard "over the first as before" yes uplink0
   assert_heard "over the second no more" no uplink1
 
+  sed -i '/^name = "uplink1"$/,/^policy/ s/^policy = 7$/&\nvni = 0/' "$WORKDIR/ends.toml"
+  underlay_list '"uplink0"'
+  assert_cmd "a reload says that the second is on no segment" -- [ "$(query reload)" = ok ]
+  arrivals "$kind" "$them" "$us" "$vmac"
+  assert_heard "over the first as before" yes uplink0
+  assert_heard "and none over the second, which is not on the list" no uplink1
+
   underlay_list ''
   sed -i '1i underlay_ifaces = []' "$WORKDIR/list.toml"
   assert_cmd "an empty list is refused" -- \
@@ -2980,7 +2987,7 @@ with socket.create_server((sys.argv[1], 9100), family=family) as server:
         left -= len(data)
 sys.exit(left > 0)' "$1" &
   local server=$!
-  within 10 listens svb 9100
+  within 10 listens svb 9100 || { kill "$server"; wait "$server"; return 1; }
   nse sva timeout 20 python3 -c '
 import socket, sys
 socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
