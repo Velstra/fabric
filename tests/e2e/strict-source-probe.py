@@ -61,6 +61,8 @@ def put(device, to, data, count=1):
             os.write(tun, data)
         return
     kind = b"\x86\xdd" if data[0] >> 4 == 6 else b"\x08\x00"
+    if to.endswith("+0"):  # in a tag for VLAN 0, which the kernel takes off
+        to, kind = to[:-2], b"\x81\x00\x00\x00" + kind
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as raw:
         raw.bind((device, 0))
         for _ in range(count):

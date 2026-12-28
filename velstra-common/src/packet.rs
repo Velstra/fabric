@@ -144,6 +144,21 @@ pub const fn is_vlan_tag(ethertype: u16) -> bool {
     matches!(ethertype, 0x8100 | 0x88a8 | 0x9100)
 }
 
+/// The length of a VLAN tag.
+pub const VLAN_TAG_LEN: usize = 4;
+
+/// So many tags with the id 0 are taken off a frame. One with more is dropped: no
+/// device has a reason to send it.
+pub const MAX_PRIORITY_TAGS: usize = 2;
+
+/// Whether the kernel takes this VLAN tag off by itself and gives what is behind it
+/// to the same interface. The id 0 says that a tag carries a priority only (IEEE
+/// 802.1Q, 9.6). The kernel does so for these two types and not for 0x9100.
+#[inline(always)]
+pub const fn is_priority_tag(ethertype: u16, control: u16) -> bool {
+    matches!(ethertype, 0x8100 | 0x88a8) && control & 0xfff == 0
+}
+
 /// A VLAN tag as one number: its EtherType and, without the priority bits, the
 /// VLAN that its control field names.
 #[inline(always)]
@@ -1213,6 +1228,24 @@ mod tests {
         assert_eq!(vlan_tag(0x8100, 0xf014), vlan_tag(0x8100, 20));
         assert_ne!(vlan_tag(0x88a8, 20), vlan_tag(0x8100, 20));
         assert_ne!(vlan_tag(0x8100, 0), 0);
+    }
+
+    #[test]
+    fn only_a_tag_without_a_vlan_is_a_priority_tag() {
+        for ethertype in [0x8100, 0x88a8] {
+            assert!(super::is_priority_tag(ethertype, 0));
+            assert!(
+                super::is_priority_tag(ethertype, 0xf000),
+                "priority 7 and DEI"
+            );
+            for id in [1, 100, 0xfff] {
+                assert!(!super::is_priority_tag(ethertype, id));
+                assert!(!super::is_priority_tag(ethertype, 0xe000 | id));
+            }
+        }
+        for ethertype in [0x9100, 0x0800, 0x86dd, 0x0806, 0] {
+            assert!(!super::is_priority_tag(ethertype, 0), "{ethertype:#06x}");
+        }
     }
 
     #[test]

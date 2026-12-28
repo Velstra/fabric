@@ -77,6 +77,7 @@ mod ingress;
 mod link_layer;
 mod napt_domain;
 mod pmtu;
+mod priority_tag;
 mod reject_v6;
 mod segment;
 mod telemetry;
@@ -1959,6 +1960,13 @@ pub fn velstra(ctx: XdpContext) -> u32 {
     }
 
     if !link_layer::enter_xdp(&ctx) {
+        return xdp_action::XDP_DROP;
+    }
+
+    // Before anything is judged: rules, addresses and tunnels are looked for behind
+    // the Ethernet header.
+    if !priority_tag::take_off(&ctx) {
+        bump(Counter::Malformed);
         return xdp_action::XDP_DROP;
     }
 
@@ -3888,7 +3896,7 @@ fn port_identity_ok(ctx: &XdpContext) -> bool {
     }
     let ether_type = u16::from_be(unsafe { (*eth).ether_type });
     // Neither a tag nor an LLC header may hide an address from the checks below.
-    // The receiver can take them off, and for VLAN 0 it always does.
+    // The receiver can take them off. Those for VLAN 0 are gone already.
     if flags & PORT_GUEST != 0
         && (is_vlan_tag(ether_type) || ether_type <= velstra_common::IEEE_8023_MAX_LENGTH)
     {

@@ -117,7 +117,7 @@ ss_reload() { # msg
 ss_probe() { # send|tunnel veth|tun link arguments...
   local what=$1 ns=ssx dev=$3 to=-
   if [ "$2" = veth ]; then
-    dev=c0 to="$(nse ssx cat "/sys/class/net/$3/address")"
+    dev=c0 to="$(nse ssx cat "/sys/class/net/$3/address")${SS_TAG:-}"
     if [ "$3" = ses1 ]; then ns=ssa; else ns=ssb; fi
   fi
   shift 3
@@ -143,6 +143,15 @@ ss_arrives() { # msg veth|tun link number-of-the-source
 }
 
 ss_strict() { # veth|tun
+  local SS_TAG
+  ss_sources "$1"
+  if [ "$1" = veth ]; then
+    note "the same in a tag for VLAN 0"
+    SS_TAG=+0 ss_sources "$1"
+  fi
+}
+
+ss_sources() { # veth|tun
   local source snap
   ss_arrives "its own address passes" "$1" ses1 1
   # Of the other session, of the box, and one without a route.

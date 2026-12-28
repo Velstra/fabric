@@ -45,6 +45,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Interfaces that are hooked later | `late_ingress`, `running_connections` |
 | Answers to refused packets, ARP, neighbour discovery and the SYN proxy | `answers` |
 | Bonds and their VLANs | `bond` |
+| Frames with a tag for VLAN 0 | `priority_tags` |
 | Interfaces hooked below others | `hook_order` |
 | What leaves over a VLAN | `vlan_egress` |
 | SRv6 | `srv6_encap`, `srv6_roundtrip`, `srv6_flood`, `srv6_irb` |

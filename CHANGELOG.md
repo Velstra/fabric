@@ -106,6 +106,9 @@
 
 ### Fixed
 
+- **Frames with a tag for VLAN 0 are judged like frames without a tag**, by the policy
+  of the interface they arrive on. Such a tag only carries a priority. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
 - **Answers to refused packets keep the size of the packet.** A `reject` rule used to
   cut its TCP reset and its ICMPv6 message short. In generic XDP mode the checksum
   of a packet can still be open, and a virtual network card then has to find its
