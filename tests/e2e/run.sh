@@ -1973,6 +1973,83 @@ running_connections() { # routed|nat
   for i in hlr hl1 hl2; do ip netns del "$i"; done
 }
 
+# Interface numbers only grow until the next boot. A port and an underlay with a
+# large one work like any other, whether the agent finds them at its start or
+# later.
+scenario_large_index() {
+  section "Interfaces with a large index"
+  ns_add lih  # host (VTEP)
+  ns_add lic  # tenant VM
+  ns_add liu  # remote VTEP
+  ip link add up0 netns lih index 70000 type veth peer name under0 netns liu
+  nse lih ip addr add 10.20.0.1/24 dev up0
+  nse liu ip addr add 10.20.0.2/24 dev under0
+  nse lih ip link set up0 up
+  nse liu ip link set under0 up
+  _no_offload lih up0
+  _no_offload liu under0
+  # A native XDP redirect into a veth needs NAPI on its far end.
+  have ethtool && nse liu ethtool -K under0 gro on >/dev/null 2>&1
+  nse liu ip link add vx0 address 02:00:00:00:0b:02 mtu 1400 type vxlan id 5000 \
+    local 10.20.0.2 remote 10.20.0.1 dstport 4789 dev under0
+  nse liu ip addr add 192.168.100.2/24 dev vx0
+  nse liu ip link set vx0 up
+  _no_offload liu vx0
+  large_index_port 300 01
+  cat >"$WORKDIR/index.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "up0"
+	[[policy]]
+	id = 7
+	name = "tenant"
+	default_action = "pass"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 22
+	action = "drop"
+	[[interface]]
+	name = "tap0"
+	policy = 7
+	vni = 5000
+	[[mac_route]]
+	vni = 5000
+	mac = "02:00:00:00:0b:02"
+	remote_vtep = "10.20.0.2"
+	via_mac = "$(nse liu cat /sys/class/net/under0/address)"
+	out_iface = "up0"
+	EOF
+  agent_start lih -- --iface tap0 --iface up0 --config "$WORKDIR/index.toml" \
+    || { bad "the agent starts with interfaces 300 and 70000"; return; }
+  large_index_works 300
+  nse lih ip link del tap0
+  # Another tenant: the host has learnt the first one's MAC on the port that is gone.
+  large_index_port 301 03
+  large_index_works 301
+  agent_stop
+}
+
+large_index_port() { # index mac-suffix
+  ip link add tap0 netns lih index "$1" type veth peer name tap0c netns lic
+  nse lic ip link set tap0c address "02:00:00:00:0b:$2"
+  nse lic ip addr add 192.168.100.1/24 dev tap0c
+  nse lih ip link set tap0 up
+  nse lic ip link set tap0c up
+  _no_offload lih tap0
+  _no_offload lic tap0c
+  have ethtool && nse lic ethtool -K tap0c gro on >/dev/null 2>&1
+  nse lic ip neigh replace 192.168.100.2 lladdr 02:00:00:00:0b:02 dev tap0c
+  nse liu ip neigh replace 192.168.100.1 lladdr "02:00:00:00:0b:$2" dev vx0
+}
+
+large_index_works() { # index
+  assert_cmd "index $1: the tenant reaches the far end" -- ping_answered lic 192.168.100.2
+  assert_cmd "index $1: tcp/80 to the tenant arrives" -- tcp_answered liu 192.168.100.1 80
+  assert_fail "index $1: tcp/22 to the tenant is refused" -- tcp_answered liu 192.168.100.1 22
+}
+
 # B9 — SRv6 per-MAC End.DT2U encap. The SRv6 analogue of `overlay_mac_fdb`:
 # programs an `[srv6]` endpoint + a `[[srv6_route]]` (and NO `[overlay]`), so the
 # ONLY way a tenant frame leaves is by matching its inner destination MAC in
@@ -3285,7 +3362,7 @@ many_ports_config() { # ports
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
+  overlay_mac_fdb overlay_checksums overlay_port_rules large_index overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth many_ports both_ways source_validation
   strict_source
