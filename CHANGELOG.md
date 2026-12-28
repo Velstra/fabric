@@ -71,6 +71,12 @@
 
 ### Changed
 
+- **The link of a VPN or PPP session comes and goes without a pause for the other
+  interfaces.** With a local configuration, a link that only an `[[interface]]`
+  names no longer closes the packet gate. It is closed itself until its rules are
+  in force. It still closes the gate if it brings an address that the host does not
+  have yet and a rule uses `dst-local`. See [Links that come and
+  go](docs/agent.md#links-that-come-and-go).
 - **With a controller, a guest's port without a policy is closed.** A port that a
   configuration no longer names used to lose its filter. `--auto-attach` without
   a valid `--auto-policy` closes ports the configuration does not name, and

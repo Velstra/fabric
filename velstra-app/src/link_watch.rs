@@ -1,4 +1,4 @@
-//! Close the port of a new guest at once.
+//! Close the port of a new guest, and the link of a new session, at once.
 //!
 //! The firewall looks for new interfaces every two seconds, and not at all while
 //! it loads or applies a configuration. A guest may send all that time. So a
@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use log::{error, warn};
 
-use crate::firewall::{SharedGuard, lock};
+use crate::firewall::{SharedGuard, close_new_ports, lock, prepare};
 
 /// Reports can get lost, so look again after this long without one.
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -44,24 +44,25 @@ fn run(guard: &SharedGuard) {
     let links = LinkReports::open()
         .inspect_err(|error| warn!("looking for new ports every second only: {error:#}"))
         .ok();
-    if let Err(error) = lock(guard).prepare() {
-        error!("new guests are not filtered at once: {error:#}");
-    }
+    let mut is_prepared = false;
     let mut gone = Vec::new();
     let mut buffer = vec![0; RECEIVE];
     let mut problem = String::new();
     loop {
-        let mut guard = lock(guard);
         for ifindex in gone.drain(..) {
-            guard.forget_device(ifindex);
+            lock(guard).forget_device(ifindex);
         }
-        let now = guard
-            .close_guests()
+        if !is_prepared {
+            is_prepared = prepare(guard).unwrap_or_else(|error| {
+                error!("new ports are not closed at once: {error:#}");
+                true
+            });
+        }
+        let now = close_new_ports(guard)
             .err()
             .map_or(String::new(), |e| format!("{e:#}"));
-        drop(guard);
         if now != problem && !now.is_empty() {
-            error!("guests are not filtered yet: {now}");
+            error!("new ports are not filtered yet: {now}");
         }
         problem = now;
         match &links {

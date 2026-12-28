@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+# The links of sessions, which a VPN or PPP server makes and removes all the time.
+# They get their rules while the traffic between other interfaces goes on.
+#
+#   sudo ./tests/e2e/session-links.sh
+#
+# Needs root (loads eBPF), iproute2, bpftool, python3, a kernel with TCX (6.6), and
+# the release binary:
+#   cargo build --release
+
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+# shellcheck source=lib.sh
+source ./lib.sh
+# shellcheck source=controllers.sh
+source ./controllers.sh
+# shellcheck source=enforcement.sh
+source ./enforcement.sh # for wait_for
+
+STREAM=7000
+OPEN=7001   # the rules of the sessions let it in
+CLOSED=7002 # and this one not
+SERVER=10.9.0.1 # what every session calls the server
+SESSIONS=64
+PERSIST=${PERSIST:-true} # whether the hooks outlive the agent
+
+# The agent runs beside a bpffs that outlives it. `ip netns exec` has none.
+keeper() {
+  ip netns exec node sh -c 'mount -t bpf bpf /sys/fs/bpf && exec sleep infinity' &
+  KEEPER=$!
+  _AGENTS+=("$KEEPER")
+  wait_for 5 grep -qx sleep "/proc/$KEEPER/comm" || bad "no bpffs for the node"
+}
+on_node() { nsenter -t "$KEEPER" -m -n "$@"; }
+
+agent() {
+  LAST_LOG="$WORKDIR/agent-$RANDOM.log"
+  nsenter -t "$KEEPER" -m -n env RUST_LOG=info "$BIN" run --xdp-mode skb --stats-interval 1 \
+    --iface lan0 --config "$WORKDIR/node.toml" --query-socket "$WORKDIR/query.sock" \
+    >"$LAST_LOG" 2>&1 &
+  LAST_PID=$!
+  _AGENTS+=("$LAST_PID")
+  wait_for 60 grep -q 'Velstra is live' "$LAST_LOG" && return
+  bad "agent start"
+  grep -avE '^ +[a-z0-9_]+ +[0-9]+$' "$LAST_LOG" | tail -30 | sed 's/^/       /'
+  return 1
+}
+agent_killed() {
+  kill -KILL "$LAST_PID" 2>/dev/null
+  wait "$LAST_PID" 2>/dev/null
+}
+
+# Interfaces are "name" or "name:mss". The second rule makes a reload one that counts.
+configure() { # [rule=PORT] interfaces...
+  local entry extra=
+  case "${1:-}" in rule=*) extra=${1#rule=}; shift ;; esac
+  {
+    printf 'virtual_addresses = ["%s"]\n[state]\npersist = %s\n' "$SERVER" "$PERSIST"
+    printf '[[policy]]\nid = 1\nstateful = true\n'
+    printf '[[policy]]\nid = 2\ndefault_action = "drop"\nstateful = true\n'
+    printf '[[policy]]\nid = 3\ndefault_action = "drop"\nstateful = true\n'
+    printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\ndst-local = true\n' "$OPEN"
+    [ -z "$extra" ] ||
+      printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\n' "$extra"
+    printf '[[interface]]\nname = "lan0"\npolicy = 1\n[[interface]]\nname = "wan0"\npolicy = 2\n'
+    for entry in "$@"; do
+      printf '[[interface]]\nname = "%s"\npolicy = 3\n' "${entry%:*}"
+      [ "$entry" = "${entry%:*}" ] || printf 'mss = %s\n' "${entry#*:}"
+    done
+  } >"$WORKDIR/node.toml"
+}
+all() { seq -f 'ses%.0f' 1 "$SESSIONS"; }
+
+# As a PPP daemon does it: the device has another name first, and its addresses
+# before it goes up. Prints lines for `ip -batch`.
+login() { # name number [address of the server] [index]
+  local tag=${4:+index $4}
+  echo "link add tmp$2 $tag type veth peer name to-$2 netns clients"
+  echo "link set tmp$2 name $1"
+  echo "addr add ${3:-$SERVER}/32 peer 10.9.1.$2 dev $1"
+  echo "link set $1 up"
+}
+logout() { echo "link del $1"; }
+on_links() { nse node ip -force -batch -; }
+client() { # number: give its end an address and the way to the server
+  nse clients ip addr add "10.9.1.$1/32" dev "to-$1"
+  nse clients ip link set "to-$1" up
+}
+
+is_filtered() { [ "$(query port "$1")" = filtered ]; }
+all_filtered() { # names...
+  query hooks | python3 -c '
+import json, sys
+hooks = json.load(sys.stdin)
+sys.exit(any(hooks.get(name, {}).get("xdp") != "generic" for name in sys.argv[1:]))' "$@"
+}
+program_of() { nse node ip -details link show "$1" 2>/dev/null | grep -o 'name velstra[a-z_]*' | head -1; }
+is_closed() { [ "$(program_of "$1")" = "name velstra_closed" ]; }
+has_no_program() { [ -z "$(program_of "$1")" ]; }
+closures() { grep -c 'configuration gate closed' "$LAST_LOG"; }
+
+# How many entries of a map name this interface. Its number is the first part of
+# every key here. The kernel keeps 15 characters of the name of a map.
+entries_of() { # index maps...
+  local index=$1 map id n=0
+  shift
+  for map in "$@"; do
+    id=$(agent_map "${map:0:15}") || { echo "no map $map"; return; }
+    n=$((n + $(bpftool -j map dump id "$id" | python3 -c '
+import json, sys
+index = int(sys.argv[1])
+def number(key):
+    if isinstance(key, int):
+        return key
+    return int.from_bytes(bytes(int(b, 16) for b in key[:4]), sys.byteorder)
+print(sum(number(e["key"]) == index for e in json.load(sys.stdin)))' "$index")))
+  done
+  echo "$n"
+}
+OF_A_LINK="IFACE_POLICY IFACE_VNI IFACE_L3 MSS_CLAMP PORT_LIMITS TX_PORTS LOCAL_EGRESS_ADDRS XDP_DEVICES"
+index_of() { nse node cat "/sys/class/net/$1/ifindex"; }
+
+# Between the other two interfaces, all the time.
+stream_begins() {
+  rm -f "$WORKDIR/arrived"
+  nse wan python3 ./probe.py count "$STREAM" >"$WORKDIR/arrived" &
+  COUNTS=$!
+  wait_for 5 test -s "$WORKDIR/arrived" || bad "nobody counts the packets"
+  nse lan python3 ./probe.py stream "$STREAM" 10.2.0.2 >"$WORKDIR/sent" &
+  STREAMS=$!
+  _AGENTS+=("$COUNTS" "$STREAMS")
+  sleep 0.5
+  BEFORE=$(closures)
+}
+stream_ends() { # sets LOST and CLOSURES
+  sleep 0.5
+  CLOSURES=$(($(closures) - BEFORE))
+  pkill -TERM -f "probe.py stream $STREAM"
+  wait "$STREAMS"
+  sleep 0.5
+  pkill -TERM -f "probe.py count $STREAM"
+  wait "$COUNTS"
+  SENT=$(cat "$WORKDIR/sent")
+  LOST=$((SENT - $(tail -n 1 "$WORKDIR/arrived")))
+}
+went_on() { # what
+  if [ "$SENT" -lt 500 ]; then
+    bad "$1: only $SENT packets were sent, so nothing here proves anything"
+  elif [ "$LOST" -eq 0 ] && [ "$CLOSURES" -eq 0 ]; then
+    ok "$1: none of $SENT packets between other interfaces is lost"
+  else
+    bad "$1: $LOST of $SENT packets between other interfaces are lost, the gate closed $CLOSURES times"
+    echo "       the receiver had no room for $(nse wan nstat -asz UdpRcvbufErrors | awk '/Rcvbuf/ {print $2}') of them"
+    grep 'configuration gate\|stays\|WARN' "$LAST_LOG" | tail -5 | cut -c1-300 | sed 's/^/       /'
+  fi
+}
+
+listen() { # port
+  rm -f "$WORKDIR/heard-$1"
+  nse node python3 ./probe.py count "$1" >"$WORKDIR/heard-$1" &
+  _AGENTS+=("$!")
+  wait_for 5 test -s "$WORKDIR/heard-$1" || bad "nobody counts the packets"
+}
+heard() { # port
+  pkill -TERM -f "probe.py count $1"
+  sleep 0.4
+  tail -n 1 "$WORKDIR/heard-$1"
+}
+# Sends from the moment the session has its link.
+talk() { # number port
+  nse clients python3 ./probe.py flood "$2" "$SERVER" &
+  _AGENTS+=("$!")
+}
+
+one() {
+  section "session links — one comes and goes"
+  local index
+  listen "$OPEN"
+  listen "$CLOSED"
+  # The only client, so the server is behind its link.
+  talk 1 "$OPEN"
+  talk 1 "$CLOSED"
+  stream_begins
+  login ses1 1 | on_links
+  client 1
+  nse clients ip route add "$SERVER" dev to-1
+  if wait_for 6 is_filtered ses1; then
+    ok "it is filtered"
+  else
+    bad "it is not filtered: $(query port ses1)"
+  fi
+  sleep 1
+  index=$(index_of ses1)
+  if [ "$(entries_of "$index" IFACE_POLICY LOCAL_EGRESS_ADDRS TX_PORTS XDP_DEVICES)" = 4 ]; then
+    ok "it has its entries"
+  else
+    bad "its entries are not complete"
+  fi
+  logout ses1 | on_links
+  sleep 3
+  stream_ends
+  went_on "a login and a logout"
+  local accepted refused
+  accepted=$(heard "$OPEN") refused=$(heard "$CLOSED")
+  if [ "$accepted" -gt 50 ]; then ok "what its rules let in arrives ($accepted)"; else bad "its rules let $accepted packets in"; fi
+  if [ "$refused" -eq 0 ]; then ok "nothing else does, from its first packet on"; else bad "$refused refused packets came in"; fi
+  # shellcheck disable=SC2086 # a list
+  if [ "$(entries_of "$index" $OF_A_LINK)" = 0 ]; then ok "it leaves no entries"; else bad "it leaves entries"; fi
+  pkill -f "probe.py flood"
+}
+
+many() {
+  section "session links — $SESSIONS at once"
+  local name n=0 began
+  stream_begins
+  for name in $(all); do n=$((n + 1)); login "$name" "$n"; done | on_links
+  began=$(date +%s%N)
+  # shellcheck disable=SC2046 # a list
+  if wait_for 30 all_filtered $(all); then
+    ok "all are filtered $((($(date +%s%N) - began) / 1000000)) ms after the last one came"
+  else
+    bad "not all are filtered"
+  fi
+  for name in $(all); do logout "$name"; done | on_links
+  sleep 4
+  stream_ends
+  went_on "$SESSIONS logins and logouts"
+}
+
+again() {
+  section "session links — one comes back"
+  local round index=
+  stream_begins
+  for round in 1 2 3; do
+    login ses1 1 "" 4711 | on_links
+    wait_for 6 is_filtered ses1 || bad "round $round: it is not filtered: $(query port ses1)"
+    index=$(index_of ses1)
+    # Too quick for the agent to see that it was gone.
+    { logout ses1; login ses1 1 "" 4711; } | on_links
+    sleep 0.2
+    wait_for 6 is_filtered ses1 || bad "round $round: it is not filtered again: $(query port ses1)"
+    logout ses1 | on_links
+    sleep 2.2
+  done
+  stream_ends
+  if [ "$index" = 4711 ]; then ok "it had the same number"; else bad "it had the number $index"; fi
+  went_on "the same name and number"
+}
+
+new_address() {
+  section "session links — one brings an address that the rules do not know"
+  local other=10.9.0.77
+  listen "$OPEN"
+  BEFORE=$(closures)
+  login ses1 1 "$other" | on_links
+  client 1
+  nse clients ip route add "$other" dev to-1
+  wait_for 8 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
+  sleep 2.5
+  if [ "$(($(closures) - BEFORE))" -eq 1 ]; then
+    ok "the gate closes once"
+  else
+    bad "the gate closed $(($(closures) - BEFORE)) times"
+  fi
+  nse clients timeout 2 python3 ./probe.py flood "$OPEN" "$other"
+  local arrived
+  arrived=$(heard "$OPEN")
+  if [ "$arrived" -gt 50 ]; then ok "the rules for the host hold for it"; else bad "the rules for the host let $arrived packets in"; fi
+  logout ses1 | on_links
+  sleep 4.5
+  if [ "$(query status)" = Ready ]; then ok "the gate is open afterwards"; else bad "$(query status)"; fi
+}
+
+address_later() {
+  section "session links — an address comes and goes on one that is open"
+  stream_begins
+  login ses1 1 | grep -v 'addr add' | on_links
+  wait_for 6 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
+  local index with without
+  index=$(index_of ses1)
+  echo "addr add $SERVER/32 peer 10.9.1.1 dev ses1" | on_links
+  sleep 2.5
+  with=$(entries_of "$index" LOCAL_EGRESS_ADDRS)
+  echo "addr flush dev ses1" | on_links
+  sleep 2.5
+  without=$(entries_of "$index" LOCAL_EGRESS_ADDRS)
+  if [ "$with $without" = "1 0" ]; then ok "the agent follows it"; else bad "entries: $with, then $without"; fi
+  logout ses1 | on_links
+  sleep 2.5
+  stream_ends
+  went_on "an address that is known"
+}
+
+renamed() {
+  section "session links — an open one gets another name"
+  login ses1 1 | on_links
+  wait_for 6 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
+  local index
+  index=$(index_of ses1)
+  printf 'link set ses1 down\nlink set ses1 name ses2\nlink set ses2 up\n' | on_links
+  sleep 5
+  if is_filtered ses2 && [ "$(entries_of "$index" IFACE_POLICY)" = 1 ]; then
+    ok "the rules of the new name apply"
+  else
+    bad "under its new name: $(query port ses2)"
+  fi
+  logout ses2 | on_links
+  sleep 2.5
+  if [ "$(entries_of "$index" IFACE_POLICY)" = 0 ]; then ok "it leaves no policy"; else bad "its policy stays"; fi
+}
+
+reload() {
+  section "session links — the configuration changes while many come"
+  local name n=0 reply logins
+  for name in $(all); do n=$((n + 1)); login "$name" "$n"; done | on_links &
+  logins=$!
+  for n in 1 2 3 4 5 6; do
+    # shellcheck disable=SC2046 # a list
+    configure "rule=$((7100 + n))" $(all)
+    # It may give up: the host does not stay the same for long enough.
+    reply=$(query reload)
+    [ "$reply" = ok ] || note "$reply"
+    sleep 0.4
+  done
+  wait "$logins"
+  [ "$(query reload)" = ok ] || bad "a reload fails when no more links come"
+  # shellcheck disable=SC2046 # a list
+  if wait_for 30 all_filtered $(all); then ok "all are filtered"; else bad "not all are filtered"; fi
+  if [ "$(query status)" = Ready ]; then ok "the gate is open"; else bad "$(query status)"; fi
+  # shellcheck disable=SC2046 # a list
+  configure $(all)
+  query reload >/dev/null
+  for name in $(all); do logout "$name"; done | on_links
+  sleep 4
+}
+
+# The table for the MSS has 64 places. The last sessions find none.
+full() {
+  section "session links — no room for the entries of some"
+  local n names=() late=0
+  for n in $(seq 1 66); do names+=("mss$n:1300"); done
+  configure "${names[@]}"
+  [ "$(query reload)" = ok ] || bad "the reload failed"
+  for n in $(seq 1 64); do login "mss$n" "$n"; done | on_links
+  wait_for 30 all_filtered "${names[@]:0:0}" mss1 mss64 || bad "the first are not filtered"
+  sleep 3
+  stream_begins
+  { login mss65 65; login mss66 66; } | on_links
+  sleep 5
+  for n in 65 66; do is_closed "mss$n" && late=$((late + 1)); done
+  if [ "$late" -eq 2 ]; then ok "those without room stay closed"; else bad "$late of 2 are closed"; fi
+  if [ "$(entries_of "$(index_of mss65)" IFACE_POLICY TX_PORTS)" = 0 ]; then
+    ok "nothing of them stays in the maps"
+  else
+    bad "entries of one that is closed stay"
+  fi
+  { logout mss1; logout mss2; } | on_links
+  if wait_for 8 all_filtered mss65 mss66; then ok "they are filtered once there is room"; else bad "they stay closed with room"; fi
+  stream_ends
+  went_on "a full table"
+  for n in $(seq 3 66); do logout "mss$n"; done | on_links
+  sleep 3
+}
+
+# No place for the program at its egress: the hook fails, not the entries.
+login_crowded() {
+  login ses1 1 | head -1 | on_links
+  rm -f "$WORKDIR/crowd"
+  nse node tc qdisc add dev tmp1 clsact
+  nse node tc filter add dev tmp1 egress prio 1 protocol ip matchall action pass
+  ip netns exec node python3 ./probe.py crowd tmp1 >"$WORKDIR/crowd" &
+  CROWD=$!
+  _AGENTS+=("$CROWD")
+  wait_for 5 test -s "$WORKDIR/crowd" || bad "cannot take the places"
+  login ses1 1 | tail -n +2 | on_links
+}
+uncrowd() {
+  kill "$CROWD"
+  wait "$CROWD" 2>/dev/null
+}
+no_hook() {
+  section "session links — one gets no egress hook"
+  stream_begins
+  login_crowded
+  { login ses2 2; login ses3 3; } | on_links
+  if wait_for 4 all_filtered ses2 ses3; then ok "the others are filtered"; else bad "the others wait for it"; fi
+  sleep 3
+  if is_closed ses1; then ok "it takes nothing in"; else bad "it runs $(program_of ses1)"; fi
+  uncrowd
+  nse node tc filter del dev ses1 egress prio 1
+  if wait_for 4 is_filtered ses1; then ok "it is filtered once there is a place"; else bad "it stays closed: $(query port ses1)"; fi
+  { logout ses1; logout ses2; logout ses3; } | on_links
+  sleep 2.5
+  stream_ends
+  went_on "a hook that fails"
+}
+
+# Closed since it came. Who opens it once no configuration names it any more?
+left_closed() {
+  section "session links — one that is closed loses its configuration"
+  login_crowded
+  sleep 3
+  is_closed ses1 || bad "it runs $(program_of ses1), so nothing here proves anything"
+  configure ses2
+  query reload >/dev/null
+  if wait_for 2 has_no_program ses1; then ok "a reload without it opens it"; else bad "after a reload it runs $(program_of ses1)"; fi
+  uncrowd
+  logout ses1 | on_links
+
+  [ "$PERSIST" = true ] || return
+  configure ses1 ses2
+  query reload >/dev/null
+  login_crowded
+  sleep 3
+  agent_killed
+  if is_closed ses1; then ok "it stays closed without an agent"; else bad "without an agent it runs $(program_of ses1)"; fi
+  configure ses2
+  agent || return
+  if wait_for 2 has_no_program ses1; then ok "the next agent opens it"; else bad "under the next agent it runs $(program_of ses1)"; fi
+  uncrowd
+  logout ses1 | on_links
+}
+
+main() {
+  require_root
+  require_bin
+  command -v bpftool >/dev/null 2>&1 || { echo "error: bpftool not found" >&2; exit 1; }
+  local ns
+  for ns in lan node wan clients; do
+    ns_add "$ns"
+    # An address of its own for every link would be a new one of the host.
+    nse "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+  done
+  nse node sysctl -qw net.ipv4.ip_forward=1
+  veth_pair lan eth0 10.1.0.2/24 node lan0 10.1.0.1/24
+  veth_pair wan eth0 10.2.0.2/24 node wan0 10.2.0.1/24
+  nse lan ip route add default via 10.1.0.1
+  nse wan ip route add default via 10.2.0.1
+  keeper
+  # shellcheck disable=SC2046 # a list
+  configure $(all)
+  agent || return
+  one
+  many
+  again
+  new_address
+  address_later
+  renamed
+  reload
+  full
+  # shellcheck disable=SC2046 # a list
+  configure $(all)
+  query reload >/dev/null
+  no_hook
+  left_closed
+}
+
+main "$@"
+summary

@@ -9,7 +9,7 @@
 //! one that appears, except through an address or a route, and those are compared.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
@@ -48,9 +48,6 @@ fn still_fits(
     filtered: &BTreeSet<u32>,
     links: Vec<Interface>,
 ) -> Result<()> {
-    let below: BTreeMap<u32, Vec<u32>> = (links.iter())
-        .map(|link| (link.index, link.below.clone()))
-        .collect();
     let addresses: BTreeMap<u32, BTreeSet<_>> = (links.iter())
         .map(|link| {
             let own = crate::local_destination::observed(std::slice::from_ref(link));
@@ -90,7 +87,7 @@ fn still_fits(
         .chain(filtered.iter().copied())
         .collect();
     ensure!(
-        !rests_on(&below, &new, &filtered) && !rests_on(&below, &filtered, &new),
+        !numbers.rests_on(&new, &filtered) && !numbers.rests_on(&filtered, &new),
         "a new interface belongs to a filtered one"
     );
 
@@ -111,23 +108,6 @@ fn still_fits(
         "the addresses of the host have changed"
     );
     Ok(())
-}
-
-/// Whether one of `upper` is on top of one of `lower`, directly or not.
-fn rests_on(below: &BTreeMap<u32, Vec<u32>>, upper: &BTreeSet<u32>, lower: &BTreeSet<u32>) -> bool {
-    let mut seen = HashSet::new();
-    let mut open: Vec<u32> = upper.iter().copied().collect();
-    while let Some(index) = open.pop() {
-        for next in below.get(&index).into_iter().flatten() {
-            if lower.contains(next) {
-                return true;
-            }
-            if seen.insert(*next) {
-                open.push(*next);
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]

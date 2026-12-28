@@ -499,10 +499,7 @@ async fn run(args: RunArgs) -> Result<()> {
         error!("guests are not filtered yet: {error:#}");
     }
     let guard = SharedGuard::new(guard.into());
-    // Without a controller the operator says which interfaces are filtered.
-    if with_controller {
-        link_watch::start(guard.clone())?;
-    }
+    link_watch::start(guard.clone())?;
 
     let mut feed = None;
     let (initial, firewall, ha_state) = if let Some(initial) = local {
@@ -1033,7 +1030,9 @@ async fn report_state(firewall: Arc<Mutex<Firewall>>, lasting: bool, store: Opti
             let mut firewall = firewall.lock().await;
             let unfiltered = firewall.unfiltered_interfaces();
             let closed = firewall.closed_ports().cloned().collect::<BTreeSet<_>>();
-            let closed = closed.difference(&unfiltered.down).cloned().collect();
+            let closed = (closed.into_iter())
+                .filter(|name| !unfiltered.down.contains(name) && !unfiltered.failed.contains(name))
+                .collect();
             (unfiltered, closed)
         };
         let mut status = status_line(&unfiltered, &closed, lasting);
@@ -1165,6 +1164,10 @@ fn status_line(unfiltered: &Unfiltered, closed: &BTreeSet<String>, lasting: bool
     if !unfiltered.down.is_empty() {
         let down = list(&unfiltered.down);
         parts.push(format!("Taken down, because it cannot be filtered: {down}"));
+    }
+    if !unfiltered.failed.is_empty() {
+        let failed = list(&unfiltered.failed);
+        parts.push(format!("Closed, because it cannot be filtered: {failed}"));
     }
     if parts.is_empty() {
         parts.push("The data plane is in place".into());
@@ -1304,14 +1307,20 @@ async fn config_attach_loop(firewall: Arc<Mutex<Firewall>>, mode: AttachMode) {
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     loop {
         ticker.tick().await;
-        let present = list_interfaces();
-        let wait = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockWait);
-        let mut fw = firewall.lock().await;
-        drop(wait);
-        let _hold = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockHold);
-        fw.reconcile_config_interfaces(&present, mode);
-        fw.attach_waiting_primaries();
-        fw.follow_vlan_tags();
+        for look in 1..=firewall::LOOKS {
+            let present = list_interfaces();
+            let wait = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockWait);
+            // Free between two looks: whoever waits for the firewall has it then.
+            let mut fw = firewall.lock().await;
+            drop(wait);
+            let _hold = firewall::timing::Span::start(firewall::timing::Phase::ReconcileLockHold);
+            let rest = fw.reconcile_config_interfaces(&present, mode);
+            if rest == firewall::Rest::None || look == firewall::LOOKS {
+                fw.attach_waiting_primaries();
+                fw.follow_vlan_tags();
+                break;
+            }
+        }
     }
 }
 

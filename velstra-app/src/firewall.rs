@@ -6,8 +6,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     os::fd::AsFd,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -59,8 +60,10 @@ mod closed;
 pub(crate) use closed::rename;
 mod recheck;
 mod segment;
-
-pub use closed::{Guard, GuestPorts, SharedGuard, lock};
+mod single_link;
+pub use closed::{Guard, GuestPorts, SharedGuard, close_new_ports, lock, prepare};
+pub use single_link::Rest;
+pub(crate) use single_link::remove_entry;
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -728,10 +731,43 @@ impl LinkPin {
     }
 }
 
+/// Drop the links of `hooks` whose device is gone or has another name now. Nobody
+/// waits for the kernel to close them: it takes the lock of all network devices for
+/// that, which others may hold for long while many devices go.
+fn retain_current<L: Send + 'static>(hooks: &mut BTreeMap<String, InterfaceLink<L>>) {
+    let stale: Vec<String> = (hooks.iter())
+        .filter(|(name, link)| !link.is_current(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for link in stale.iter().filter_map(|name| hooks.remove(name)) {
+        link.retire();
+    }
+}
+
 impl<L> Drop for InterfaceLink<L> {
     fn drop(&mut self) {
         if let Some(pin) = self.pin.take() {
             pin.release();
+        }
+    }
+}
+
+impl<L: Send + 'static> InterfaceLink<L> {
+    fn retire(mut self) {
+        static CLOSER: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+        // One that is on a device filters it until it is closed.
+        if self.holds_its_device() {
+            return;
+        }
+        let closer = CLOSER.get_or_init(|| {
+            let (sender, links) = mpsc::channel::<Box<dyn Send>>();
+            let run = move || links.into_iter().for_each(drop);
+            let thread = std::thread::Builder::new().name("hook-closer".into());
+            thread.spawn(run).ok().map(|_| sender)
+        });
+        if let (Some(closer), Some(link)) = (closer, self.link.take()) {
+            // What cannot be sent is closed here.
+            let _ = closer.send(Box::new(link));
         }
     }
 }
@@ -825,6 +861,8 @@ pub struct Unfiltered {
     pub held: BTreeSet<String>,
     /// Guests' ports that this agent or the one before took down for that.
     pub down: BTreeSet<String>,
+    /// The links of sessions that stay closed, because they could not get their rules.
+    pub failed: BTreeSet<String>,
 }
 
 impl Unfiltered {
@@ -898,6 +936,9 @@ pub struct Firewall {
     /// had it before, or that no closed hook protects, has it all the same; a
     /// guest's port is down then.
     unhooked: BTreeSet<String>,
+    /// Links that could not be opened with the gate open (see [`single_link`]).
+    /// They are tried again after all others.
+    failed_links: BTreeSet<String>,
     /// Those of both that were taken down, for the guard to keep, with the index.
     taken_down: BTreeMap<String, u32>,
     /// A device with a hook has another name since the last reconcile.
@@ -1479,6 +1520,7 @@ impl Firewall {
             unclosed: BTreeSet::new(),
             left_open: BTreeSet::new(),
             unhooked,
+            failed_links: BTreeSet::new(),
             taken_down: BTreeMap::new(),
             renamed: false,
             applied: cfg.clone(),
@@ -1655,7 +1697,12 @@ impl Firewall {
         self.with_hooks(|_| ());
         let down = lock(&self.guard).taken_down();
         let mut missing = self.missing_hooks();
-        missing.retain(|(_, name)| !down.contains(name));
+        let coming = self.coming_links();
+        let mut failed = self.single_links();
+        failed.retain(|name| self.closed_ingress.contains_key(name) && !coming.contains(name));
+        missing.retain(|(_, name)| {
+            !(down.contains(name) || coming.contains(name) || failed.contains(name))
+        });
         let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
             .filter_map(|persist| persist.link_pins().ok())
             .flatten()
@@ -1672,6 +1719,7 @@ impl Firewall {
             open: names(open).collect(),
             held: names(held).collect(),
             down,
+            failed,
         }
     }
 
@@ -1798,7 +1846,8 @@ impl Firewall {
     /// (see `ha::monitor`). An unchanged inventory writes nothing.
     pub fn refresh_host_inventory(&mut self) -> Result<()> {
         let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        // The links of sessions can wait for the poll.
+        let _ = self.reconcile_config_interfaces(&present, self.attach_mode);
         Ok(())
     }
 
@@ -1806,8 +1855,12 @@ impl Firewall {
     /// an interface may be there before the ingress hooks of others in its zone: a
     /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        for _ in 0..LOOKS {
+            let present = kernel_interfaces()?;
+            if self.reconcile_config_interfaces(&present, self.attach_mode) == Rest::None {
+                break;
+            }
+        }
         let desired = self.applied.clone();
         self.prepare_egress(&desired)?;
         self.with_hooks(|fw| {
@@ -1953,15 +2006,12 @@ impl Firewall {
 
     fn prune_stale_links(&mut self) {
         self.follow_renamed_devices();
-        self.closed_ingress
-            .retain(|name, (_, link)| link.is_current(name));
-        self.closed_egress
-            .retain(|name, link| link.is_current(name));
-        self.xdp_links.retain(|name, link| link.is_current(name));
+        closed::retain_current_ingress(&mut self.closed_ingress);
+        retain_current(&mut self.closed_egress);
+        retain_current(&mut self.xdp_links);
         self.bum_attached.retain(|name, link| link.is_current(name));
         self.es_hooks.prune();
-        self.egress_attached
-            .retain(|name, link| link.is_current(name));
+        retain_current(&mut self.egress_attached);
         self.attached
             .retain(|(name, _)| self.xdp_links.contains_key(name));
         crate::xdp_devices::lock(&self.xdp_devices)
@@ -2410,16 +2460,20 @@ impl Firewall {
     /// declared — possibly *before* the CNI created it — without relying on an
     /// `--auto-attach` prefix. `program_interfaces` defers a not-yet-present
     /// interface's maps; this loop completes the job when it appears.
-    pub fn reconcile_config_interfaces(&mut self, present: &[String], mode: AttachMode) {
+    ///
+    /// Links that only came or went are followed with the packet gate open, a few in
+    /// one call: call it again while there is [`Rest::More`].
+    pub fn reconcile_config_interfaces(&mut self, present: &[String], mode: AttachMode) -> Rest {
         let hook_counts = (
             self.xdp_links.len(),
             self.bum_attached.len(),
             self.egress_attached.len(),
         );
         let applied = self.applied.clone();
-        let hooks_unchanged = self.with_hooks(|fw| {
+        let (hooks_unchanged, only_links_changed) = self.with_hooks(|fw| {
             fw.prune_stale_links();
             fw.leave_unfit_native(mode);
+            let only_links_changed = !fw.renamed && hook_counts.1 == fw.bum_attached.len();
             let is_unchanged = hook_counts
                 == (
                     fw.xdp_links.len(),
@@ -2430,7 +2484,7 @@ impl Firewall {
             if let Err(error) = fw.close_ports_without_policy(&applied) {
                 warn!("{error:#}");
             }
-            is_unchanged
+            (is_unchanged, only_links_changed)
         });
         let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
 
@@ -2468,10 +2522,10 @@ impl Firewall {
                          keeping the last good inventory: {error:#}",
                         self.torn_inventory_polls
                     );
-                    return;
+                    return Rest::None;
                 }
                 self.block_host_refresh(&error);
-                return;
+                return Rest::None;
             }
         };
         let host_changed = prepared != self.applied_host;
@@ -2480,6 +2534,17 @@ impl Firewall {
             configuration_state != Some(CONFIG_READY) || !self.applied_intent.current;
         if recovery_required {
             log::info!("retrying configuration recovery while traffic remains blocked");
+        }
+        if only_links_changed
+            && (self.applied_intent).allows_address_refresh(configuration_state, true)
+            && let Some(followed) = self.follow_single_links(&merged, &prepared, mode)
+        {
+            let rest = followed.unwrap_or_else(|error| {
+                self.rewrite_after(&error, merged);
+                Rest::None
+            });
+            self.activate_held_links(false);
+            return rest;
         }
         let mut attachments_unchanged = hooks_unchanged && stale.is_empty();
         let mut changed = !attachments_unchanged || host_changed || recovery_required;
@@ -2519,17 +2584,10 @@ impl Firewall {
                     // snapshot and close the gate: a closed full refresh removes
                     // any partial keys before reopening traffic. It comes at once,
                     // because until then the whole node is stopped.
-                    Err(error) => {
-                        self.block_host_refresh(&error);
-                        let refreshed = prepare_host_config(&merged)
-                            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
-                        if let Err(error) = refreshed {
-                            warn!("refreshing live interface inventory failed: {error:#}");
-                        }
-                    }
+                    Err(error) => self.rewrite_after(&error, merged),
                 }
                 self.activate_held_links(false);
-                return;
+                return Rest::None;
             }
             // This also covers DHCP/secondary-address changes without a link
             // event. Quiesce once, refresh all derived permissions atomically,
@@ -2551,6 +2609,18 @@ impl Firewall {
             });
         }
         self.activate_held_links(false);
+        Rest::None
+    }
+
+    /// The maps may be half of what they should be, because of `error`: write them
+    /// all, behind the closed gate.
+    fn rewrite_after(&mut self, error: &anyhow::Error, merged: RuntimeConfig) {
+        self.block_host_refresh(error);
+        let refreshed = prepare_host_config(&merged)
+            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
+        if let Err(error) = refreshed {
+            warn!("refreshing live interface inventory failed: {error:#}");
+        }
     }
 
     /// Add `additions`, which `prepared` has over the snapshot in force, while
@@ -5808,6 +5878,9 @@ fn local_egress_addresses(
 /// seconds, the same order as the poll's own staleness; a host that keeps
 /// changing under every observation for longer than that still closes the gate.
 const MAX_TORN_INVENTORY_POLLS: u32 = 3;
+
+/// How often the interfaces are looked at in a row while there is [`Rest::More`].
+pub const LOOKS: usize = 64;
 
 /// How often the maps are written while the gate is closed, if the host keeps
 /// changing, and after what time no further try begins. The next one comes with the

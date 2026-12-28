@@ -26,7 +26,8 @@ Losing controllers has two scripts of its own, `controller-failover.sh` (also
 needs `ss`) and `controller-state.sh` (also needs `python3`). `agent-restart.sh` (`python3`,
 kernel 6.6) restarts the agent, and `agent-start.sh` (the same) starts it under
 bad conditions. `new-port.sh` (the same) measures what a new guest sends before
-its rules are in force. Each takes one to four minutes.
+its rules are in force, and `session-links.sh` (`python3`, `bpftool`, kernel 6.6) what the
+other interfaces lose while links come and go. Each takes one to four minutes.
 
 `upgrade.sh` replaces an earlier version, whose binaries it takes from
 `VELSTRA_OLD_BIN` and `VELSTRA_OLD_CTL`.

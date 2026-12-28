@@ -10,6 +10,9 @@
   probe.py heard PORT               until SIGTERM, then print for every sender when the
                                     first and the last packet that arrived was sent,
                                     and the longest time without one between them
+  probe.py stream PORT ADDRESS      send a UDP packet every ms until SIGTERM, then print
+                                    how many
+  probe.py count PORT               print `ready`, and after SIGTERM how many of them arrived
   probe.py now                      the time as `heard` prints it
   probe.py tick PORT                send whoever connects one byte every 0.1 s
   probe.py follow PORT ADDRESS      connect once and copy what comes to stdout
@@ -35,6 +38,7 @@ import time
 
 INTERVAL = 0.02
 PATIENCE = 0.5
+SO_RCVBUFFORCE = 33
 SYS_BPF = {"x86_64": 321, "aarch64": 280}
 BPF_MAP_UPDATE_ELEM = 2
 BPF_PROG_LOAD = 5
@@ -148,6 +152,36 @@ def heard(port):
         print(sender, first, last, silence)
 
 
+def stream(port, address):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    sent = 0
+    while running:
+        udp.sendto(struct.pack("d", time.monotonic()), (address, port))
+        sent += 1
+        time.sleep(0.001)
+    print(sent)
+
+
+def count(port):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, 1 << 24)
+    udp.bind(("0.0.0.0", port))
+    udp.settimeout(0.1)
+    print("ready", flush=True)
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    arrived = 0
+    while running:
+        try:
+            udp.recv(64)
+            arrived += 1
+        except TimeoutError:
+            continue
+    print(arrived)
+
+
 def names(address):
     """Be a name server that knows one address for every name."""
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -249,6 +283,10 @@ match sys.argv[1:]:
         flood(int(port), address)
     case ["heard", port]:
         heard(int(port))
+    case ["stream", port, address]:
+        stream(int(port), address)
+    case ["count", port]:
+        count(int(port))
     case ["now"]:
         print(time.monotonic())
     case ["names", address]:

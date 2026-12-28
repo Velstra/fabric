@@ -158,6 +158,15 @@ impl XdpDevices {
         self.write()
     }
 
+    /// The device with this index is gone, and another one may get it.
+    pub fn forget(&mut self, index: u32) -> Result<()> {
+        self.received.remove(&index);
+        self.beside.remove(&index);
+        self.acted_on.remove(&index);
+        crate::firewall::remove_entry(&mut self.tags_seen, &index)
+            .context("forgetting where tags were seen")
+    }
+
     /// What is known without asking the driver, or whom to ask.
     fn known_to_miss(&self, interface: u32) -> Result<bool, (String, Hook)> {
         if self.beside.contains(&interface) {
