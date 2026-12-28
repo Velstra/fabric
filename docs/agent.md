@@ -56,6 +56,24 @@ The kernel attaches no XDP program to an interface while one directly above it, 
 
 A member of a natively hooked bond gets no program of its own. The `hooks` query on the agent's query socket says for each interface how the program is attached, or why it is not.
 
+### Links of sessions that share a policy
+
+The sessions of a VPN or PPP server have a link each, and often all of them have the same policy, with the interfaces of a network or without. `source_validation` belongs to the policy. To check the links of sessions strictly and leave the other interfaces as they are, set it for each link:
+
+```toml
+[[interface]]
+name = "ppp0"
+policy = 7
+strict_source = true
+```
+
+A packet from this interface then passes only if the route back to its source leaves by this very interface, so a client cannot send with the address of another one. It makes the check of the policy stricter, never weaker. What it drops counts as `dropped_spoofed`.
+
+- This holds for IPv6 as well. If no IPv6 route leads to the link, IPv6 packets from it are dropped.
+- As with `source_validation = "strict"`, packets without a source address yet (DHCP, duplicate address detection), IPv6 link-local sources and ARP are not checked. Nothing is checked either while IP forwarding is off for that interface and address family, because the kernel does not answer the question then.
+- It is refused on an interface where tunnel packets are unwrapped, because that comes before the check: on an underlay, and without `underlay_ifaces` on every interface without a `vni` of its own, by `vni = 0` or policy 0.
+- A reload switches it on and off. A controller does not set it.
+
 ## Live updates
 
 During a full policy replacement, the agent closes the packet gate and drains existing kernel readers before changing maps. Arriving packets are dropped, not buffered. If applying a replacement fails, it attempts to restore the previous state. A failed restoration keeps the gate closed. If the interfaces or addresses of the host change meanwhile, the agent writes the rules again, up to three times, and then leaves the gate closed until it looks at the host again, which it does every 2 seconds. An interface that only appears does not count, unless the configuration names it and it belongs to a filtered one (as a VLAN, a tunnel or a member): it gets its rules with the next update. The log says how long the gate was closed. The update barrier requires Linux global membarrier support and a kernel without `nohz_full` isolation. This mechanism applies while the agent runs.

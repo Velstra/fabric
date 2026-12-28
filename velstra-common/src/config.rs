@@ -152,6 +152,19 @@ pub enum SourceValidation {
     Strict,
 }
 
+impl SourceValidation {
+    /// What applies on a port whose policy asks for `self` and whose
+    /// [`crate::PortBinding::checks`] are `checks`: the stricter of the two.
+    #[inline(always)]
+    pub const fn on_port(self, checks: u8) -> Self {
+        if checks & crate::PORT_CHECK_STRICT_SOURCE != 0 {
+            Self::Strict
+        } else {
+            self
+        }
+    }
+}
+
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self::DEFAULT
@@ -167,6 +180,16 @@ unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_can_only_make_the_source_check_of_its_policy_stricter() {
+        use SourceValidation::*;
+        for policy in [Disabled, Loose, Strict] {
+            assert_eq!(policy.on_port(0), policy);
+            assert_eq!(policy.on_port(!crate::PORT_CHECK_STRICT_SOURCE), policy);
+            assert_eq!(policy.on_port(crate::PORT_CHECK_STRICT_SOURCE), Strict);
+        }
+    }
 
     #[test]
     fn default_is_fail_open() {

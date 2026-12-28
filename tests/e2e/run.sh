@@ -17,6 +17,8 @@ source ./lib.sh
 source ./bond.sh
 source ./hook-order.sh
 source ./vlan-egress.sh
+# shellcheck source=strict-source.sh
+source ./strict-source.sh
 
 # A TCP connect attempt using bash's /dev/tcp (no `nc` dependency). Succeeds if
 # the SYN gets through and is accepted/refused; fails (times out) if dropped.
@@ -3286,6 +3288,7 @@ ALL=(
   overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth many_ports both_ways source_validation
+  strict_source
 )
 
 main() {

@@ -1049,8 +1049,9 @@ pub struct PortBinding {
     /// enforcing addresses that were never assigned would black-hole the guest
     /// rather than protect anybody from it.
     pub flags: u8,
-    /// Explicit padding, always zero: a hash map compares the whole value.
-    pub _pad: u8,
+    /// `PORT_CHECK_*`: what is asked of this port beyond its policy. Agents that
+    /// know of none wrote zero here.
+    pub checks: u8,
 }
 
 /// What the agent calls one port for as long as it exists: the value of
@@ -1101,14 +1102,23 @@ pub const PORT_ROUTER: u8 = 1 << 6;
 /// The only link-local address of this port is the one its MAC gives.
 pub const PORT_STRICT_LINK_LOCAL: u8 = 1 << 7;
 
+/// In [`PortBinding::checks`]: the route back to a source has to leave by this very
+/// port, see [`crate::SourceValidation::on_port`].
+pub const PORT_CHECK_STRICT_SOURCE: u8 = 1 << 0;
+
 impl PortBinding {
     #[inline]
     pub const fn new(mac: [u8; 6], flags: u8) -> Self {
         Self {
             mac,
             flags,
-            _pad: 0,
+            checks: 0,
         }
+    }
+
+    #[inline]
+    pub const fn with_checks(self, checks: u8) -> Self {
+        Self { checks, ..self }
     }
 
     #[inline]

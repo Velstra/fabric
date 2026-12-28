@@ -942,6 +942,10 @@ message InterfaceAssignment {
   bool router = 15;
   // The guest may use no IPv6 link-local address but the one its MAC gives.
   bool strict_link_local = 16;
+  // A packet passes only if the route back to its source leaves by this very
+  // interface, whatever the policy's source_validation is. An agent up to 0.6.0
+  // ignores it.
+  bool strict_source = 17;
 }
 
 message PortRule {

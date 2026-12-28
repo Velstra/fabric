@@ -33,13 +33,13 @@ use velstra_common::{
     Action, AliasSet, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING,
     CgnatLayout, Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet,
     FlowKey, FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS,
-    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_GUEST, PORT_POLICED, PORT_RULE_OUT_ONLY, PolicyId,
-    PortAddr4, PortAddr6, PortBinding, PortFwd, PortalClientKey, PortalGate, PortalSeenKey,
-    RateBucket, RouteEntry, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6,
-    ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue,
-    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow,
-    SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, UNDERLAYS_ARE_LISTED, parse_cidr_v4,
-    parse_cidr_v6, parse_mac, port_rule_value,
+    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_CHECK_STRICT_SOURCE, PORT_GUEST, PORT_POLICED,
+    PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd, PortalClientKey,
+    PortalGate, PortalSeenKey, RateBucket, RouteEntry, ScopedAddr, ScopedAddr6, ScopedDstPortKey,
+    ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey,
+    ServiceValue, Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid,
+    Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, UNDERLAYS_ARE_LISTED,
+    parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
 };
 use velstra_config::{
     PolicyConfig, PortIdentity, ResolvedEsPin, ResolvedEsPort, ResolvedFloodVtep,
@@ -6183,6 +6183,22 @@ fn merge_local_destinations(
     local
 }
 
+/// What `PORT_BINDINGS` says about this port, if anything. A guest's port without a
+/// binding has an entry as well, because the entry is what says that a guest is there.
+fn port_binding(port: &ResolvedInterface) -> Option<PortBinding> {
+    let (mac, enforced) =
+        (port.binding.as_ref()).map_or(([0; 6], 0), |own| (own.mac.unwrap_or([0; 6]), own.flags()));
+    let checks = if port.strict_source {
+        PORT_CHECK_STRICT_SOURCE
+    } else {
+        0
+    };
+    if port.binding.is_none() && port.guest == 0 && checks == 0 {
+        return None;
+    }
+    Some(PortBinding::new(mac, enforced | port.guest).with_checks(checks))
+}
+
 fn program_port_bindings(
     ebpf: &mut Ebpf,
     interfaces: &[ResolvedInterface],
@@ -6240,18 +6256,13 @@ fn program_port_bindings(
         v4: Vec::new(),
         v6: Vec::new(),
     };
-    let bound: Vec<(u32, u8, &PortIdentity)> = interfaces
+    let bound: Vec<(u32, PortBinding, &PortIdentity)> = interfaces
         .iter()
         .filter_map(|i| {
-            // A guest's port without a binding has an entry as well: the entry
-            // is what says that a guest is there.
-            let identity = match (&i.binding, i.guest) {
-                (Some(identity), _) => identity,
-                (None, 0) => return None,
-                (None, _) => &unbound,
-            };
+            let binding = port_binding(i)?;
+            let identity = i.binding.as_ref().unwrap_or(&unbound);
             match links.number(&i.name) {
-                Ok(idx) => Some((idx, i.guest, identity)),
+                Ok(idx) => Some((idx, binding, identity)),
                 Err(_) => {
                     warn!("port binding skipped: no interface named {}", i.name);
                     None
@@ -6302,13 +6313,9 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_BINDINGS map missing"))?,
         )?;
         drop_unlisted(&mut bindings, &keep_ports)?;
-        for (ifindex, guest, identity) in &bound {
+        for (ifindex, binding, _) in &bound {
             bindings
-                .insert(
-                    ifindex,
-                    PortBinding::new(identity.mac.unwrap_or([0; 6]), identity.flags() | guest),
-                    0,
-                )
+                .insert(ifindex, binding, 0)
                 .with_context(|| format!("binding port {ifindex}"))?;
         }
         // The handle borrows `ebpf` mutably, and the next one cannot be taken until
@@ -9475,6 +9482,7 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate,
         };
@@ -9527,6 +9535,7 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -9563,6 +9572,7 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -9727,6 +9737,7 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -9742,6 +9753,7 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -9845,9 +9857,40 @@ mod tests {
             cgnat: CgnatLayout::default(),
             binding: None,
             guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: false,
         }
+    }
+
+    #[test]
+    fn a_port_has_a_binding_for_each_thing_the_data_plane_asks_there() {
+        let plain = iface("eth0", 0);
+        assert_eq!(port_binding(&plain), None);
+        let strict = ResolvedInterface {
+            strict_source: true,
+            ..plain.clone()
+        };
+        let entry = port_binding(&strict).unwrap();
+        assert_eq!((entry.mac, entry.flags), ([0; 6], 0));
+        assert_eq!(entry.checks, PORT_CHECK_STRICT_SOURCE);
+        let guest = ResolvedInterface {
+            guest: PORT_GUEST,
+            ..plain.clone()
+        };
+        let entry = port_binding(&guest).unwrap();
+        assert_eq!((entry.flags, entry.checks), (PORT_GUEST, 0));
+        let bound = ResolvedInterface {
+            binding: Some(PortIdentity {
+                mac: Some([2, 0, 0, 0, 0, 1]),
+                v4: Vec::new(),
+                v6: Vec::new(),
+            }),
+            ..guest
+        };
+        let entry = port_binding(&bound).unwrap();
+        let flags = PORT_GUEST | velstra_common::PORT_ENFORCE_MAC;
+        assert_eq!((entry.mac, entry.flags), ([2, 0, 0, 0, 0, 1], flags));
     }
 
     #[test]

@@ -227,6 +227,7 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 guest: i.guest,
                 router: i.router,
                 strict_link_local: i.strict_link_local,
+                strict_source: i.strict_source,
             })
             .collect(),
         routes: cfg
@@ -518,6 +519,7 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 guest: i.guest,
                 router: i.router,
                 strict_link_local: i.strict_link_local,
+                strict_source: i.strict_source,
             })
             .collect(),
         routes: cfg
@@ -1081,6 +1083,7 @@ mod every_field_survives {
             guest: true,
             router: true,
             strict_link_local: true,
+            strict_source: true,
         }
     }
 
@@ -1119,9 +1122,14 @@ mod every_field_survives {
             guest,
             router,
             strict_link_local,
+            strict_source,
         } = after;
         assert!(*router, "router — the guest's advertisements are dropped");
         assert!(*strict_link_local, "strict_link_local");
+        assert!(
+            *strict_source,
+            "strict_source — a session may forge another's"
+        );
         assert!(*guest, "guest — the port is treated as a router's");
         assert_eq!(
             *esi, before.esi,

@@ -2043,6 +2043,7 @@ impl Topology {
                         .networks
                         .get(&port.vni)
                         .is_some_and(|n| n.strict_link_local),
+                    strict_source: false,
                 });
             } else if local_vnis.contains(&port.vni) {
                 // Skip a remote port whose host is absent (corrupted/partial

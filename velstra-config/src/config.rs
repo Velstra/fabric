@@ -874,6 +874,15 @@ pub struct InterfaceFile {
     /// else's, because many systems choose one at random.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_link_local: bool,
+    /// A packet from this interface passes only if the route back to its source
+    /// leaves by this very interface, whatever the policy's `source_validation` is.
+    ///
+    /// For the link of a VPN or PPP session that shares a policy with others: its
+    /// address is known only after the login, so [`Self::bind_addresses`] cannot
+    /// name it, but the route to it is there. Refused where tunnel packets are
+    /// unwrapped, because that comes before the check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_source: bool,
 }
 
 /// Stateful-firewall idle timeouts, in seconds. Zero and values over seven
@@ -1571,6 +1580,8 @@ pub struct ResolvedInterface {
     /// (`velstra_common::PORT_GUEST` and its companions), or `0` for an
     /// interface without one. See [`guest_flags`].
     pub guest: u8,
+    /// See [`InterfaceFile::strict_source`] (`PORT_BINDINGS`).
+    pub strict_source: bool,
     /// The port's send ceiling in megabits per second (`PORT_LIMITS`), or `None`
     /// for no ceiling. See [`InterfaceFile::rate_limit_mbit`].
     pub rate_limit_mbit: Option<u32>,
@@ -2524,6 +2535,7 @@ impl FileConfig {
                 cgnat: CgnatLayout::new(iface.cgnat_base_port, iface.cgnat_block_size),
                 binding: resolve_binding(iface)?,
                 guest: guest_flags(iface, policy, overlay_present),
+                strict_source: iface.strict_source,
                 rate_limit_mbit: iface.rate_limit_mbit.filter(|m| *m > 0),
                 activate: iface.activate,
             });
@@ -3192,6 +3204,7 @@ impl FileConfig {
                 port.mss = stated.mss.unwrap_or(0);
             }
         }
+        refuse_unchecked_sources(&config)?;
         config.validate_firewall_capacity()?;
         Ok(config)
     }
@@ -3231,6 +3244,28 @@ fn resolve_underlays(file: &FileConfig) -> Result<Option<BTreeSet<String>>> {
         );
     }
     Ok(Some(names))
+}
+
+/// Refuse `strict_source` on an interface where tunnel packets are unwrapped: that
+/// comes before the check, so their source would not be looked at.
+fn refuse_unchecked_sources(config: &RuntimeConfig) -> Result<()> {
+    if config.overlay.is_none() && config.srv6.is_none() {
+        return Ok(());
+    }
+    for port in config.interfaces.iter().filter(|port| port.strict_source) {
+        let is_unwrapped = match &config.underlay_ifaces {
+            Some(listed) => listed.contains(&port.name),
+            None => port.vni == 0 && port.guest & velstra_common::PORT_GUEST == 0,
+        };
+        anyhow::ensure!(
+            !is_unwrapped,
+            "interface {:?} has strict_source, but tunnel packets are unwrapped there before \
+             their source is checked. If it is an underlay, remove strict_source. If not, name \
+             the underlays in underlay_ifaces, without this one",
+            port.name
+        );
+    }
+    Ok(())
 }
 
 /// Read, parse and resolve a config file in one step.
@@ -4305,6 +4340,7 @@ mod tests {
                     cgnat: CgnatLayout::default(),
                     binding: None,
                     guest: 0,
+                    strict_source: false,
                     rate_limit_mbit: None,
                     activate: false,
                 },
@@ -4319,6 +4355,7 @@ mod tests {
                     cgnat: CgnatLayout::default(),
                     binding: None,
                     guest: 0,
+                    strict_source: false,
                     rate_limit_mbit: None,
                     activate: false,
                 },
@@ -5022,6 +5059,37 @@ mod tests {
             &UPLINKS.replacen("policy = 7", "policy = 7\nvni = 0", 1),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_strict_source_is_refused_where_tunnels_are_unwrapped() {
+        let strict = |name: &str, more: &str| {
+            let name = format!("name = \"{name}\"");
+            UPLINKS.replace(&name, &format!("{name}\nstrict_source = true\n{more}"))
+        };
+        let refused = |list: &str, rest: &str| {
+            let error = format!("{:#}", with_underlays(list, rest).unwrap_err());
+            assert!(error.contains("strict_source"), "{error}");
+        };
+        let one = r#"underlay_ifaces = ["eth0"]"#;
+        let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
+        refused("", &strict("eth0", ""));
+        refused("", &strict("eth1", "vni = 0"));
+        refused(both, &strict("eth1", ""));
+        for (list, rest) in [
+            ("", strict("eth1", "")),
+            ("", strict("eth1", "vni = 0\nguest = true")),
+            (one, strict("eth1", "vni = 0")),
+        ] {
+            let config = with_underlays(list, &rest).unwrap();
+            let of = |name| config.interfaces.iter().find(|port| port.name == name);
+            assert!(of("eth1").unwrap().strict_source);
+            assert!(!of("tap0").unwrap().strict_source);
+        }
+        // Without tunnels there is nothing to unwrap.
+        let ports = &UPLINKS[UPLINKS.find("[[policy]]").unwrap()..];
+        let plain = ports.replace("\"eth0\"", "\"eth0\"\nstrict_source = true");
+        with_underlays("", &plain).unwrap();
     }
 
     #[test]

@@ -122,8 +122,8 @@ pub use overlay::{
     overlay_src_port, plan_arp_reply, plan_irb, plan_na_reply, write_encap,
 };
 pub use packet::{
-    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_ENFORCE_MAC,
-    PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER,
+    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_BLOCKLIST, PORT_CHECK_STRICT_SOURCE,
+    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER,
     PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey,
     PortNumber, RawFraming, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6,
     ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_is_link_control,

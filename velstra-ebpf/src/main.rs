@@ -1194,6 +1194,14 @@ fn port_flags(ifindex: u32) -> u8 {
     unsafe { PORT_BINDINGS.get(&ifindex) }.map_or(0, |port| port.flags)
 }
 
+/// How the source of a packet that came in on `ifindex` is checked: as its policy
+/// says, or stricter if the port asks for it.
+#[inline(always)]
+fn source_validation(cfg: &GlobalConfig, ifindex: u32) -> SourceValidation {
+    let checks = unsafe { PORT_BINDINGS.get(&ifindex) }.map_or(0, |port| port.checks);
+    cfg.source_validation().on_port(checks)
+}
+
 /// Whether a guest is behind `ifindex`, so that what leaves it enters the guest.
 #[inline(always)]
 fn guest_port(ifindex: u32) -> bool {
@@ -4350,7 +4358,7 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
         && src_port == 67
         && dst_port == 68
         && local_dhcp_reply(ctx, ifindex, ihl_bytes);
-    let rpf = cfg.source_validation();
+    let rpf = source_validation(&cfg, ifindex);
     if rpf != SourceValidation::Disabled
         && !local_dhcp
         && source_is_spoofed(ctx, &meta, ifindex, rpf == SourceValidation::Strict)
@@ -5445,7 +5453,7 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
         .copied()
         .unwrap_or(GlobalConfig::DEFAULT);
     // Source validation, ahead of every other verdict (see the IPv4 path).
-    let rpf = cfg.source_validation();
+    let rpf = source_validation(&cfg, ifindex);
     if rpf != SourceValidation::Disabled
         && source_is_spoofed_v6(ctx, hdr, &meta, ifindex, rpf == SourceValidation::Strict)
     {

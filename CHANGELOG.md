@@ -57,6 +57,10 @@
 - `orch create-port --group`, and `security_group` in `CreatePort` and
   `POST /v1/ports`, create a port in its security group. `orch add-network`
   takes `--default-action`.
+- **`strict_source` for an `[[interface]]`**: a packet passes only if the route back
+  to its source leaves by this very interface, whatever `source_validation` its policy
+  has. For the links of VPN and PPP sessions that share a policy with others. See
+  [Links of sessions that share a policy](docs/agent.md#links-of-sessions-that-share-a-policy).
 - **`underlay_ifaces` in the agent's configuration lists the interfaces on which
   tunnel packets are unwrapped**, for a host with two uplinks. Without it these are
   the interfaces that the tunnels leave by. A host whose second uplink has a policy
