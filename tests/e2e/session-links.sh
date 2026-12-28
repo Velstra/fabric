@@ -448,6 +448,13 @@ reload() {
   query reload >/dev/null
   for name in $(all); do logout "$name"; done | on_links
   sleep 4
+  # Now none is connected.
+  query reload >/dev/null
+  if grep -q 'no interface named ses' "$LAST_LOG"; then
+    bad "the log warns of sessions that are not connected"
+  else
+    ok "a session that is not connected is no warning"
+  fi
 }
 
 # The table for the MSS has 1024 places. All but two are taken by links that are not

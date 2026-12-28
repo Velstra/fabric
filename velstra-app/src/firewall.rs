@@ -6366,6 +6366,16 @@ fn port_binding(port: &ResolvedInterface) -> Option<PortBinding> {
     Some(PortBinding::new(mac, enforced | port.guest).with_checks(checks))
 }
 
+/// How loud to say that this port does not exist. The link of a session comes and goes,
+/// and `strict_source` alone does not make it a guest's.
+fn absent_port_level(port: &ResolvedInterface) -> log::Level {
+    if port.binding.is_none() && port.guest == 0 {
+        log::Level::Debug
+    } else {
+        log::Level::Warn
+    }
+}
+
 fn program_port_bindings(
     ebpf: &mut Ebpf,
     interfaces: &[ResolvedInterface],
@@ -6431,7 +6441,8 @@ fn program_port_bindings(
             match links.number(&i.name) {
                 Ok(idx) => Some((idx, binding, identity)),
                 Err(_) => {
-                    warn!("port binding skipped: no interface named {}", i.name);
+                    let level = absent_port_level(i);
+                    log::log!(level, "port binding skipped: no interface named {}", i.name);
                     None
                 }
             }
@@ -10116,6 +10127,29 @@ mod tests {
         let entry = port_binding(&bound).unwrap();
         let flags = PORT_GUEST | velstra_common::PORT_ENFORCE_MAC;
         assert_eq!((entry.mac, entry.flags), ([2, 0, 0, 0, 0, 1], flags));
+    }
+
+    #[test]
+    fn a_session_that_is_not_connected_is_no_warning_but_a_missing_guest_is() {
+        let session = ResolvedInterface {
+            strict_source: true,
+            ..iface("ses1", 3)
+        };
+        assert_eq!(absent_port_level(&session), log::Level::Debug);
+        let guest = ResolvedInterface {
+            guest: PORT_GUEST,
+            ..session.clone()
+        };
+        assert_eq!(absent_port_level(&guest), log::Level::Warn);
+        let bound = ResolvedInterface {
+            binding: Some(PortIdentity {
+                mac: None,
+                v4: Vec::new(),
+                v6: Vec::new(),
+            }),
+            ..session
+        };
+        assert_eq!(absent_port_level(&bound), log::Level::Warn);
     }
 
     #[test]
