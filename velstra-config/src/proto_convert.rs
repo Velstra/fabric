@@ -263,6 +263,8 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 client_affinity: s.client_affinity,
             })
             .collect(),
+        underlay_ifaces: (cfg.underlay_ifaces.clone())
+            .map(|names| proto::UnderlayInterfaces { names }),
         overlay: cfg.overlay.as_ref().map(|o| proto::Overlay {
             local_vtep: o.local_vtep.clone(),
             underlay_iface: o.underlay_iface.clone(),
@@ -567,6 +569,8 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
         port_forwards: Vec::new(),
         synproxy: Vec::new(),
         flow_export: None,
+        // An empty list stays one, and is refused with the rest of the file.
+        underlay_ifaces: (cfg.underlay_ifaces.as_ref()).map(|list| list.names.clone()),
         overlay: cfg.overlay.as_ref().map(|o| OverlayCfg {
             local_vtep: o.local_vtep.clone(),
             underlay_iface: o.underlay_iface.clone(),
@@ -1001,6 +1005,19 @@ mod tests {
             b.flood_vteps[0].outer_dst_mac
         );
         assert_eq!(a.flood_vteps[0].outer_dst_mac, [0x02, 0, 0, 0, 0, 0x02]);
+    }
+
+    #[test]
+    fn no_list_of_underlays_and_an_empty_one_differ_on_the_wire() {
+        for list in [None, Some(vec![]), Some(vec!["eth0".into(), "eth1".into()])] {
+            let file = FileConfig {
+                underlay_ifaces: list.clone(),
+                ..Default::default()
+            };
+            let back = file_config_from_proto(&file_config_to_proto(&file, 0));
+            assert_eq!(back.underlay_ifaces, list);
+            assert_eq!(back.resolve().is_err(), list == Some(vec![]));
+        }
     }
 
     #[test]

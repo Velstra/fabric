@@ -9,7 +9,7 @@
 //! failed attach costs the filter — BUM duplicates on the segment — and never
 //! the firewall.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow};
 use aya::{
@@ -49,19 +49,24 @@ impl EsHooks {
     /// every apply: a controller-driven agent's attachments appear after it
     /// starts, as its tenant taps do.
     pub(super) fn sync(&mut self, ebpf: &mut Ebpf, cfg: &RuntimeConfig, persist: Option<&Persist>) {
-        let underlay = cfg
-            .overlay
-            .as_ref()
+        let underlays = (cfg.overlay.as_ref())
             .filter(|_| !cfg.es_ports.is_empty())
-            .map(|o| o.underlay_iface.as_str());
+            .map(|overlay| {
+                let only = || BTreeSet::from([overlay.underlay_iface.clone()]);
+                cfg.underlay_ifaces.clone().unwrap_or_else(only)
+            })
+            .unwrap_or_default();
         self.mark
-            .retain(|name, link| Some(name.as_str()) == underlay && link.is_current(name));
+            .retain(|name, link| underlays.contains(name) && link.is_current(name));
         self.egress.retain(|name, link| {
             cfg.es_ports.iter().any(|p| &p.iface == name) && link.is_current(name)
         });
-        if let Some(underlay) = underlay
-            && !self.mark.contains_key(underlay)
-        {
+        for underlay in &underlays {
+            // Of the list, one may appear later. The apply that follows attaches it.
+            let is_later = cfg.underlay_ifaces.is_some() && is_gone(underlay);
+            if self.mark.contains_key(underlay) || is_later {
+                continue;
+            }
             attach_into(
                 &mut self.mark,
                 ebpf,

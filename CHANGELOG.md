@@ -57,6 +57,11 @@
 - `orch create-port --group`, and `security_group` in `CreatePort` and
   `POST /v1/ports`, create a port in its security group. `orch add-network`
   takes `--default-action`.
+- **`underlay_ifaces` in the agent's configuration lists the interfaces on which
+  tunnel packets are unwrapped**, for a host with two uplinks. Without it these are
+  the interfaces that the tunnels leave by. A host whose second uplink has a policy
+  needs the list. The log names an interface on which packets of a peer are dropped.
+  See [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
 - `guest = true` on an agent's `[[interface]]`: a guest is behind it. The
   controller sets it on every port.
 - `router` on a port lets its guest send router advertisements, redirects and
@@ -111,6 +116,11 @@
   [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
 - **An underlay with a policy is on no segment** unless the configuration gives it a
   `vni`. It used to be on the one with the number of the policy.
+- **A port that only its name makes a guest's is no underlay.** Tunnel packets are not
+  unwrapped on what `--auto-attach` or `--guest-prefix` covers, such as the pods of the
+  CNI plugin without a controller.
+- **An SRv6 packet of a tenant for a SID of the host is dropped** and counted as
+  `srv6_drop_untrusted`. It used to be judged by the rules of the port.
 - **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
   a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port

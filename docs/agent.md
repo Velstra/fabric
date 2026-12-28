@@ -203,9 +203,29 @@ With persistence, a hook that a previous agent left goes on by what that agent w
 
 ### Tunnels and the ports of tenants
 
-The agent unwraps VXLAN, Geneve and SRv6 packets from the underlay only. An interface with a `vni` or with `guest = true` is the port of a tenant, and nothing that arrives there is unwrapped, whatever its outer addresses are. An underlay therefore needs an interface without either. A VLAN on the same card is one. It may have a policy: `underlay_iface` and every `out_iface` are on no segment unless you give them a `vni`. Every other interface with a policy and no `vni` is on the segment with the number of the policy. If tunnel packets can also arrive on such an interface, because the routes back differ, set `vni = 0` there. If `underlay_iface` or an `out_iface` is the port of a tenant itself, the log and the `hooks` query say so.
+The agent unwraps VXLAN, Geneve and SRv6 packets from the underlay only. An interface with a `vni` or with `guest = true` is the port of a tenant, and nothing that arrives there is unwrapped, whatever its outer addresses are. An underlay therefore needs an interface without either. A VLAN on the same card is one. It may have a policy: `underlay_iface` and every `out_iface` are on no segment unless you give them a `vni`. Every other interface with a policy and no `vni` is on the segment with the number of the policy. If `underlay_iface` or an `out_iface` is the port of a tenant itself, the log and the `hooks` query say so.
 
-Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. The second means that a guest without a `vni` cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
+If tunnel packets can arrive on more than one interface, because a host has two uplinks and the routes back differ, list all of them:
+
+```toml
+underlay_ifaces = ["wan0", "wan1"]    # at the top level, before the first table
+
+[overlay]
+local_vtep = "10.0.0.1"
+underlay_iface = "wan0"               # the tunnels leave here
+```
+
+- With the list, tunnel packets are unwrapped on these interfaces and on no other. Their policies do not matter. An `out_iface` is not on the list by itself.
+- `underlay_iface` has to be on it. An interface on it cannot have `guest = true` or a `vni` other than 0. An empty list is an error.
+- Name the interface that has the policy: the VLAN and not the card below it, the bond and not its members.
+- An interface that does not exist yet is unwrapped on once it appears. The list does not attach the agent to anything. That takes `--iface` or an `[[interface]]`.
+- A reload takes a changed list.
+
+If packets of a known peer are dropped because they arrive on an interface that counts as a tenant's, the log names the interface and the list, at most every ten minutes for each one.
+
+What `--auto-attach` or `--guest-prefix` covers is the port of a guest, although the configuration need not say so. That includes the pods of the CNI plugin without a controller. Nothing is unwrapped there, unless the interface is an `--iface`, an `underlay_iface` or an `out_iface`, or is on the list.
+
+Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. An SRv6 packet of a tenant for a SID of the host is dropped as well and counted as `srv6_drop_untrusted`. A packet for nobody is also what a guest without a `vni` sends, so it cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
 
 ### While no agent runs
 
@@ -420,7 +440,9 @@ An agent that has received such a configuration refuses one without this informa
 
 Pods are not affected, because their ports are veths.
 
-**An interface that is an underlay and the port of a tenant at once** (`underlay_iface` or `out_iface` names it, and it has a `vni` or `guest = true`) no longer unwraps tunnel packets. Put one of the two on a VLAN. The same goes for an interface that has a policy, that neither of the two names, and on which tunnel packets arrive nevertheless. Give it `vni = 0`. See [Tunnels and the ports of tenants](#tunnels-and-the-ports-of-tenants).
+**An interface that is an underlay and the port of a tenant at once** (`underlay_iface` or `out_iface` names it, and it has a `vni` or `guest = true`) no longer unwraps tunnel packets. Put one of the two on a VLAN. 
+
+**A host on which tunnel packets arrive over two interfaces** needs both in `underlay_ifaces`, if the second has a policy and neither of the two settings names it. Otherwise what arrives there is dropped, and the log says so. An older agent refuses this key, so add it with the upgrade. See [Tunnels and the ports of tenants](#tunnels-and-the-ports-of-tenants).
 
 1. Replace the controllers one after the other, first those that do not lead. After each one, wait until its `admin list` shows the nodes and a leader.
 2. When all of them are replaced, check that `admin list` shows an ID for the cluster.

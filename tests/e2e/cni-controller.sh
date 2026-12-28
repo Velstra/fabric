@@ -245,11 +245,73 @@ scenario_cni_controller() {
   agent_stop
 }
 
+# Without a controller nothing but its name says that a pod is behind an interface.
+# What it sends in a tunnel must not get into a segment all the same.
+scenario_cni_standalone() {
+  section "Kubernetes CNI — standalone, on a node with an overlay"
+  local conf veth vmac hmac
+  ns_add alone # the node
+  ns_add apod  # the pod
+  ns_add avm   # a VM on a segment
+  ns_add anode # the other node
+  veth_pair alone tap0 - avm tap0c 192.168.50.1/24
+  veth_pair alone uplink0 10.30.0.1/24 anode under0 10.30.0.2/24
+  vmac="$(nse avm cat /sys/class/net/tap0c/address)"
+  cat >"$WORKDIR/alone.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.30.0.1"
+	underlay_iface = "uplink0"
+	[[mac_route]]
+	vni = 5000
+	mac = "02:00:00:00:0b:02"
+	remote_vtep = "10.30.0.2"
+	via_mac = "$(nse anode cat /sys/class/net/under0/address)"
+	out_iface = "uplink0"
+	[[interface]]
+	name = "tap0"
+	policy = 0
+	vni = 5000
+	bind_mac = "$vmac"
+	EOF
+  agent_start alone -- --iface tap0 --iface uplink0 --auto-attach 'vel*' \
+    --config "$WORKDIR/alone.toml" || { bad "agent start"; return; }
+  conf='{"cniVersion":"1.0.0","name":"alone","type":"velstra-cni","subnet":"10.244.7.0/24"}'
+  if ! nse alone env CNI_COMMAND=ADD CNI_CONTAINERID=apod CNI_NETNS=/var/run/netns/apod \
+    CNI_IFNAME=eth0 "$CNI" <<<"$conf" >/dev/null 2>"$WORKDIR/alone.err"; then
+    bad "CNI ADD without a controller"
+    sed 's/^/    /' "$WORKDIR/alone.err" >&2
+    return
+  fi
+  veth="$(nse alone ip -o link show type veth | grep -oE 'vel[0-9a-f]+' | head -1)"
+  assert_cmd "the interface of the pod gets its hook" -- \
+    wait_for 10 grep -q "auto-attached $veth" "$LAST_LOG"
+
+  ip netns exec avm python3 -B tunnel-probe.py listen tap0c >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
+  local listener=$!
+  wait_for 5 grep -q ready "$WORKDIR/seen.err"
+  hmac="$(nse alone cat /sys/class/net/uplink0/address)"
+  nse anode python3 -B tunnel-probe.py wrap vxlan under0 "$hmac" 10.30.0.2 10.30.0.1 5000 "$vmac" node
+  hmac="$(nse alone cat "/sys/class/net/$veth/address")"
+  nse apod python3 -B tunnel-probe.py wrap vxlan eth0 "$hmac" 10.30.0.2 10.30.0.1 5000 "$vmac" pod
+  sleep 1
+  kill -TERM "$listener"
+  wait "$listener"
+  assert_cmd "a tunnel packet of the other node is unwrapped" -- grep -qw node "$WORKDIR/seen"
+  assert_fail "one of the pod is not" -- grep -qw pod "$WORKDIR/seen"
+  settle
+  assert_ge "$LAST_LOG" overlay_drop_untrusted 1 "it is counted"
+  nse alone env CNI_COMMAND=DEL CNI_CONTAINERID=apod CNI_NETNS=/var/run/netns/apod \
+    CNI_IFNAME=eth0 "$CNI" <<<"$conf" >/dev/null 2>&1
+  agent_stop
+}
+
 main() {
   require_root
   require_bin
   require_ctl_cni
   scenario_cni_controller
+  scenario_cni_standalone
   summary
 }
 

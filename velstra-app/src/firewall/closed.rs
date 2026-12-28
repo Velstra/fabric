@@ -79,7 +79,12 @@ impl GuestPorts {
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.attaches(name) || has_prefix(name, &self.reserved) || self.known.contains(name)
+        self.names(name) || self.known.contains(name)
+    }
+
+    /// Whether the operator said that interfaces with such a name are guests' ports.
+    pub(super) fn names(&self, name: &str) -> bool {
+        self.attaches(name) || has_prefix(name, &self.reserved)
     }
 
     /// The policy of a port that only [`Self::prefix`] names; `None` closes it.
@@ -131,9 +136,11 @@ fn has_prefix(name: &str, prefix: &Option<String>) -> bool {
 fn host_interfaces<'a>(cfg: &'a RuntimeConfig, primary: &'a [String]) -> HashSet<&'a str> {
     let overlay = cfg.overlay.iter().map(|o| o.underlay_iface.as_str());
     let srv6 = cfg.srv6.iter().map(|s| s.underlay_iface.as_str());
+    let listed = cfg.underlay_ifaces.iter().flatten().map(String::as_str);
     (primary.iter().map(String::as_str))
         .chain(overlay)
         .chain(srv6)
+        .chain(listed)
         .chain(["lo"])
         .collect()
 }

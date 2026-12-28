@@ -38,8 +38,8 @@ use velstra_common::{
     RateBucket, RouteEntry, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6,
     ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue,
     Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow,
-    SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac,
-    port_rule_value,
+    SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, UNDERLAYS_ARE_LISTED, parse_cidr_v4,
+    parse_cidr_v6, parse_mac, port_rule_value,
 };
 use velstra_config::{
     PolicyConfig, PortIdentity, ResolvedEsPin, ResolvedEsPort, ResolvedFloodVtep,
@@ -60,6 +60,7 @@ mod closed;
 pub(crate) use closed::rename;
 mod recheck;
 mod segment;
+mod underlay;
 
 pub use closed::{Guard, GuestPorts, SharedGuard, lock};
 
@@ -936,6 +937,7 @@ pub struct Firewall {
     /// When the agent last warned that a primary interface is still missing
     /// (see [`Self::attach_waiting_primaries`]); `None` while none is.
     missing_primary_warned: Option<std::time::Instant>,
+    refused_tunnels: underlay::Refused,
     /// The configuration as it arrived, before the advertised rules were merged
     /// into it.
     ///
@@ -1237,6 +1239,8 @@ impl Firewall {
             &mut tries,
             &egress_interfaces(cfg, ifaces, egress),
         )?;
+        let guests = lock(guard).guests().clone();
+        program_underlays(&mut ebpf, cfg, &guests, ifaces, &HashSet::new())?;
 
         // Verify every program this start loads before any of them is used, on
         // several threads: verification is most of the start's time, and the
@@ -1423,7 +1427,7 @@ impl Firewall {
             persist: persist.as_ref(),
             mode,
             configured: configured_interfaces(cfg, ifaces),
-            tunnels: cfg.tunnel_interfaces(),
+            tunnels: cfg.underlays(),
             guests: guest_interfaces(cfg),
         };
         for iface in &in_order {
@@ -1518,6 +1522,7 @@ impl Firewall {
             conntrack: None,
             torn_inventory_polls: 0,
             missing_primary_warned: None,
+            refused_tunnels: Default::default(),
             tries,
             sizing,
             state_adopted: state_dir.as_ref().is_some_and(|dir| dir.adopted),
@@ -2244,7 +2249,7 @@ impl Firewall {
             persist: self.persist.as_ref(),
             mode,
             configured: configured_interfaces(&self.applied, &self.primary),
-            tunnels: self.applied.tunnel_interfaces(),
+            tunnels: self.applied.underlays(),
             guests: guest_interfaces(&self.applied),
         }
     }
@@ -2279,6 +2284,7 @@ impl Firewall {
     fn assign_policy(&mut self, iface: &str, policy_id: PolicyId) -> Result<()> {
         let ifindex = if_nametoindex(iface)?;
         program_link_layer(&mut self.ebpf, iface, ifindex)?;
+        self.mark_underlay(iface, ifindex)?;
         let mut iface_policy: HashMap<_, u32, PolicyId> = HashMap::try_from(
             self.ebpf
                 .map_mut("IFACE_POLICY")
@@ -3167,6 +3173,7 @@ impl Firewall {
                         &egress_hooked,
                     )?;
                     self.assign_automatic(&previous)?;
+                    self.write_underlays(&previous)?;
                     self.restore_port_forward_snapshot(&forwards)?;
                     let blocks: Vec<String> = self
                         .runtime_blocks
@@ -3288,6 +3295,8 @@ impl Firewall {
             &egress_hooked,
         )?;
         self.assign_automatic(merged)?;
+        // After that, which goes by the configuration before.
+        self.write_underlays(merged)?;
         let retained = self.reapply_runtime_mappings(merged, &prepared.ipv4)?;
         recheck(merged, prepared, &self.filtered())?;
         Ok(retained)
@@ -6103,6 +6112,49 @@ where
     let stale: Vec<K> = map.keys().flatten().filter(|k| !keep.contains(k)).collect();
     for key in stale {
         map.remove(&key).context("removing a stale map entry")?;
+    }
+    Ok(())
+}
+
+/// Write on which interfaces tunnel packets are unwrapped, as far as the segments
+/// and the guests of the configuration do not say it. `others` have a hook though
+/// the configuration does not name them.
+fn program_underlays(
+    ebpf: &mut Ebpf,
+    cfg: &RuntimeConfig,
+    guests: &GuestPorts,
+    primary: &[String],
+    others: &HashSet<String>,
+) -> Result<()> {
+    let named = cfg.interfaces.iter().map(|port| &port.name);
+    let names: BTreeSet<&String> = named
+        .chain(cfg.underlay_ifaces.iter().flatten())
+        .chain(primary)
+        .chain(others)
+        .collect();
+    let mut entries = BTreeMap::new();
+    if cfg.underlay_ifaces.is_some() {
+        entries.insert(UNDERLAYS_ARE_LISTED, 1);
+    }
+    for name in names {
+        let Some(mark) = underlay::mark(name, cfg, guests, primary) else {
+            continue;
+        };
+        match if_nametoindex(name) {
+            Ok(index) => entries.insert(index, mark),
+            // It gets its mark with its hook.
+            Err(_) if is_gone(name) => continue,
+            Err(error) => return Err(error),
+        };
+    }
+    let mut map: HashMap<_, u32, u8> = HashMap::try_from(
+        ebpf.map_mut("UNDERLAYS")
+            .ok_or_else(|| anyhow!("UNDERLAYS map missing"))?,
+    )?;
+    drop_unlisted(&mut map, &entries.keys().copied().collect())?;
+    for (index, mark) in entries {
+        (map.insert(index, mark, 0))
+            .with_context(|| format!("writing whether interface {index} is an underlay"))?;
     }
     Ok(())
 }

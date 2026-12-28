@@ -48,8 +48,8 @@ const TRANSMITS: u64 = 1 << 2;
 pub struct Paths {
     /// The segment of each port that is in one.
     segments: BTreeMap<String, u32>,
-    /// Where tunnel traffic arrives. A peer is accepted on every interface, but
-    /// only these are known to have any.
+    /// Where tunnel traffic arrives. Without a list of underlays a peer is accepted
+    /// on others too, but only these are known to have any.
     tunnels: BTreeSet<String>,
     /// The segments whose frames leave through an interface in a tunnel.
     exits: BTreeMap<String, BTreeSet<u32>>,
@@ -68,13 +68,7 @@ impl Paths {
                 exits.entry(to.clone()).or_default().insert(vni);
                 exits
             });
-        let tunnels = (cfg.overlay.iter().map(|overlay| &overlay.underlay_iface))
-            .chain(cfg.srv6.iter().map(|srv6| &srv6.underlay_iface))
-            .chain(cfg.flood_vteps.iter().map(|to| &to.out_iface))
-            .chain(cfg.srv6_floods.iter().map(|to| &to.out_iface))
-            .chain(exits.keys())
-            .cloned()
-            .collect();
+        let tunnels = cfg.underlays();
         Self {
             segments: (cfg.interfaces.iter())
                 .filter(|port| port.vni != 0)

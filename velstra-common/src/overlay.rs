@@ -110,6 +110,16 @@ pub struct OverlayConfig {
     pub enabled: u8,
 }
 
+/// Value of the map `UNDERLAYS`, by interface index: tunnel packets that arrive
+/// there are unwrapped, whatever else is known about the interface.
+pub const UNDERLAY_LISTED: u8 = 1;
+/// They never are, though the interface has neither a segment nor
+/// [`crate::PORT_GUEST`]: a guest is behind it that only its name tells of.
+pub const UNDERLAY_NEVER: u8 = 2;
+/// The key, no interface has it, that is there if the configuration lists the
+/// underlays. Then nothing is unwrapped on an interface without an entry.
+pub const UNDERLAYS_ARE_LISTED: u32 = 0;
+
 impl OverlayConfig {
     /// A disabled config — no encap, no decap. The default when no `[overlay]`
     /// section is present.

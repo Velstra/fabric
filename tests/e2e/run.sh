@@ -992,6 +992,142 @@ tenant_ingress() { # vxlan|geneve|srv6
   agent_stop
 }
 
+# A host with two uplinks, each with a policy as a firewall's zones have one. The
+# tunnels leave by the first, and what comes back may arrive on either.
+scenario_overlay_underlays() {
+  local kind
+  ns_add ulh # host (VTEP)
+  ns_add ulv # the VM the tunnels lead to
+  ns_add ulu # the other node
+  ns_add ulp # a pod whose interface only its name makes a guest's
+  veth_pair ulh tap0 - ulv tap0c 192.168.100.1/24
+  veth_pair ulh uplink0 10.20.0.1/24 ulu under0 10.20.0.2/24
+  veth_pair ulh uplink1 10.21.0.1/24 ulu under1 10.21.0.2/24
+  veth_pair ulh pod-a 10.9.0.1/24 ulp pod-ac 10.9.0.2/24
+  add6 ulh uplink0 fc00:0:1::1/64
+  add6 ulu under0 fc00:0:1::2/64
+  for kind in vxlan geneve srv6; do
+    section "Tunnels over two uplinks with a policy: $kind"
+    underlays "$kind"
+  done
+}
+
+underlays() { # vxlan|geneve|srv6
+  local kind=$1 vmac us=10.20.0.1 them=10.20.0.2 counted=overlay_drop_untrusted before
+  vmac="$(nse ulv cat /sys/class/net/tap0c/address)"
+  if [ "$kind" = srv6 ]; then
+    us="fc00:0:2:1388::" them="fc00:0:1::2" counted=srv6_drop_untrusted
+    cat >"$WORKDIR/ends.toml" <<-EOF
+	[srv6]
+	local_src = "fc00:0:1::1"
+	underlay_iface = "uplink0"
+	peers = ["$them"]
+	[[srv6_local_sid]]
+	sid = "$us"
+	vni = 5000
+	behavior = "end.dt2u"
+	EOF
+  else
+    cat >"$WORKDIR/ends.toml" <<-EOF
+	[overlay]
+	local_vtep = "$us"
+	underlay_iface = "uplink0"
+	encap = "$kind"
+	[[mac_route]]
+	vni = 5000
+	mac = "02:00:00:00:0b:02"
+	remote_vtep = "$them"
+	via_mac = "02:00:00:00:0b:03"
+	out_iface = "uplink0"
+	EOF
+  fi
+  cat >>"$WORKDIR/ends.toml" <<-EOF
+	[[policy]]
+	id = 7
+	name = "wan"
+	default_action = "pass"
+	[[interface]]
+	name = "tap0"
+	policy = 0
+	vni = 5000
+	bind_mac = "$vmac"
+	[[interface]]
+	name = "uplink0"
+	policy = 7
+	[[interface]]
+	name = "uplink1"
+	policy = 7
+	[[interface]]
+	name = "uplink2"
+	policy = 7
+	EOF
+
+  underlay_list ''
+  agent_start ulh -- --iface tap0 --iface uplink0 --iface uplink1 --auto-attach 'pod-*' \
+    --config "$WORKDIR/list.toml" --query-socket "$WORKDIR/query.sock" ||
+    { bad "agent start"; return; }
+  assert_cmd "the port of the pod gets its hook" -- \
+    wait_for 10 grep -q 'auto-attached pod-a' "$LAST_LOG"
+  before="$(snapshot "$LAST_LOG")"
+  arrivals "$kind" "$them" "$us" "$vmac"
+  assert_heard "without a list, over the uplink the tunnels leave by" yes uplink0
+  assert_heard "not over the other one, which counts as a tenant's" no uplink1
+  assert_heard "and not from the pod" no pod-a
+  settle
+  assert_rose "$LAST_LOG" "$before" "$counted" 2 "both are counted"
+  assert_cmd "the log names the uplink and the list" -- \
+    wait_for 5 grep -q 'arrive on uplink1 .*underlay_ifaces' "$LAST_LOG"
+  assert_fail "and not the pod" -- grep -q 'arrive on pod-a' "$LAST_LOG"
+
+  underlay_list '"uplink0", "uplink1", "uplink2"'
+  assert_cmd "a reload takes the list" -- [ "$(query reload)" = ok ]
+  arrivals "$kind" "$them" "$us" "$vmac"
+  assert_heard "with both on the list, over the first" yes uplink0
+  assert_heard "and over the second" yes uplink1
+  assert_heard "still not from the pod" no pod-a
+  veth_pair ulh uplink2 10.22.0.1/24 ulu under2 10.22.0.2/24
+  assert_cmd "one on the list appears later" -- \
+    wait_for 10 grep -q 'attached config interface uplink2' "$LAST_LOG"
+  hear ulv tap0c
+  wrap_on ulu under2 uplink2 "$kind" "$them" "$us" "$vmac"
+  heard
+  assert_heard "over that one as well" yes uplink2
+  nse ulh ip link del uplink2
+
+  underlay_list '"uplink0"'
+  assert_cmd "a reload takes the second off" -- [ "$(query reload)" = ok ]
+  arrivals "$kind" "$them" "$us" "$vmac"
+  assert_heard "over the first as before" yes uplink0
+  assert_heard "over the second no more" no uplink1
+
+  underlay_list ''
+  sed -i '1i underlay_ifaces = []' "$WORKDIR/list.toml"
+  assert_cmd "an empty list is refused" -- \
+    sh -c 'case "$1" in *"underlay_ifaces is empty"*) ;; *) echo "$1"; false ;; esac' _ "$(query reload)"
+  arrivals "$kind" "$them" "$us" "$vmac"
+  assert_heard "and what was in force stays" yes uplink0
+  assert_heard "for both" no uplink1
+  agent_stop
+}
+
+underlay_list() { # the names as in TOML, or nothing for no list
+  { [ -z "$1" ] || echo "underlay_ifaces = [$1]"; cat "$WORKDIR/ends.toml"; } >"$WORKDIR/list.toml"
+}
+
+arrivals() { # kind src dst inner-dmac
+  hear ulv tap0c
+  wrap_on ulu under0 uplink0 "$@"
+  wrap_on ulu under1 uplink1 "$@"
+  wrap_on ulu under0 uplink0 "$@"
+  wrap_on ulp pod-ac pod-a "$@"
+  heard
+}
+
+wrap_on() { # ns dev hook kind src dst inner-dmac
+  nse "$1" python3 -B tunnel-probe.py wrap "$4" "$2" "$(nse ulh cat "/sys/class/net/$3/address")" \
+    "$5" "$6" 5000 "$7" "$3"
+}
+
 # Listen on an interface until `heard`, which leaves the names in SEEN.
 hear() { # ns dev
   ip netns exec "$1" python3 -B tunnel-probe.py listen "$2" >"$WORKDIR/seen" 2>"$WORKDIR/seen.err" &
@@ -2957,7 +3093,7 @@ answers() { # mode
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
-  overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_vlan_port overlay_vlan_bond block_without_room
+  overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
   evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers both_ways source_validation
 )

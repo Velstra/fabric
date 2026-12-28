@@ -186,6 +186,18 @@ counter() {
 # Give the periodic stats dump time to land in the log.
 settle() { sleep "${1:-2}"; }
 
+# The seconds are for a fast machine. A slow one gets three times as many: there
+# the verifier alone takes ten seconds to load the agent's programs.
+wait_for() { # seconds command...
+  local end=$((SECONDS + 3 * $1))
+  shift
+  while [ "$SECONDS" -lt "$end" ]; do
+    "$@" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
 # A counter that is still too low gets ten more seconds to reach the log.
 assert_ge() { # log name min msg
   local v i

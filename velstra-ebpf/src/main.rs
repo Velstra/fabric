@@ -4292,6 +4292,9 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
         let from_known_vtep = unsafe { VTEP_PEERS.get(&src_addr) }.is_some();
         if dst_addr != ocfg.local_vtep_ip || !from_known_vtep || tenant::is_port(ingress::ifindex())
         {
+            if dst_addr == ocfg.local_vtep_ip && from_known_vtep {
+                tenant::note_refused(ingress::ifindex());
+            }
             bump(Counter::OverlayDropUntrusted);
             return Ok(xdp_action::XDP_DROP);
         }
@@ -6469,8 +6472,7 @@ fn srv6_config() -> Srv6Config {
 /// Unknown/BUM traffic falls back to the kernel network stack.
 ///
 /// Returns `Ok(Some(action))` when it took over the packet, or `Ok(None)` to
-/// fall through (SRv6 disabled / not one of our SIDs / a non-`End.DT2U` SID / a
-/// tenant ingress port).
+/// fall through (SRv6 disabled / not one of our SIDs / a non-`End.DT2U` SID).
 #[inline(never)]
 fn try_srv6_decap(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> u32 {
     match try_srv6_decap_inner(ctx, hdr) {
@@ -6485,14 +6487,6 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
     // Cheap gate first, reading the enabled flag *through* the map pointer so the
     // 28-byte `Srv6Config` is never copied onto this (already deep) stack frame.
     if !SRV6_CONFIG.get(0).map(|c| c.is_enabled()).unwrap_or(false) {
-        return Ok(None);
-    }
-    // Only decapsulate on a non-tenant (underlay) ingress port: a tenant tap
-    // must never be able to forge a packet addressed to one of our
-    // SIDs and have its inner frame injected past tenant isolation. (Trusted-source
-    // auth against `SRV6_PEERS` — the C2 analogue of `VTEP_PEERS` — is enforced
-    // below, once the packet is confirmed to be a decap candidate.)
-    if tenant::is_port(ingress::ifindex()) {
         return Ok(None);
     }
     // The 16-byte outer IPv6 destination is already contiguous in `hdr` at offset
@@ -6545,6 +6539,12 @@ fn try_srv6_decap_inner(ctx: &XdpContext, hdr: &[u8; Ipv6Hdr::LEN]) -> Result<Op
     // SAFETY: `hdr` is a live 40-byte array; bytes 8..24 are in bounds.
     let outer_src = unsafe { &*(hdr.as_ptr().add(8) as *const [u8; 16]) };
     if unsafe { SRV6_PEERS.get(outer_src) }.is_none() {
+        bump(Counter::Srv6DropUntrusted);
+        return Ok(Some(xdp_action::XDP_DROP));
+    }
+    // Nor does a tenant's packet get in, who may have or claim that address.
+    if tenant::is_port(ingress::ifindex()) {
+        tenant::note_refused(ingress::ifindex());
         bump(Counter::Srv6DropUntrusted);
         return Ok(Some(xdp_action::XDP_DROP));
     }

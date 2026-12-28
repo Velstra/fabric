@@ -2,16 +2,43 @@
 //! addresses say. It may be a tunnel of the tenant's own, between guests that are
 //! nodes of a cluster for example. Inside a segment that is ordinary UDP.
 
-use velstra_common::{PORT_GUEST, ip_proto, is_overlay_dport};
+use aya_ebpf::{macros::map, maps::HashMap};
+use velstra_common::{
+    PORT_GUEST, UNDERLAY_LISTED, UNDERLAYS_ARE_LISTED, ip_proto, is_overlay_dport,
+};
 
 use crate::{IFACE_VNI, OVERLAY_CONFIG, port_flags};
 
-/// Whether a tenant sends what comes in on `ifindex`: the port is on a segment, or
+/// What the configuration or the name of an interface says about tunnel packets
+/// that arrive there, see [`UNDERLAY_LISTED`].
+#[map]
+static UNDERLAYS: HashMap<u32, u8> = HashMap::with_max_entries(4096, 0);
+
+/// The interfaces on which a tunnel packet of a peer was dropped as a tenant's. The
+/// agent takes them out and says so.
+#[map]
+static REFUSED_TUNNELS: HashMap<u32, u8> = HashMap::with_max_entries(256, 0);
+
+/// Whether a tenant sends what comes in on `ifindex`. With a list of underlays that
+/// is every interface that is not on it. Without one the port is on a segment, or
 /// has a guest behind it. A guest's port need not be on a segment.
 #[inline(never)]
 pub fn is_port(ifindex: u32) -> bool {
-    unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0) != 0
+    if let Some(known) = unsafe { UNDERLAYS.get(&ifindex) } {
+        return *known != UNDERLAY_LISTED;
+    }
+    unsafe { UNDERLAYS.get(&UNDERLAYS_ARE_LISTED) }.is_some()
+        || unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0) != 0
         || port_flags(ifindex) & PORT_GUEST != 0
+}
+
+/// Note that a packet which would have been unwrapped on an underlay was not on
+/// `ifindex`.
+#[inline(never)]
+pub fn note_refused(ifindex: u32) {
+    if unsafe { REFUSED_TUNNELS.get(&ifindex) }.is_none() {
+        let _ = REFUSED_TUNNELS.insert(&ifindex, &1, 0);
+    }
 }
 
 /// Whether an IPv4 packet that `velstra_forward` got is a tunnel packet of a tenant.

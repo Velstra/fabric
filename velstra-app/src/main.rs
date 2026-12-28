@@ -714,7 +714,8 @@ fn host_interfaces(args: &RunArgs, last: Option<&NodeConfig>) -> Vec<String> {
     let last = last.and_then(|config| velstra_config::runtime_from_proto(config).ok());
     let underlay = last.iter().flat_map(|config| {
         let overlay = config.overlay.iter().map(|o| o.underlay_iface.clone());
-        overlay.chain(config.srv6.iter().map(|s| s.underlay_iface.clone()))
+        (overlay.chain(config.srv6.iter().map(|s| s.underlay_iface.clone())))
+            .chain(config.underlay_ifaces.iter().flatten().cloned())
     });
     (args.iface.iter().cloned())
         .chain(args.underlay_iface.clone())
@@ -1334,6 +1335,7 @@ async fn config_attach_loop(firewall: Arc<Mutex<Firewall>>, mode: AttachMode) {
         fw.attach_waiting_primaries();
         fw.follow_vlan_tags();
         fw.follow_cards();
+        fw.tell_refused_tunnels();
     }
 }
 

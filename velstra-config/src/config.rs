@@ -1036,6 +1036,13 @@ pub struct FileConfig {
     /// C15 SYN-proxy: the TCP ports a proxy stands in front of.
     #[serde(default, rename = "synproxy")]
     pub synproxy: Vec<SynProxyPortCfg>,
+    /// The interfaces on which tunnel packets are unwrapped (VXLAN, Geneve and
+    /// SRv6). Each is an underlay whatever its policy, and no other one is.
+    /// `underlay_iface` has to be among them. Without the key, `underlay_iface`
+    /// and every `out_iface` are, and each interface that is not the port of a
+    /// tenant. Empty is an error.
+    #[serde(default)]
+    pub underlay_ifaces: Option<Vec<String>>,
     /// Phase 4 overlay endpoint for this host. Spelled `[overlay]` in TOML.
     #[serde(default)]
     pub overlay: Option<OverlayCfg>,
@@ -1845,6 +1852,8 @@ pub struct RuntimeConfig {
     pub policies: Vec<PolicyConfig>,
     /// Interface → (policy, vni) assignments (for `IFACE_POLICY` / `IFACE_VNI`).
     pub interfaces: Vec<ResolvedInterface>,
+    /// See [`FileConfig::underlay_ifaces`].
+    pub underlay_ifaces: Option<BTreeSet<String>>,
     /// Forwarding rules for the `ROUTES` trie (Phase 2). Currently global.
     pub routes: Vec<ResolvedRoute>,
     /// Load-balancer services for the `SERVICES`/`BACKENDS` maps (Phase 3).
@@ -1906,24 +1915,32 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// The interfaces that tunnel packets leave by, and so arrive on.
-    pub fn tunnel_interfaces(&self) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        if let Some(overlay) = &self.overlay {
-            names.insert(overlay.underlay_iface.clone());
-            names.extend(self.tunnels.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.mac_routes.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.irb_routes.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.flood_vteps.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.mac_aliases.iter().map(|to| to.out_iface.clone()));
+    /// The interfaces that tunnel packets are known to arrive on: those of the
+    /// list, or else those they leave by.
+    pub fn underlays(&self) -> BTreeSet<String> {
+        match &self.underlay_ifaces {
+            Some(listed) if self.overlay.is_some() || self.srv6.is_some() => listed.clone(),
+            _ => self.tunnel_exits().cloned().collect(),
         }
-        if let Some(srv6) = &self.srv6 {
-            names.insert(srv6.underlay_iface.clone());
-            names.extend(self.srv6_routes.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.srv6_floods.iter().map(|to| to.out_iface.clone()));
-            names.extend(self.srv6_irb_routes.iter().map(|to| to.out_iface.clone()));
-        }
-        names
+    }
+
+    /// The interfaces that tunnel packets leave by, some of them more than once.
+    pub fn tunnel_exits(&self) -> impl Iterator<Item = &String> {
+        let overlay = self.overlay.iter().flat_map(|overlay| {
+            std::iter::once(&overlay.underlay_iface)
+                .chain(self.tunnels.iter().map(|to| &to.out_iface))
+                .chain(self.mac_routes.iter().map(|to| &to.out_iface))
+                .chain(self.irb_routes.iter().map(|to| &to.out_iface))
+                .chain(self.flood_vteps.iter().map(|to| &to.out_iface))
+                .chain(self.mac_aliases.iter().map(|to| &to.out_iface))
+        });
+        let srv6 = self.srv6.iter().flat_map(|srv6| {
+            std::iter::once(&srv6.underlay_iface)
+                .chain(self.srv6_routes.iter().map(|to| &to.out_iface))
+                .chain(self.srv6_floods.iter().map(|to| &to.out_iface))
+                .chain(self.srv6_irb_routes.iter().map(|to| &to.out_iface))
+        });
+        overlay.chain(srv6)
     }
 
     /// Refuse configurations that cannot be represented by the shared firewall
@@ -2049,6 +2066,7 @@ impl RuntimeConfig {
                 port_rules: Vec::new(),
             }],
             interfaces: Vec::new(),
+            underlay_ifaces: None,
             routes: Vec::new(),
             services: Vec::new(),
             port_forwards: Vec::new(),
@@ -3114,6 +3132,7 @@ impl FileConfig {
             state: self.state.resolve()?,
             policies,
             interfaces,
+            underlay_ifaces: resolve_underlays(self)?,
             routes,
             services,
             port_forwards,
@@ -3163,15 +3182,53 @@ impl FileConfig {
         };
         // The default is for the ports of tenants. An underlay that has a policy is
         // on no segment, unless the file says so.
-        let underlays = config.tunnel_interfaces();
+        let listed = config.underlay_ifaces.iter().flatten();
+        let underlays: BTreeSet<String> = config.tunnel_exits().chain(listed).cloned().collect();
         for (port, stated) in config.interfaces.iter_mut().zip(&self.interfaces) {
             if stated.vni.is_none() && underlays.contains(&port.name) {
                 port.vni = 0;
+                // That limit was for a segment.
+                port.mss = stated.mss.unwrap_or(0);
             }
         }
         config.validate_firewall_capacity()?;
         Ok(config)
     }
+}
+
+/// Check the list of underlays against what the rest of the file says.
+fn resolve_underlays(file: &FileConfig) -> Result<Option<BTreeSet<String>>> {
+    let Some(names) = &file.underlay_ifaces else {
+        return Ok(None);
+    };
+    let names: BTreeSet<String> = names.iter().map(|name| name.trim().to_owned()).collect();
+    anyhow::ensure!(
+        !names.is_empty(),
+        "underlay_ifaces is empty, so no tunnel packet would be unwrapped: name the interfaces \
+         they arrive on, or leave the key out"
+    );
+    anyhow::ensure!(!names.contains(""), "underlay_ifaces has an empty name");
+    let used = (file.overlay.iter().map(|overlay| &overlay.underlay_iface))
+        .chain(file.srv6.iter().map(|srv6| &srv6.underlay_iface));
+    for name in used {
+        anyhow::ensure!(
+            names.contains(name),
+            "underlay_iface {name:?} is not in underlay_ifaces"
+        );
+    }
+    for port in (file.interfaces.iter()).filter(|port| names.contains(&port.name)) {
+        let what = match port.vni {
+            Some(vni) if vni != 0 => format!("vni = {vni}"),
+            _ if port.guest => "guest = true".to_owned(),
+            _ => continue,
+        };
+        bail!(
+            "interface {:?} is in underlay_ifaces and has {what}: what a tenant sends is never \
+             unwrapped. Remove one of the two",
+            port.name
+        );
+    }
+    Ok(Some(names))
 }
 
 /// Read, parse and resolve a config file in one step.
@@ -4917,6 +4974,72 @@ mod tests {
         assert_eq!(vnis(ports), expect(7, 7, 7), "no tunnels, no underlay");
         let stated = ports.replacen("policy = 7", "policy = 7\nvni = 5000", 1);
         assert_eq!(vnis(&format!("{overlay}{stated}")), expect(5000, 0, 7));
+    }
+
+    const UPLINKS: &str = r#"
+        [overlay]
+        local_vtep = "10.0.0.1"
+        underlay_iface = "eth0"
+        [[policy]]
+        id = 7
+        [[interface]]
+        name = "eth0"
+        policy = 7
+        [[interface]]
+        name = "eth1"
+        policy = 7
+        [[interface]]
+        name = "tap0"
+        policy = 7
+    "#;
+
+    fn with_underlays(list: &str, rest: &str) -> Result<RuntimeConfig> {
+        toml::from_str::<FileConfig>(&format!("{list}\n{rest}"))?.resolve()
+    }
+
+    #[test]
+    fn a_listed_underlay_is_on_no_segment_and_the_others_stay_as_they_are() {
+        let of = |config: &RuntimeConfig| -> Vec<_> {
+            (config.interfaces.iter().map(|port| (port.vni, port.mss))).collect()
+        };
+        let listed = with_underlays(r#"underlay_ifaces = ["eth0", "eth1"]"#, UPLINKS).unwrap();
+        assert_eq!(of(&listed), [(0, 0), (0, 0), (7, 1424)]);
+        assert_eq!(
+            listed.underlays(),
+            ["eth0", "eth1"].map(String::from).into()
+        );
+        let unlisted = with_underlays("", UPLINKS).unwrap();
+        assert_eq!(of(&unlisted), [(0, 0), (7, 1424), (7, 1424)]);
+        assert_eq!(unlisted.underlays(), ["eth0"].map(String::from).into());
+        let own = UPLINKS.replacen("policy = 7", "policy = 7\nmss = 1200", 1);
+        assert_eq!(of(&with_underlays("", &own).unwrap())[0], (0, 1200));
+        // It says nothing about whether the interface is there.
+        with_underlays(r#"underlay_ifaces = ["eth0", "later0"]"#, UPLINKS).unwrap();
+        with_underlays(
+            r#"underlay_ifaces = ["eth0"]"#,
+            &UPLINKS.replacen("policy = 7", "policy = 7\nvni = 0", 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_list_of_underlays_that_contradicts_the_rest_is_refused() {
+        let refused = |list: &str, rest: &str, names: &str| {
+            let error = format!("{:#}", with_underlays(list, rest).unwrap_err());
+            assert!(error.contains(names), "{error}");
+        };
+        refused("underlay_ifaces = []", UPLINKS, "empty");
+        refused(r#"underlay_ifaces = ["eth0", " "]"#, UPLINKS, "empty name");
+        refused(r#"underlay_ifaces = ["eth1"]"#, UPLINKS, "\"eth0\"");
+        let srv6 = "[srv6]\nlocal_src = \"fc00:0:1::1\"\nunderlay_iface = \"eth0\"";
+        refused(r#"underlay_ifaces = ["eth1"]"#, srv6, "\"eth0\"");
+        let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
+        for (stated, named) in [("vni = 7", "vni = 7"), ("guest = true", "guest = true")] {
+            let eth1 = "name = \"eth1\"";
+            let rest = UPLINKS.replace(eth1, &format!("{eth1}\n{stated}"));
+            refused(both, &rest, "\"eth1\"");
+            refused(both, &rest, named);
+        }
     }
 
     #[test]

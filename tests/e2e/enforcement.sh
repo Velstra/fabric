@@ -103,17 +103,6 @@ kinds() {
 all_kinds_answered() { ! kinds | found ' 0$'; }
 connected() { nse allowed ping -c1 -W1 192.168.101.10 >/dev/null 2>&1; }
 refused() { ! answered; }
-# The seconds are for a fast machine. A slow one gets three times as many: there
-# the verifier alone takes ten seconds to load the agent's programs.
-wait_for() { # seconds command...
-  local end=$((SECONDS + 3 * $1))
-  shift
-  while [ "$SECONDS" -lt "$end" ]; do
-    "$@" && return 0
-    sleep 0.2
-  done
-  return 1
-}
 
 # Both kinds of packets, 100 a second, while something happens.
 FROM=allowed TO=192.168.101.10 # the allowed ones

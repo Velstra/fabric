@@ -657,6 +657,15 @@ message NodeConfig {
   // removed, or its policy is empty. Without it an agent that has a
   // configuration does not give it up for an empty one.
   bool intentionally_empty = 30;
+
+  // The interfaces on which tunnel packets are unwrapped. Absent: those the
+  // tunnels leave by, and every one that is not the port of a tenant.
+  UnderlayInterfaces underlay_ifaces = 31;
+}
+
+// A message, so that an empty list differs from none. The agent refuses it.
+message UnderlayInterfaces {
+  repeated string names = 1;
 }
 
 // The point in the cluster's history a configuration was derived from. Every
