@@ -456,7 +456,8 @@ pub enum Counter {
     /// Fragmentation Needed carrying the tenant MTU. A subset of
     /// [`Counter::OverlayTooBig`], which still counts every refused frame; the
     /// difference is frames that were not answered (no DF, an ICMP error, a
-    /// group address, IP options, or over the answer rate limit).
+    /// group address, IP options, merged from several packets, or over the answer
+    /// rate limit).
     OverlayPmtuIcmp = 55,
     /// EVPN multihoming: overlay BUM traffic kept off an Ethernet Segment
     /// attachment because another PE is the designated forwarder for its VNI
@@ -486,11 +487,15 @@ pub enum Counter {
     /// device may leave a checksum for others to fill in, see
     /// [`crate::overlay::may_unwrap`].
     OverlayDropChecksum = 62,
+    /// A reject rule matched a frame that the kernel, or a sender on this host, had
+    /// merged from several packets. It was refused without an answer. Subset of
+    /// [`Counter::Rejected`].
+    RejectUnanswered = 63,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 63;
+    pub const COUNT: u32 = 64;
 
     /// The array index of this counter.
     #[inline]
@@ -559,6 +564,7 @@ impl Counter {
             60 => Counter::EgressTaggedDropped,
             61 => Counter::RedirectTooBig,
             62 => Counter::OverlayDropChecksum,
+            63 => Counter::RejectUnanswered,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -638,6 +644,7 @@ impl Counter {
             Counter::EgressTaggedDropped => "egress_tagged_dropped",
             Counter::RedirectTooBig => "redirect_too_big",
             Counter::OverlayDropChecksum => "overlay_drop_checksum",
+            Counter::RejectUnanswered => "reject_unanswered",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -1489,7 +1496,8 @@ mod tests {
             Counter::OverlayDropChecksum.label(),
             "overlay_drop_checksum"
         );
-        assert_eq!(Counter::COUNT, 63);
+        assert_eq!(Counter::RejectUnanswered.index(), 63);
+        assert_eq!(Counter::COUNT, 64);
     }
 
     #[test]

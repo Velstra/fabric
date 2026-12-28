@@ -20,6 +20,12 @@ sudo ./target/release/velstra run --iface lab0 --xdp-mode skb \
 
 The agent reports its attachment and counters. Ctrl-C detaches it. Use `--iface` more than once when forward and return traffic enter different interfaces. Enable `--egress` only when outbound policy is intended for that host.
 
+### Answers to refused packets
+
+A rule with `action = "reject"` answers a TCP segment with a reset and a UDP datagram with an ICMP message (port unreachable). The answer has the size of the packet that it answers, and only for a very small one it is up to 48 bytes longer. What follows the length in its IP header is padding.
+
+In generic XDP mode the agent can see several TCP segments or UDP datagrams that the kernel, or a sender on the same host, has merged into one. It refuses such a frame without an answer and counts it as `reject_unanswered`. TCP repeats its first segment alone, and that one gets the reset, so the connection ends a little later. A program that sends UDP only in merged batches gets no ICMP message and waits for its own timeout.
+
 ## Bonds and VLANs
 
 Name the bond with `--iface`, not its members. In native mode the kernel runs the program on the members, and the agent assigns what a member receives to its bond. It follows members that join and leave; what a member receives that joined while no agent ran is dropped until the agent runs again. A frame from a device the agent has not assigned is dropped and counted as `dropped_default`.

@@ -156,10 +156,10 @@ pub use recovery::{
     is_overlay, recovery_key, recovery_verdict,
 };
 pub use reject::{
-    ICMP_UNREACH_PREPEND, ICMP_UNREACH_TOTAL_LEN, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND,
-    ICMPV6_UNREACH_QUOTE, IcmpUnreach, Icmpv6Unreach, TcpRst, icmp, icmp_checksum,
-    icmpv6_error_allowed, icmpv6_port_unreachable_checksum, plan_icmp_unreachable,
-    plan_icmpv6_port_unreachable, plan_tcp_rst, plan_tcp_rst_v6, tcp_flags,
+    ICMP_UNREACH_FRAME, ICMP_UNREACH_PREPEND, ICMP_UNREACH_QUOTE, ICMP_UNREACH_TOTAL_LEN,
+    ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE, IcmpUnreach, Icmpv6Unreach,
+    TcpRst, icmp, icmp_checksum, icmpv6_error_allowed, icmpv6_port_unreachable_checksum,
+    plan_icmp_unreachable, plan_icmpv6_port_unreachable, plan_tcp_rst, plan_tcp_rst_v6, tcp_flags,
 };
 pub use segment::{EsMeta, EsPort, EsVerdict, MAX_ES_PEERS, es_verdict};
 pub use srv6::{

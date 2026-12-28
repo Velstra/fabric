@@ -9,8 +9,8 @@
 //! As with the rest of `velstra-common`, the part that needs care — building the
 //! response header and its checksums — is a **pure, unit-tested function**
 //! ([`plan_tcp_rst`]). The eBPF program does only the unavoidable, untestable
-//! work: swap the L2/L3/L4 addresses in place, write these computed fields, trim
-//! the packet to 54 bytes and `XDP_TX` it back out.
+//! work: swap the L2/L3/L4 addresses in place, write these computed fields and
+//! `XDP_TX` the packet back out, at the length it came in with.
 //!
 //! Non-TCP reject (UDP/ICMP) currently degrades to a drop; an ICMP
 //! destination-unreachable response is a follow-up (it requires relocating the
@@ -224,13 +224,14 @@ pub mod icmp {
 }
 
 /// Total IPv4 length of an ICMP port-unreachable response: IP(20) + ICMP(8) +
-/// the embedded offending IP header(20) + its first 8 datagram bytes = 56. The
-/// data plane grows the frame by IP(20)+ICMP(8) = 28 bytes at the head so the
-/// offending packet's own header lands exactly in the ICMP body.
+/// the quoted offending IP header(20) + its first 8 datagram bytes = 56.
 pub const ICMP_UNREACH_TOTAL_LEN: u16 = 56;
-/// Bytes the data plane prepends (grows at head) to turn the offending packet
-/// into the ICMP error: a fresh IP header (20) + the ICMP header (8).
+/// What stands before the quote: a fresh IP header (20) + the ICMP header (8).
 pub const ICMP_UNREACH_PREPEND: usize = 28;
+/// The quote: the offending packet's IP header + its first 8 datagram bytes.
+pub const ICMP_UNREACH_QUOTE: usize = 28;
+/// Whole frame of the error, Ethernet header included.
+pub const ICMP_UNREACH_FRAME: usize = 14 + ICMP_UNREACH_PREPEND + ICMP_UNREACH_QUOTE;
 
 /// The pure part of an ICMP destination-unreachable response: the repaired IPv4
 /// header checksum. The ICMP checksum covers the embedded offending packet, which

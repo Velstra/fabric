@@ -43,6 +43,7 @@ The runnable names below come from [the scenario registry](https://github.com/Ve
 | Egress, forwarding and NAT | `egress_blocklist`, `routing`, `routing_egress`, `lb` |
 | Tenant Ethernet | `overlay_arp`, `overlay_nd`, `overlay_encap`, `overlay_pmtu`, `overlay_mac_fdb`, `overlay_checksums`, `overlay_port_rules`, `overlay_tenant_ingress`, `overlay_vlan_port`, `overlay_vlan_bond`, `block_without_room`, `local_mac_learn` |
 | Interfaces that are hooked later | `late_ingress`, `running_connections` |
+| Answers to refused packets, ARP, neighbour discovery and the SYN proxy | `answers` |
 | Bonds and their VLANs | `bond` |
 | Interfaces hooked below others | `hook_order` |
 | What leaves over a VLAN | `vlan_egress` |

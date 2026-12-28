@@ -2801,13 +2801,165 @@ socket.create_connection((sys.argv[1], 9100), 5).sendall(bytes(8_000_000))' "$1"
   wait "$server"
 }
 
+# Answers are written over the frame they answer, and leave where it came in. A frame
+# may have come with a note about its checksum, which no program can take off and
+# which has to stay inside the frame.
+scenario_answers() {
+  local mode
+  for mode in skb driver; do
+    section "Answers to a frame whose checksum may be open: $mode"
+    answers "$mode"
+  done
+  section "Data that the kernel has merged, on a connection the agent does not know"
+  answer_to_merged
+}
+
+# A merged segment is refused without an answer. The sender repeats its first packet
+# alone, and that one is answered: the connection ends, and not by a timeout.
+answer_to_merged() {
+  local dir="$WORKDIR/merged" i
+  if ! have python3; then skip "python3 missing; skipping"; return; fi
+  ns_add amh
+  ns_add amc
+  veth_pair amh card0 10.30.0.1/24 amc far0 10.30.0.2/24
+  nse amh ethtool -K card0 gro on >/dev/null
+  nse amc ethtool -K far0 tx on sg on tso on gso on >/dev/null
+  mkdir -p "$dir"
+  mkfifo "$dir/in"
+  cat >"$dir/server.py" <<-'PY'
+	import socket
+	server = socket.create_server(("10.30.0.1", 4444))
+	print("ready", flush=True)
+	peer, _ = server.accept()
+	while peer.recv(65536):
+	    pass
+	PY
+  cat >"$dir/client.py" <<-'PY'
+	import socket, sys, time
+	sock = socket.create_connection(("10.30.0.1", 4444), 5)
+	print("connected", flush=True)
+	sys.stdin.readline()
+	sock.settimeout(30)
+	start = time.monotonic()
+	try:
+	    sock.sendall(bytes(60000))
+	    sock.recv(1)
+	    print("ended", flush=True)
+	except ConnectionResetError:
+	    print("reset after %d ms" % ((time.monotonic() - start) * 1000), flush=True)
+	except TimeoutError:
+	    print("timeout", flush=True)
+	PY
+  ip netns exec amh python3 "$dir/server.py" >"$dir/server" 2>&1 &
+  local server=$!
+  for i in $(seq 1 50); do grep -q ready "$dir/server" && break; sleep 0.1; done
+  ip netns exec amc python3 "$dir/client.py" <"$dir/in" >"$dir/out" 2>&1 &
+  local client=$!
+  exec 8>"$dir/in"
+  for i in $(seq 1 50); do grep -q connected "$dir/out" && break; sleep 0.1; done
+  assert_cmd "the connection is there before the agent" -- grep -q connected "$dir/out"
+  cat >"$dir/node.toml" <<-EOF
+	default_action = "pass"
+	stateful = true
+	[[port_rule]]
+	proto = "tcp"
+	port = 4444
+	action = "reject"
+	EOF
+  VELSTRA_E2E_XDP_MODE=skb agent_start amh -- --iface card0 --config "$dir/node.toml" \
+    || { bad "agent start"; exec 8>&-; return; }
+  echo >&8
+  exec 8>&-
+  wait "$client"
+  settle
+  assert_ge "$LAST_LOG" reject_unanswered 1 "its data came merged"
+  if grep -q "^reset" "$dir/out"; then
+    ok "the sender learns of it: $(tail -1 "$dir/out")"
+  else
+    bad "the sender learns of it: $(tail -1 "$dir/out")"
+  fi
+  agent_stop
+  kill "$server" 2>/dev/null || true
+}
+
+answers() { # mode
+  local dir="$WORKDIR/answers-$1" ns="ans-$1" verdict text i
+  ns_add "$ns"
+  mkdir -p "$dir"
+  mkfifo "$dir/in"
+  ip netns exec "$ns" python3 -B answer-probe.py card0 <"$dir/in" >"$dir/out" 2>"$dir/err" &
+  local probe=$!
+  exec 8>"$dir/in"
+  for i in $(seq 1 50); do grep -q ready "$dir/out" && break; sleep 0.1; done
+  grep -q ready "$dir/out" || { bad "the tap: $(tail -1 "$dir/err")"; exec 8>&-; return; }
+  nse "$ns" ip link set card0 address 02:00:00:00:00:01 up
+  nse "$ns" ip link add uplink0 type dummy
+  nse "$ns" ip addr add 10.20.0.1/24 dev uplink0
+  nse "$ns" ip link set uplink0 up
+  cat >"$dir/node.toml" <<-EOF
+	default_action = "pass"
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	underlay_mtu = 1500
+	[[tunnel]]
+	vni = 5000
+	inner_dst = "192.168.200.0/24"
+	remote_vtep = "10.20.0.2"
+	via_mac = "02:00:00:00:00:02"
+	out_iface = "uplink0"
+	[[policy]]
+	id = 7
+	name = "answers"
+	default_action = "pass"
+	stateful = true
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 4444
+	action = "reject"
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 4444
+	action = "reject"
+	[[synproxy]]
+	port = 80
+	policy = 7
+	[[interface]]
+	name = "card0"
+	policy = 7
+	vni = 5000
+	[[neighbor]]
+	vni = 5000
+	ip = "192.168.100.2"
+	mac = "02:00:00:00:0b:02"
+	[[nd_neighbor]]
+	vni = 5000
+	ip = "fd00:100::2"
+	mac = "02:00:00:00:0b:02"
+	EOF
+  VELSTRA_E2E_XDP_MODE=$1 agent_start "$ns" -- --iface card0 --config "$dir/node.toml" \
+    || { bad "agent start"; exec 8>&-; return; }
+  echo >&8
+  for i in $(seq 1 900); do grep -q done "$dir/out" && break; kill -0 "$probe" 2>/dev/null || break; sleep 0.1; done
+  grep -q done "$dir/out" || bad "the probe ends: $(tail -1 "$dir/err")"
+  while read -r verdict text; do
+    case "$verdict" in ok | bad) "$verdict" "$text" ;; skip) skip "$text" ;; esac
+  done <"$dir/out"
+  settle
+  assert_ge "$LAST_LOG" reject_unanswered 1 "the refused one is counted"
+  assert_ge "$LAST_LOG" overlay_too_big 7 "and so are those too big for the tunnel"
+  exec 8>&-
+  agent_stop
+  wait "$probe" 2>/dev/null || true
+}
+
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer both_ways source_validation
+  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers both_ways source_validation
 )
 
 main() {

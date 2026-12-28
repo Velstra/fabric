@@ -64,6 +64,7 @@ use aya_ebpf::{
     },
     programs::{RawTracePointContext, TcContext, XdpContext},
 };
+mod answer;
 mod conntrack;
 mod deferred_nat;
 mod egress_vlan;
@@ -97,27 +98,27 @@ use telemetry::{
 use velstra_common::{
     ARP_REPLY, ARP_REQUEST, Action, AliasSet, ArpEntry, ArpKey, Backend, CgnatLayout, ConfigFlags,
     Counter, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, FirewallKey, FirewallState, FloodSet,
-    FlowKey, FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_PREPEND,
-    ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT,
-    ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite, LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES,
-    MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS, MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66,
-    OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST, PORT_ENFORCE_MAC, PORT_ENFORCE_V4,
-    PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER, PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY,
-    PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4,
-    PortAddr6, PortBinding, PortFwd, PortNumber, PortalClientKey, PortalGate, PortalSeenKey,
-    RateBucket, Rewrite, RouteEntry, SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey,
-    ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey,
-    ServiceValue, SourceValidation, Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint,
-    Srv6LocalSid, Srv6SidKey, StateFacts, SynFlow, SynProxyCfg, SynProxyKey, TcpSynth,
-    TunnelEndpoint, TunnelKey, VERDICT_REASONS, Verdict, admit_egress_icmp_error,
-    admit_established_egress_reply, alias_flow, alias_index, blocklist_refuses_egress,
-    blocklist_refuses_ingress, build_encap, build_srv6_encap, check_cookie, csum_replace_u32,
-    decide, decide_egress, decode_vni, epoch_of, ethertype_is_link_control,
-    ethertype_passes_unfiltered, gate_admits_unauthenticated, hides_ip, icmp, icmp_checksum,
-    icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused, ipv6_ext_len,
-    ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, is_vlan_tag, legacy_napt_seed, lpm_key_addr,
-    make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches, napt_claim,
-    napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
+    FlowKey, FlowState, ForwardOutcome, FragmentPosition, GlobalConfig, ICMP_UNREACH_FRAME,
+    ICMP_UNREACH_PREPEND, ICMP_UNREACH_QUOTE, ICMP_UNREACH_TOTAL_LEN, ICMPV6_ERROR_QUOTE,
+    ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT, ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite,
+    LocalMac, LocalMacKey, MAC_ALIAS_ENTRIES, MAX_BLOCKLIST, MAX_FLOOD_VTEPS, MAX_RULE_LIMITS,
+    MacFdbKey, ND_NA_MSG_LEN, Nat, NdKey, Npt66, OVERLAY_OUTER_LEN, OverlayConfig, PORT_BLOCKLIST,
+    PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST, PORT_POLICED, PORT_ROUTER,
+    PORT_RULE_IN_ONLY, PORT_RULE_OUT_ONLY, PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY,
+    PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd,
+    PortNumber, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, Rewrite, RouteEntry,
+    SRV6_L2_OUTER_LEN, ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac,
+    ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, SourceValidation,
+    Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, StateFacts,
+    SynFlow, SynProxyCfg, SynProxyKey, TcpSynth, TunnelEndpoint, TunnelKey, VERDICT_REASONS,
+    Verdict, admit_egress_icmp_error, admit_established_egress_reply, alias_flow, alias_index,
+    blocklist_refuses_egress, blocklist_refuses_ingress, build_encap, build_srv6_encap,
+    check_cookie, csum_replace_u32, decide, decide_egress, decode_vni, epoch_of,
+    ethertype_is_link_control, ethertype_passes_unfiltered, gate_admits_unauthenticated, hides_ip,
+    icmp, icmp_checksum, icmp_type_probe, icmpv6_link_control, ip_proto, ipv4_options_refused,
+    ipv6_ext_len, ipv6_mss_ceiling, is_ipv6_ext, is_overlay_dport, is_vlan_tag, legacy_napt_seed,
+    lpm_key_addr, make_cookie, masquerade_commit, mss_clamp_csum_operands, napt_binding_matches,
+    napt_claim, napt_find_existing, napt_port, napt_seed, napt_slot, nat_lifetime, plan_arp_reply,
     plan_forward, plan_icmp_unreachable, plan_irb, plan_na_reply, plan_nat, plan_server_ack,
     plan_server_syn, plan_srv6_irb, plan_syn_ack, plan_tcp_rst, select_backend, session_hash,
     stateful_verdict, steers_ipv4, steers_ipv6, tcp_flags, translate_to_client,
@@ -7971,9 +7972,7 @@ fn synproxy_server(
 /// The RST's sequence/ack/flags and checksums come from the pure, unit-tested
 /// [`plan_tcp_rst`]; this only swaps the L2/L3/L4 endpoints and writes the
 /// computed fields at constant offsets through one freshly bounds-checked
-/// pointer. Trim the old segment as well: checksum-offload paths must not see
-/// the rejected SYN's options/payload behind a newly synthesized 20-byte TCP
-/// header.
+/// pointer. The frame keeps its length, see [`answer`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn reject_packet(
@@ -8024,12 +8023,8 @@ fn reject_packet(
     let eth_dst = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_DST)? };
     let eth_src = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_SRC)? };
 
-    let frame_len = ctx.data_end() - ctx.data();
-    if frame_len > 65535 {
-        return Ok(xdp_action::XDP_DROP);
-    }
-    let trim = (EthHdr::LEN + 40) as i32 - frame_len as i32;
-    if trim != 0 && unsafe { bpf_xdp_adjust_tail(ctx.ctx, trim) } != 0 {
+    if answer::is_refused_merged(ctx) {
+        bump(Counter::Rejected);
         return Ok(xdp_action::XDP_DROP);
     }
 
@@ -8076,13 +8071,11 @@ fn reject_packet(
 /// Answer a rejected **UDP** packet with an ICMP destination-unreachable /
 /// port-unreachable (type 3, code 3), reflected back out the ingress interface.
 ///
-/// The response embeds the offending packet's IP header + first 8 bytes in the
-/// ICMP body. We grow the frame by [`ICMP_UNREACH_PREPEND`] (= new IP header 20 +
-/// ICMP header 8) bytes at the head: that shifts the offending packet forward by
-/// exactly 28 bytes, so its IP header lands at offset 42 — precisely the ICMP body
-/// position — and we only have to write the fresh Ethernet + IP + ICMP headers
-/// over the first 42 bytes, never touching the embedded body. Non-UDP protocols
-/// (including ICMP, to avoid error-to-error loops) drop.
+/// The response quotes the offending packet's IP header + first 8 bytes in the
+/// ICMP body. They move from [14..42] to [42..70], and the fresh Ethernet + IP +
+/// ICMP headers take their place. A frame shorter than the response grows by these
+/// headers, and none shrinks, see [`answer`]. Non-UDP protocols (including ICMP,
+/// to avoid error-to-error loops) drop.
 #[inline(always)]
 fn reject_icmp_unreachable(
     ctx: &XdpContext,
@@ -8095,29 +8088,32 @@ fn reject_icmp_unreachable(
         return Ok(xdp_action::XDP_DROP);
     }
 
-    // The original MACs, read before we grow/overwrite the head.
+    // The original MACs, read before we overwrite them.
     let eth_dst = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_DST)? };
     let eth_src = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_SRC)? };
     let plan = plan_icmp_unreachable(src_addr, dst_addr);
     let (new_src, new_dst) = (dst_addr, src_addr);
 
-    // Grow the head by IP(20)+ICMP(8). Negative delta adds headroom; a non-zero
-    // return means the kernel refused (no headroom) — drop rather than send junk.
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ICMP_UNREACH_PREPEND as i32)) } != 0 {
+    if answer::is_refused_merged(ctx) {
+        bump(Counter::Rejected);
+        return Ok(xdp_action::XDP_DROP);
+    }
+    let quote = unsafe { *ptr_at::<[u8; ICMP_UNREACH_QUOTE]>(ctx, O_IP)? };
+    if answer::fits(ctx, ICMP_UNREACH_FRAME, ICMP_UNREACH_PREPEND).is_err() {
         bump(Counter::Malformed);
         return Ok(xdp_action::XDP_DROP);
     }
 
-    // Full response: eth(14) + IP(20) + ICMP(8) + embedded(28) = 70 bytes. One
+    // Full response: eth(14) + IP(20) + ICMP(8) + quote(28) = 70 bytes. One
     // bounds check, then every write is at a constant offset through `data`.
     let data = ctx.data();
     let data_end = ctx.data_end();
-    if data + O_L4 + 36 > data_end {
+    if data + ICMP_UNREACH_FRAME > data_end {
         return Ok(xdp_action::XDP_DROP);
     }
-    // SAFETY: the check proves all 70 bytes from `data` are in-bounds; the writes
-    // below stop at offset 42 and never disturb the embedded body at [42..70].
+    // SAFETY: the check proves all 70 bytes from `data` are in-bounds.
     unsafe {
+        *((data + O_IP + ICMP_UNREACH_PREPEND) as *mut [u8; ICMP_UNREACH_QUOTE]) = quote;
         // Ethernet [0..14]: swap the original MACs; IPv4 ethertype.
         *((data + O_ETH_DST) as *mut [u8; 6]) = eth_src;
         *((data + O_ETH_SRC) as *mut [u8; 6]) = eth_dst;
