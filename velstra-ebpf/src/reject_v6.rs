@@ -1,13 +1,14 @@
 //! Plain IPv6 reject: a TCP RST, or an ICMPv6 port-unreachable for UDP.
 //! Extension-header/fragment rejects remain unsupported; never reinterpret
-//! their payload at fixed L4 offsets or answer them.
+//! their payload at fixed L4 offsets or answer them. The caller has counted the
+//! packet as refused already.
 use aya_ebpf::{bindings::xdp_action, helpers::bpf_csum_diff, programs::XdpContext};
 use velstra_common::{
-    Counter, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE,
-    icmpv6_error_allowed, ip_proto, plan_tcp_rst_v6, tcp_flags,
+    ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE, icmpv6_error_allowed,
+    ip_proto, plan_tcp_rst_v6, tcp_flags,
 };
 
-use super::{answer, bump, ptr_at};
+use super::{answer, ptr_at};
 
 #[inline(never)]
 pub(super) fn tcp(ctx: &XdpContext, off: usize) -> u32 {
@@ -84,7 +85,6 @@ fn try_tcp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
         *((data + 14) as *mut [u8; 40]) = reply_ip;
         *((data + 54) as *mut [u8; 20]) = reply_tcp;
     }
-    bump(Counter::Rejected);
     Ok(xdp_action::XDP_TX)
 }
 
@@ -189,6 +189,5 @@ fn try_udp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
     unsafe {
         *((data + 56) as *mut [u8; 2]) = checksum;
     }
-    bump(Counter::Rejected);
     Ok(xdp_action::XDP_TX)
 }

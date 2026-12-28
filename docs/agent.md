@@ -24,7 +24,9 @@ The agent reports its attachment and counters. Ctrl-C detaches it. Use `--iface`
 
 A rule with `action = "reject"` answers a TCP segment with a reset and a UDP datagram with an ICMP message (port unreachable). The answer has the size of the packet that it answers, and only for a very small one it is up to 48 bytes longer. What follows the length in its IP header is padding.
 
-In generic XDP mode the agent can see several TCP segments or UDP datagrams that the kernel, or a sender on the same host, has merged into one. It refuses such a frame without an answer and counts it as `reject_unanswered`. TCP repeats its first segment alone, and that one gets the reset, so the connection ends a little later. A program that sends UDP only in merged batches gets no ICMP message and waits for its own timeout.
+In generic XDP mode the agent can see several TCP segments or UDP datagrams that the kernel, or a sender on the same host, has merged into one. If the merged frame is larger than the MTU of the interface, the agent refuses it without an answer and counts it as `reject_unanswered` as well as `rejected`. TCP repeats its first segment alone, and that one gets the reset, so the connection ends a little later. A program that sends UDP only in such batches gets no ICMP message and waits for its own timeout. A merged frame that fits the MTU, for example on an interface with jumbo frames, gets one answer. For merged UDP datagrams that answer may not arrive.
+
+In generic mode a packet can also arrive with a TCP or UDP checksum that is not filled in yet, for example from a virtual machine or a pod on the same host. The agent cannot see that, and the kernel or a card fills the checksum in later, on the answer. A TCP reset then arrives with a wrong checksum if it was forwarded on its way back and left by a card for which the kernel computes checksums. An ICMP message, also the one that a packet is [too big for the tunnel](overlay.md#path-mtu), can have two bytes changed. The sender ignores such an answer and waits for its timeout.
 
 ## Bonds and VLANs
 

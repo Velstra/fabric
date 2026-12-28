@@ -105,11 +105,14 @@
   cut its TCP reset and its ICMPv6 message short. In generic XDP mode the checksum
   of a packet can still be open, and a virtual network card then has to find its
   place inside the frame. The ICMP message over IPv4 no longer gets longer than the
-  packet, so it fits the MTU as well. Frames that the kernel has merged are refused
-  without an answer and counted as `reject_unanswered`. See
+  packet, so it fits the MTU as well. Frames that the kernel has merged and that are
+  larger than the MTU are refused without an answer and counted as
+  `reject_unanswered`. See
   [Answers to refused packets](docs/agent.md#answers-to-refused-packets). The same
   holds for the message that a packet is [too big for the
   tunnel](docs/overlay.md#path-mtu).
+- **A refused IPv6 packet counts once.** `rejected` went up by two for each one that
+  got an answer.
 - **Guests can run VXLAN or Geneve tunnels of their own** inside their segment, on
   the UDP port that the host's tunnels use as well. The agent takes tunnel packets
   from the underlay only. An interface with a `vni` or `guest = true` is none, see

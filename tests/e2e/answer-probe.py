@@ -24,7 +24,7 @@ TUNSETOFFLOAD = 0x400454D0
 IFF_TAP, IFF_NO_PI, IFF_VNET_HDR = 0x2, 0x1000, 0x4000
 TUN_F_CSUM, TUN_F_TSO4 = 1, 2
 HEADER = struct.Struct("=BBHHHH")
-NEEDS_CSUM, GSO_TCPV4 = 1, 1
+NEEDS_CSUM, GSO_TCPV4, GSO_TCPV6, GSO_UDP = 1, 1, 4, 5
 OWN, GATEWAY = bytes.fromhex("020000000a01"), bytes.fromhex("020000000b02")
 S4, D4 = "192.168.100.1", "192.168.100.2"
 FAR = "192.168.200.2"  # behind a tunnel, for which 1450 bytes are the most
@@ -108,6 +108,15 @@ CASES = [
 ]
 
 
+# name, frame with this data, protocol of an answer, note, how it is merged, length of its headers
+MERGED = [
+    ("a segment", lambda data: ip(TCP, syn(REFUSED, data=data), 4), TCP, "34:16", GSO_TCPV4, 54),
+    ("a segment over IPv6", lambda data: ip(TCP, syn(REFUSED, data=data), 6), TCP, "54:16", GSO_TCPV6, 74),
+    ("a datagram", lambda data: ip(UDP, udp(data), 4), ICMP, "34:6", GSO_UDP, 42),
+    ("a datagram over IPv6", lambda data: ip(UDP, udp(data), 6), ICMP6, "54:6", GSO_UDP, 62),
+]
+
+
 def answer(card, kind, sent):
     """The next frame for us from the address that `sent` was for."""
     end = time.monotonic() + 1.5
@@ -156,16 +165,16 @@ def judge(sent, header, frame, kind):
     return wrong
 
 
-def send(card, frame, note, segment=0):
+def send(card, frame, note, merged=(0, 0, 0)):
     start, offset = (int(number) for number in note.split(":")) if note else (0, 0)
-    kind = GSO_TCPV4 if segment else 0
-    os.write(card, HEADER.pack(NEEDS_CSUM if note else 0, kind, 54 if segment else 0, segment, start, offset) + frame)
+    os.write(card, HEADER.pack(NEEDS_CSUM if note else 0, *merged, start, offset) + frame)
 
 
 def main():
     card = tap(sys.argv[1])
     print("ready", flush=True)
     sys.stdin.readline()
+    refused = 0
     for name, frame, kind, notes in CASES:
         for note in notes:
             text = "%s, %s" % (name, "checksum open at " + note if note else "checksums finished")
@@ -176,16 +185,28 @@ def main():
                     raise
                 print("skip", text, "the kernel does not take it")
                 continue
+            refused += name.startswith("a refused")
             got = answer(card, kind, frame)
             wrong = judge(frame, *got, kind) if got else ["no answer"]
             print("bad" if wrong else "ok", text + (": " + ", ".join(wrong) if wrong else ""), flush=True)
-    for name, merged, kind in (
-        ("a refused segment", ip(TCP, syn(REFUSED, data=DATA * 8), 4), TCP),
-        ("a segment too big for the tunnel", far(TCP, syn(9, data=DATA * 8)), ICMP),
-    ):
-        send(card, merged, "34:16", 1448)
-        got = answer(card, kind, merged)
-        print("bad" if got else "ok", name + " that is merged from three gets no answer", flush=True)
+    for name, build, kind, note, how, headers in MERGED:
+        frame = build(DATA * 8)
+        send(card, frame, note, (how, headers, 1400))
+        got = answer(card, kind, frame)
+        print("bad" if got else "ok", name, "that is refused and merged from three gets no answer", flush=True)
+        # Merged as well, but no longer than one full packet: nobody can tell.
+        frame = build(DATA)
+        send(card, frame, note, (how, headers, 100))
+        got = answer(card, kind, frame)
+        wrong = judge(frame, *got, kind) if got else ["no answer"]
+        text = "%s that is refused and merged from five small ones" % name
+        print("bad" if wrong else "ok", text + (": " + ", ".join(wrong) if wrong else ""), flush=True)
+    # Too big for the tunnel, which counts them elsewhere.
+    frame = far(TCP, syn(9, data=DATA * 8))
+    send(card, frame, "34:16", (GSO_TCPV4, 54, 1448))
+    text = "a segment too big for the tunnel that is merged from three gets no answer"
+    print("bad" if answer(card, ICMP, frame) else "ok", text, flush=True)
+    print("refused", refused + 2 * len(MERGED), flush=True)
     print("done", flush=True)
     sys.stdin.readline()
 

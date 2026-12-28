@@ -3019,7 +3019,7 @@ answer_to_merged() {
 }
 
 answers() { # mode
-  local dir="$WORKDIR/answers-$1" ns="ans-$1" verdict text i
+  local dir="$WORKDIR/answers-$1" ns="ans-$1" verdict text refused=none i
   ns_add "$ns"
   mkdir -p "$dir"
   mkfifo "$dir/in"
@@ -3079,11 +3079,14 @@ answers() { # mode
   for i in $(seq 1 900); do grep -q done "$dir/out" && break; kill -0 "$probe" 2>/dev/null || break; sleep 0.1; done
   grep -q done "$dir/out" || bad "the probe ends: $(tail -1 "$dir/err")"
   while read -r verdict text; do
-    case "$verdict" in ok | bad) "$verdict" "$text" ;; skip) skip "$text" ;; esac
+    case "$verdict" in ok | bad) "$verdict" "$text" ;; skip) skip "$text" ;; refused) refused="$text" ;; esac
   done <"$dir/out"
   settle
-  assert_ge "$LAST_LOG" reject_unanswered 1 "the refused one is counted"
-  assert_ge "$LAST_LOG" overlay_too_big 7 "and so are those too big for the tunnel"
+  assert_ge "$LAST_LOG" overlay_too_big 7 "those too big for the tunnel are counted"
+  assert_cmd "each of the four refused ones without an answer is counted" -- \
+    test "$(counter "$LAST_LOG" reject_unanswered)" = 4
+  assert_cmd "all $refused refused packets are counted, got $(counter "$LAST_LOG" rejected)" -- \
+    test "$(counter "$LAST_LOG" rejected)" = "$refused"
   exec 8>&-
   agent_stop
   wait "$probe" 2>/dev/null || true
