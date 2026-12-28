@@ -325,7 +325,8 @@ pub enum Counter {
     /// decapsulated and its inner Ethernet frame bridged into a tenant — the SRv6
     /// analogue of `OverlayDropUntrusted`. A non-zero count is a forged/misrouted
     /// underlay packet aimed at one of our service SIDs, or a peer whose source is
-    /// missing from the trusted set.
+    /// missing from the trusted set. Also counts what a tenant sends to a SID, of this
+    /// host or of another node.
     Srv6DropUntrusted = 32,
     /// **Routed** onto the overlay by a B7 symmetric-IRB entry instead of bridged:
     /// the frame was addressed to the tenant's anycast gateway MAC, its inner

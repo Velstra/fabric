@@ -5,7 +5,8 @@
     tunnel-probe.py listen DEV                     prints the names that arrive until SIGTERM
     tunnel-probe.py wrap KIND DEV DMAC SRC DST VNI INNER_DMAC NAME
                                                    for `overlay_tenant_ingress`: a frame in a
-                                                   tunnel of KIND vxlan, geneve or srv6
+                                                   tunnel of KIND vxlan, geneve or srv6,
+                                                   or UDP over IPv6 for KIND plain6
 """
 import re
 import signal
@@ -68,6 +69,8 @@ def wrapped(kind, dmac, src, dst, vni, inner_dmac, name):
     inner += b"\x08\x00" + ipv4(udp(mark))
     if kind == "srv6":
         return outer + b"\x86\xdd" + ipv6(src, dst, 143, inner)
+    if kind == "plain6":  # no tunnel at all
+        return outer + b"\x86\xdd" + ipv6(src, dst, 17, udp(mark))
     first, dport = (0x08000000, 4789) if kind == "vxlan" else (0x6558, 6081)
     body = udp(struct.pack("!II", first, int(vni) << 8) + inner, 40000, dport)
     return outer + b"\x08\x00" + ipv4(body, src, dst)

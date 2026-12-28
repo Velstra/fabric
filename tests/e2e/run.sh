@@ -868,6 +868,48 @@ scenario_overlay_tenant_ingress() {
   done
 }
 
+# The host routes IPv6 for these ports, and another node trusts its peers.
+tenant_srv6_leaves() { # MAC behind tap0
+  local vmac=$1 before name hmac
+  nse tih sysctl -qw net.ipv6.conf.all.forwarding=1
+  nse tih ip -6 neigh replace fc00:0:1::66 lladdr "$(nse tiu cat /sys/class/net/under0/address)" dev uplink0
+  before="$(snapshot "$LAST_LOG")"
+  hear tiu under0
+  for name in seg0:tis plain0:tip; do
+    hmac="$(nse tih cat "/sys/class/net/${name%:*}/address")"
+    nse "${name#*:}" python3 -B tunnel-probe.py wrap srv6 "${name%:*}c" "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" "${name%:*}"
+    # What is no tunnel is routed as ever.
+    nse "${name#*:}" python3 -B tunnel-probe.py wrap plain6 "${name%:*}c" "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" "udp-${name%:*}"
+  done
+  heard
+  assert_heard "from a port on a segment none is routed to a SID of another node" no seg0
+  assert_heard "from a guest without one neither" no plain0
+  assert_heard "other IPv6 of the first is routed" yes udp-seg0
+  assert_heard "and of the second" yes udp-plain0
+  settle
+  assert_rose "$LAST_LOG" "$before" srv6_drop_untrusted 2 "both are counted"
+
+  # A tenant can use the MAC address of the host's end, which is learned then.
+  hmac="$(nse tih cat /sys/class/net/seg0/address)"
+  nse tis ip link set seg0c address "$hmac"
+  nse tis ip neigh replace 192.168.100.1 lladdr "$vmac" dev seg0c # only IPv4 is learned
+  nse tis ping -c2 -i 0.2 -W1 192.168.100.1 >/dev/null 2>&1
+  hear tiu under0
+  nse tis python3 -B tunnel-probe.py wrap srv6 seg0c "$hmac" fc00:0:1::2 fc00:0:1::66 0 "$vmac" learned
+  heard
+  assert_heard "not with an address that it had learned either" no learned
+
+  # The kernel's bridge takes IPv6 from one port of a segment to another.
+  nse tih ip link add tibr type bridge
+  nse tih ip link set tap0 master tibr
+  nse tih ip link set seg0 master tibr
+  nse tih ip link set tibr up
+  hear tiv tap0c
+  nse tis python3 -B tunnel-probe.py wrap srv6 seg0c "$vmac" fd00:100::3 fd00:100::1 0 "$vmac" own-local
+  heard
+  assert_heard "a tunnel between two guests on this host works" yes own-local
+}
+
 tenant_ingress() { # vxlan|geneve|srv6
   local kind=$1 vmac umac hmac peer_mac="02:00:00:00:0b:02" ns dev name before us=10.20.0.1 them=10.20.0.2
   vmac="$(nse tiv cat /sys/class/net/tap0c/address)"
@@ -949,6 +991,7 @@ tenant_ingress() { # vxlan|geneve|srv6
   settle
   if [ "$kind" = srv6 ]; then
     assert_ge "$LAST_LOG" srv6_decap 1 "one was unwrapped"
+    tenant_srv6_leaves "$vmac"
     agent_stop
     return
   fi

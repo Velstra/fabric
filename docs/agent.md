@@ -235,7 +235,9 @@ If packets of a known peer are dropped because they arrive on an interface that 
 
 What `--auto-attach` or `--guest-prefix` covers is the port of a guest, although the configuration need not say so. That includes the pods of the CNI plugin without a controller. Nothing is unwrapped there, unless the interface is an `--iface`, an `underlay_iface` or an `out_iface`, or is on the list.
 
-Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. An SRv6 packet of a tenant for a SID of the host is dropped as well and counted as `srv6_drop_untrusted`. A packet for nobody is also what a guest without a `vni` sends, so it cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
+Guests can run tunnels of their own inside their segment, as the nodes of a Kubernetes cluster do, on the UDP port of the host's tunnels as well. To the agent that is ordinary UDP: the rules of the port apply, and between hosts it travels in the host's tunnel. On that UDP port, a packet for the host's own `local_vtep` and one for nobody in the segment are dropped and counted as `overlay_drop_untrusted`. A packet for nobody is also what a guest without a `vni` sends, so it cannot use this UDP port on a host with an overlay. Give the guest's tunnel another one.
+
+On a host with an `[srv6]` section the same holds for Ethernet in IPv6 (next header 143). Such a packet of a guest goes on only to the MAC address of a port of its segment on this host, one with a `bind_mac` or from the controller. For a SID of the host, for another node or from a guest without a `vni` it is dropped and counted as `srv6_drop_untrusted`. Guests on different hosts cannot use SRv6 of their own between them.
 
 ### While no agent runs
 

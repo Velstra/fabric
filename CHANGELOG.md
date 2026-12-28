@@ -127,8 +127,9 @@
 - **A port that only its name makes a guest's is no underlay.** Tunnel packets are not
   unwrapped on what `--auto-attach` or `--guest-prefix` covers, such as the pods of the
   CNI plugin without a controller.
-- **An SRv6 packet of a tenant for a SID of the host is dropped** and counted as
-  `srv6_drop_untrusted`. It used to be judged by the rules of the port.
+- **An SRv6 packet of a tenant for a SID is dropped** and counted as
+  `srv6_drop_untrusted`, on a host with an `[srv6]` section. It used to be judged by
+  the rules of the port. Between two ports of a segment on one host it still passes.
 - **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
   a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port

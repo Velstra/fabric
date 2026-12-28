@@ -4,10 +4,10 @@
 
 use aya_ebpf::{macros::map, maps::HashMap};
 use velstra_common::{
-    PORT_GUEST, UNDERLAY_LISTED, UNDERLAYS_ARE_LISTED, ip_proto, is_overlay_dport,
+    LocalMacKey, PORT_GUEST, UNDERLAY_LISTED, UNDERLAYS_ARE_LISTED, ip_proto, is_overlay_dport,
 };
 
-use crate::{IFACE_VNI, OVERLAY_CONFIG, port_flags};
+use crate::{IFACE_VNI, LOCAL_PORTS, OVERLAY_CONFIG, SRV6_CONFIG, port_flags};
 
 /// What the configuration or the name of an interface says about tunnel packets
 /// that arrive there, see [`UNDERLAY_LISTED`].
@@ -54,4 +54,26 @@ pub fn is_own_tunnel(proto: u8, dst_port: u16) -> bool {
         && OVERLAY_CONFIG
             .get(0)
             .is_some_and(|overlay| is_overlay_dport(overlay, dst_port))
+}
+
+/// Whether an SRv6 packet that came in on `ifindex` for the MAC address `to` is a
+/// tenant's and for no bound port of its segment. As with [`is_own_tunnel`] the host
+/// could route it to another node. The kernel's bridge takes the others where they
+/// belong. An address that was learned, here or on another node, does not count: it
+/// may be the host's own, which a tenant has used as its source.
+///
+/// `to` has the address in its low six bytes, in the order of the frame. It comes by
+/// value, because this has a frame of its own.
+#[inline(never)]
+pub fn srv6_leaves(ifindex: u32, to: u64) -> bool {
+    if !SRV6_CONFIG.get(0).is_some_and(|srv6| srv6.is_enabled()) || !is_port(ifindex) {
+        return false;
+    }
+    let vni = unsafe { IFACE_VNI.get(&ifindex) }.copied().unwrap_or(0);
+    if vni == 0 {
+        return true;
+    }
+    let to = to.to_le_bytes();
+    let mac = [to[0], to[1], to[2], to[3], to[4], to[5]];
+    unsafe { LOCAL_PORTS.get(&LocalMacKey::new(vni, mac)) }.is_none()
 }

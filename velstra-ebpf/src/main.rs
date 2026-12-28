@@ -5353,6 +5353,16 @@ fn try_velstra_v6(ctx: &XdpContext) -> Result<u32, ()> {
     let payload_len = u16::from_be_bytes([hdr[4], hdr[5]]);
     let next_hdr = hdr[6];
 
+    // Only this header is unwrapped, here and on another node.
+    if next_hdr == velstra_common::srv6::IPPROTO_ETHERNET {
+        let to = unsafe { *ptr_at::<[u8; 6]>(ctx, O_ETH_DST)? };
+        let to = u64::from_le_bytes([to[0], to[1], to[2], to[3], to[4], to[5], 0, 0]);
+        if tenant::srv6_leaves(ingress::ifindex(), to) {
+            bump(Counter::Srv6DropUntrusted);
+            return Ok(xdp_action::XDP_DROP);
+        }
+    }
+
     // B3: on a tenant port, a Neighbor Solicitation for a known address is
     // answered locally (ND suppression). A miss / non-NS falls through to the
     // firewall below, so ICMPv6 is still filtered and policed as before.
