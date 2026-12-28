@@ -108,19 +108,27 @@ refused() { ! answered; }
 FROM=allowed TO=192.168.101.10 # the allowed ones
 hold() { # what seconds command...
   local what=$1 seconds=$2 refused_pid probe_pid allowed_pid passed sent got last after
+  local pauses_pid lines_pid
   shift 2
   ip netns exec refused ping -i 0.01 192.168.100.1 >"$WORKDIR/refused.txt" 2>&1 &
   refused_pid=$!
   ip netns exec refused python3 ./probe.py ask 7000 192.168.100.1 "$BEHIND" >"$WORKDIR/probe.txt" &
   probe_pid=$!
-  ip netns exec "$FROM" ping -i 0.01 "$TO" >"$WORKDIR/allowed.txt" 2>&1 &
+  python3 -B ./timeline.py pauses >"$WORKDIR/pauses.txt" &
+  pauses_pid=$!
+  python3 -B ./timeline.py lines "$WORKDIR" >"$WORKDIR/agent.txt" &
+  lines_pid=$!
+  date +%s.%N >"$WORKDIR/hold.txt"
+  ip netns exec "$FROM" ping -D -i 0.01 "$TO" >"$WORKDIR/allowed.txt" 2>&1 &
   allowed_pid=$!
   sleep 0.5
   "$@"
   sleep "$seconds"
+  date +%s.%N >>"$WORKDIR/hold.txt"
   kill -TERM "$refused_pid" "$probe_pid" 2>/dev/null
   kill -INT "$allowed_pid" 2>/dev/null # it says how many it has sent
-  wait "$refused_pid" "$probe_pid" "$allowed_pid" 2>/dev/null
+  kill -TERM "$pauses_pid" 2>/dev/null
+  wait "$refused_pid" "$probe_pid" "$allowed_pid" "$pauses_pid" 2>/dev/null
   passed=$(grep -c 'icmp_seq=.*time=' "$WORKDIR/refused.txt")
   # From the first packet to the last one. Only that may still be on its way.
   sent=$(sed -n 's/^\([0-9]*\) packets transmitted.*/\1/p' "$WORKDIR/allowed.txt")
@@ -138,8 +146,14 @@ hold() { # what seconds command...
     ok "$what: the policy held and running guests lost nothing"
   else
     bad "$what: $passed refused packets passed, $lost allowed ones were lost"
-    grep '^\[' "$LAST_LOG" | tail -4 | sed 's/^/       /'
+    # An agent that is late may still come.
+    wait_for 10 live
+    sleep 1
+    python3 -B ./timeline.py report "$WORKDIR" | tail -n 40 | sed 's/^/       /'
   fi
+  [ -z "${TIMELINE:-}" ] || python3 -B ./timeline.py report "$WORKDIR" | sed 's/^/       /'
+  kill "$lines_pid" 2>/dev/null
+  wait "$lines_pid" 2>/dev/null
 }
 # The same when packets may be lost: an update closes the node for a moment. At
 # the end the allowed ones have to arrive again.
