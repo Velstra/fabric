@@ -355,7 +355,7 @@ order_left_closed() {
   order_gone
 }
 
-order_is_closed() { nse ofw tc filter show dev "$1" ingress 2>/dev/null | grep -q velstra_hold; }
+order_is_closed() { nse ofw tc filter show dev "$1" ingress 2>/dev/null | found velstra_hold; }
 
 # Someone else's program is on the interface that gets a zone.
 order_occupied() {

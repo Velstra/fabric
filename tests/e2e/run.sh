@@ -1604,7 +1604,7 @@ late_hooked() { # how often the agent must have hooked the link by now
 }
 
 hooked() { # interface of hlr
-  nse hlr ip -d link show dev "$1" | grep -q "prog/xdp"
+  nse hlr ip -d link show dev "$1" | found "prog/xdp"
 }
 
 late_link() { # the link to hl2, with everything it needs to carry traffic
@@ -3055,7 +3055,7 @@ sv_probe() { # interface
   mac="$(nse sva cat /sys/class/net/va/address)"
   nse svb ip -6 neigh replace fd40::1 lladdr "$mac" dev "$1" nud probe
   sleep 4
-  nse svb ip -6 neigh show fd40::1 dev "$1" | grep -qE 'REACHABLE|STALE|DELAY'
+  nse svb ip -6 neigh show fd40::1 dev "$1" | found -E 'REACHABLE|STALE|DELAY'
 }
 
 sv_link_local() { # interface

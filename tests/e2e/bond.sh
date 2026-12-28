@@ -249,7 +249,7 @@ bond_fence() {
   program="$(nse bfw ip -d link show dev bond0 | sed -n 's/.*prog\/xdp id \([0-9]*\).*/\1/p')"
   for map in $(bpftool prog show id "$program" -j | python3 -c \
     'import json, sys; print(*json.load(sys.stdin)["map_ids"])'); do
-    bpftool map show id "$map" | grep -q "name HA_IFACES " && id=$map
+    bpftool map show id "$map" | found "name HA_IFACES " && id=$map
   done
   [ -n "$id" ] || { bad "the map of the fenced interfaces"; return; }
   map="$(nse bfw cat /sys/class/net/bond0/ifindex)"
