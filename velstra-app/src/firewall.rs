@@ -52,6 +52,7 @@ use velstra_config::{
 
 use crate::{
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
+    native_xdp::is_empty_bond,
     port_numbers::{Identity, KernelPortNumbers},
     redirect::Delivery,
     xdp_devices::checksums::UnderlayChecksums,
@@ -651,6 +652,7 @@ impl AttachMode {
     /// every frame.
     pub(crate) fn candidates_on(self, iface: &str) -> Result<&'static [XdpMode]> {
         match self {
+            AttachMode::Auto if is_empty_bond(iface) => Ok(AttachMode::Skb.candidates()),
             AttachMode::Auto | AttachMode::Driver => {
                 self.without_native(iface, crate::native_xdp::unfit(iface))
             }
@@ -2288,22 +2290,27 @@ impl Firewall {
         change(&mut self.ordered_hooks(mode, &mut numbers))
     }
 
-    /// A device can join a bond whose program is in native mode, and the kernel
-    /// puts the program on it without asking the agent.
-    fn leave_unfit_native(&mut self, mode: AttachMode) {
-        let native: Vec<String> = self
-            .attached
-            .iter()
-            .filter(|(name, chosen)| {
-                matches!(chosen, XdpMode::Driver) && self.xdp_links.contains_key(name)
-            })
-            .map(|(name, _)| name.clone())
+    /// A device can join a bond whose program is in native mode, and the kernel puts the
+    /// program on it without asking the agent. If the device is unfit for that, the bond
+    /// goes to generic mode. It goes there too when its last member has left, so that
+    /// any card can join it, and to native mode with the first member.
+    fn follow_members(&mut self, mode: AttachMode) {
+        let attached: Vec<(String, XdpMode)> = (self.attached.iter())
+            .filter(|(name, _)| self.xdp_links.contains_key(name))
+            .cloned()
             .collect();
-        for name in native {
-            let Some(reason) = crate::native_xdp::unfit(&name) else {
+        for (name, chosen) in attached {
+            let unfit = crate::native_xdp::unfit(&name);
+            let is_native = matches!(chosen, XdpMode::Driver);
+            if let Some(reason) = unfit.as_ref().filter(|_| is_native) {
+                warn!("{name} has to leave native XDP mode: {reason}");
+            } else if is_native && mode == AttachMode::Auto && is_empty_bond(&name) {
+                log::info!("{name} leaves native XDP mode: it has no member any more");
+            } else if self.hook_order.has_first_member(&name) && unfit.is_none() {
+                log::info!("{name} has a member and tries native XDP mode");
+            } else {
                 continue;
-            };
-            warn!("{name} has to leave native XDP mode: {reason}");
+            }
             let attached = KernelPortNumbers::open(&self.ebpf)
                 .and_then(|mut numbers| self.ordered_hooks(mode, &mut numbers).attach_anew(&name));
             if let Err(error) = attached {
@@ -2553,7 +2560,7 @@ impl Firewall {
         let applied = self.applied.clone();
         let (hooks_unchanged, only_links_changed) = self.with_hooks(|fw| {
             fw.prune_stale_links();
-            fw.leave_unfit_native(mode);
+            fw.follow_members(mode);
             let only_links_changed = !fw.renamed && hook_counts.1 == fw.bum_attached.len();
             let is_unchanged = hook_counts
                 == (

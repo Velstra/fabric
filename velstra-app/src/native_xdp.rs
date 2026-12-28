@@ -38,6 +38,17 @@ fn look(interfaces: &Path, iface: &str, above: usize) -> Option<String> {
     }
 }
 
+/// Whether `iface` is a bond that has no member now. With a program in native mode the
+/// kernel would let no card join it that lacks this mode, and whoever sets up the bond
+/// may not try again later.
+pub fn is_empty_bond(iface: &str) -> bool {
+    lacks_a_member(&Path::new(INTERFACES).join(iface))
+}
+
+fn lacks_a_member(path: &Path) -> bool {
+    path.join("bonding").exists() && below(path).is_ok_and(|names| names.is_empty())
+}
+
 fn own(path: &Path) -> Option<String> {
     let driver = match std::fs::read_link(path.join("device/driver")) {
         Ok(driver) => driver,
@@ -155,6 +166,17 @@ mod tests {
         fs::create_dir_all(all.0.join("veth0")).unwrap();
         assert!(!all.unfit("veth0"));
         assert!(all.unfit("gone"));
+    }
+
+    #[test]
+    fn only_a_bond_can_lack_a_member() {
+        let all = Interfaces::new("empty");
+        all.card("good", "virtio_net", Some(MERGEABLE));
+        assert!(!lacks_a_member(&all.0.join("good")));
+        fs::create_dir_all(all.0.join("bond0/bonding")).unwrap();
+        assert!(lacks_a_member(&all.0.join("bond0")));
+        all.stacked("bond0", "good");
+        assert!(!lacks_a_member(&all.0.join("bond0")));
     }
 
     #[test]

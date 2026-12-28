@@ -38,6 +38,7 @@ scenario_hook_order() {
   order_bond
   order_member
   order_release
+  order_empty
 }
 
 order_topology() {
@@ -461,6 +462,48 @@ order_bond() {
       bad "natively [$(order_hook obond)]"
     fi
     order_zones ow0.20 obond
+    order_open
+    agent_stop
+  else
+    bad "agent start"
+  fi
+  order_gone
+}
+
+order_is_native() { [ "$(order_hook "$1")" = native ]; }
+order_within() { # seconds command...
+  local i tries=$(($1 * 5))
+  shift
+  for i in $(seq "$tries"); do "$@" && return; sleep 0.2; done
+  return 1
+}
+# The kernel lets no card without native mode join a bond with a native program.
+order_empty() {
+  section "A bond with a zone gets its first member, and loses it"
+  order_topology
+  nse ofw ip link del ow0.20
+  nse ofw ip addr flush dev ow0; nse ofw ip link set ow0 down
+  nse ofw ip link add odummy type dummy
+  nse ofw ip link add ocard type dummy
+  nse ofw ip link add obond type bond mode active-backup miimon 50
+  order_link ofw obond 1 1
+  order_config obond
+  if order_agent auto --iface odummy; then
+    assert_cmd "without a member it is filtered" -- order_within 6 order_is_generic obond
+    order_stream obond
+    assert_cmd "a card joins it" -- nse ofw ip link set ow0 master obond
+    nse ofw ip link set ow0 up
+    assert_cmd "then it has native mode" -- order_within 6 order_is_native obond
+    order_stream_end
+    order_zones obond
+    nse ofw ip link set ow0 down
+    nse ofw ip link set ow0 nomaster
+    assert_cmd "without a member it has generic mode again" -- order_within 6 order_is_generic obond
+    assert_cmd "a card without native mode joins it" -- nse ofw ip link set ocard master obond
+    sleep 2.5
+    if order_is_generic obond; then ok "it is filtered in generic mode"; else
+      bad "it is filtered in generic mode [$(order_hook obond)]"
+    fi
     order_open
     agent_stop
   else

@@ -29,6 +29,7 @@ use log::{info, warn};
 use crate::{
     firewall::{AttachMode, InterfaceLink, attach_with_fallback, xdp_mode_of},
     link_index::if_nametoindex,
+    native_xdp::is_empty_bond,
     persist::Persist,
     port_numbers::KernelPortNumbers,
     xdp_devices,
@@ -52,6 +53,8 @@ pub struct HookOrder {
     /// those were. Trying again would only interrupt them again.
     given_up: BTreeMap<String, Vec<String>>,
     pub cards: cards::Cards,
+    /// Bonds that have generic mode because they had no member.
+    without_member: BTreeSet<String>,
 }
 
 impl HookOrder {
@@ -66,6 +69,12 @@ impl HookOrder {
         self.closed.retain(|iface, had_hook| {
             !hooked(iface) && (*had_hook || configured.contains(iface)) || !opened(iface)
         });
+    }
+
+    /// Whether the bond `iface` has generic mode for no other reason than that it had
+    /// no member, and has one now. Says so once.
+    pub fn has_first_member(&mut self, iface: &str) -> bool {
+        !is_empty_bond(iface) && self.without_member.remove(iface)
     }
 
     /// Open what an earlier agent left closed, except what this one has still to
@@ -310,6 +319,7 @@ impl Hooks<'_> {
     }
 
     fn attach_one(&mut self, iface: &str) -> Result<XdpMode> {
+        let has_no_member = is_empty_bond(iface);
         let modes = self.mode.candidates_on(iface)?;
         self.release_other_mode(iface, modes)?;
         let program: &mut Xdp = self
@@ -333,6 +343,11 @@ impl Hooks<'_> {
             xdp_devices::lock(self.devices).failed(iface, &error)?;
             Err(error)
         })?;
+        if self.mode == AttachMode::Auto && has_no_member && matches!(mode, XdpMode::Skb) {
+            self.order.without_member.insert(iface.to_owned());
+        } else {
+            self.order.without_member.remove(iface);
+        }
         self.links.insert(iface.to_owned(), link);
         self.attached.retain(|(name, _)| name != iface);
         self.attached.push((iface.to_owned(), mode));

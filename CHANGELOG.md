@@ -283,6 +283,10 @@
   longer apply its configuration. It blocked all traffic, and did not start
   again after a restart.
 
+- **A bond gets members without native XDP support.** If the agent had hooked the
+  bond in native mode before its first member joined, the kernel refused a card
+  whose driver lacks native XDP, and `systemd-networkd` left it out for good. With
+  `--xdp-mode auto` a bond without a member now has generic mode.
 - **The policy of a bond holds in native XDP mode.** The kernel runs the program
   on the members of a bond and names the member as the incoming interface. What
   is configured for the bond (policy, source validation, address translation,
