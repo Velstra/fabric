@@ -40,6 +40,13 @@ pt_case() { # label zone mode
       pt_open "${kind:-no tag}: the zone accepts its port and drops the other" "open closed"
       pt_arp "${kind:-no tag}: ARP is answered" answered
     done
+    if [ "$zone" = pt0.100 ]; then
+      for kind in "802.1Q 802.1Q:100" "802.1Q 802.1Q:100 802.1Q"; do
+        pt_tags "$zone" $kind
+        pt_open "$kind: the VLAN behind the tag judges" "open closed"
+        pt_arp "$kind: ARP is answered" answered
+      done
+    fi
     pt_tags "$zone" 802.1Q 802.1Q 802.1Q
     if [ "${zone#pt0}" != "$zone" ] || [ "$3" = driver ]; then
       pt_open "three tags: neither" "closed closed"
@@ -111,16 +118,20 @@ pt_wait() {
   bad "both ends reach the host before the agent starts"
 }
 
-# From now on the peer sends with these tags for VLAN 0, the outermost first.
-pt_tags() { # interface with the zone, protocols of the tags
-  local dev=t0 below n=0 mac address
+# From now on the peer sends with these tags for VLAN 0, the outermost first. They are
+# behind the tag of the VLAN with the zone, unless one of them names it.
+pt_tags() { # interface with the zone, protocol[:VLAN] of the tags
+  local dev=t0 below n=0 id mac address
   mac="$(nse ptf cat "/sys/class/net/$1/address")"
   [ "$1" != pt0.100 ] || dev=t0.100
   shift
+  case "$*" in *:100*) dev=t0 ;; esac
   nse ptc ip link del p1 2>/dev/null
   for below in "$@"; do
     n=$((n + 1))
-    nse ptc ip link add link "$dev" name "p$n" type vlan proto "$below" id 0 egress-qos-map 0:5 || bad "a tag of $below"
+    case "$below" in *:*) id=${below#*:} ;; *) id=0 ;; esac
+    nse ptc ip link add link "$dev" name "p$n" type vlan proto "${below%:*}" \
+      id "$id" egress-qos-map 0:5 || bad "a tag of $below"
     dev=p$n
     pt_in_frame ptc "$dev"
     nse ptc sysctl -qw "net.ipv4.conf.$dev.rp_filter=0"
