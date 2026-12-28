@@ -233,7 +233,7 @@ Guests can run tunnels of their own inside their segment, as the nodes of a Kube
 
 On a host with an `[srv6]` section the same holds for Ethernet in IPv6 (next header 143), also behind extension headers. It goes on only to the MAC address of a port of the same segment on this host, one with a `bind_mac` or from the controller. For a SID of the host, for another node or from a port without a `vni` it is dropped and counted as `srv6_drop_untrusted`, and so is every IPv6 packet with more than eight extension headers, because what is behind them is not read. Guests on different hosts cannot use SRv6 of their own between them.
 
-This holds for every interface that counts as a tenant's port, not only for those of guests: with `underlay_ifaces`, for each one with a policy that is not on the list, and without it, for each one with a policy and no `vni`. So a router with an `[srv6]` section does not pass on the Ethernet in IPv6 of others that arrives on such an interface. If it has to, put that interface on the list. Known peers can then send to the SIDs of the host over it.
+This holds for every interface that counts as a tenant's port, not only for those of guests: with `underlay_ifaces`, for each one with a policy that is not on the list, and without it, for each one with a policy and no `vni`. So a router with an `[srv6]` section does not pass on the Ethernet in IPv6 of others that arrives on such an interface. If it has to, put that interface on the list, but only if you trust the network behind it: whoever can send there with the address of a known peer then reaches every segment of this host, because the agent unwraps such tunnel packets from any interface on the list.
 
 ### While no agent runs
 
