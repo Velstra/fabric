@@ -894,7 +894,7 @@ tenant_srv6_leaves() { # MAC behind tap0
     assert_heard "with a segment routing header as well" yes "plain6-srh-$name"
   done
   settle
-  assert_rose "$LAST_LOG" "$before" srv6_drop_untrusted 2 "both are counted"
+  assert_rose "$LAST_LOG" "$before" srv6_drop_untrusted 8 "all of them are counted" exact
 
   # A tenant can use the MAC address of the host's end, which is learned then.
   hmac="$(nse tih cat /sys/class/net/seg0/address)"
@@ -3251,13 +3251,13 @@ scenario_many_ports() {
   nse mph ip addr add 10.20.0.1/24 dev uplink0
   nse mph ip link set uplink0 up
   local i
-  for i in $(seq 2 99); do nse mph ip link add "tap$i" type dummy; done
+  for i in $(seq 2 255); do nse mph ip link add "tap$i" type dummy; done
   many_ports_config 10
   agent_start mph -- --iface uplink0 --iface tap0 --iface tap1 --config "$WORKDIR/many.toml" \
     --query-socket "$WORKDIR/query.sock" || { bad "agent start"; return; }
   assert_cmd "two guests reach each other" -- ping_answered mpa 192.168.111.2
-  many_ports_config 100
-  assert_cmd "a reload with a hundred ports is taken" -- \
+  many_ports_config 256
+  assert_cmd "a reload with 256 ports is taken" -- \
     test "$(python3 -B bond-probe.py query "$WORKDIR/query.sock" reload)" = ok
   assert_cmd "the guests still do" -- ping_answered mpa 192.168.111.2
   agent_stop

@@ -112,9 +112,10 @@
   holds for the message that a packet is [too big for the
   tunnel](docs/overlay.md#path-mtu).
 - **A host can have more than 64 ports on segments.** The table for the MSS limit that
-  each of them gets had no room for more, and the agent refused the whole
-  configuration: `inserting mss clamp`. It has 1024 entries now, as many as the table
-  of the segments.
+  each of them gets had no room for more: the agent refused the whole configuration
+  with `inserting mss clamp`, or did not start. This concerned hosts with an
+  `[overlay]` or `[srv6]` section and more than 64 interfaces that have a `vni`, or a
+  policy other than 0. The limit is 1024 now, as for all interfaces with a policy.
 - **A refused IPv6 packet counts once.** `rejected` went up by two for each one that
   got an answer.
 - **Guests can run VXLAN or Geneve tunnels of their own** inside their segment, on
@@ -129,11 +130,11 @@
 - **An SRv6 packet of a tenant for a SID is dropped** and counted as
   `srv6_drop_untrusted`, on a host with an `[srv6]` section. It used to be judged by
   the rules of the port. Between two ports of a segment on one host it still passes.
-- **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
   This holds behind extension headers too, and for every interface that counts as a
   tenant's port. A router with an `[srv6]` section passes on the Ethernet in IPv6 of
   others only if it arrives on an underlay. See
   [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
   a port that the agent knows was counted as `malformed` instead of delivered.
 - **Tunnel packets are unwrapped only with a finished checksum**, or for a port
   that is a veth. A virtual network card can leave the checksum open, and it
@@ -374,6 +375,14 @@
 - An interface that a configuration adds has its hooks when the configuration
   comes into force, not only at the next look at the host's interfaces, up to
   two seconds later.
+
+### Known limits
+
+- **`--xdp-mode auto` loses packets between containers.** On a veth it uses native
+  mode, in which resets, ARP answers and frames for another port of the segment do not
+  arrive, unless the container's end has GRO on and the kernel has a fix. Use
+  `--xdp-mode skb`, as the Kubernetes manifests do, and turn TSO off in containers that
+  the CNI plugin has not set up. See [XDP mode](docs/agent.md#xdp-mode).
 
 ## [0.6.0] — 2026-12-17
 
