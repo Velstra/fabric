@@ -112,7 +112,8 @@
 - **Addresses that arrive one after the other no longer stop all traffic for up to
   two seconds.** If another one came while the agent added the first, it closed
   the packet gate until the next poll. That can happen when a member of a
-  high-availability pair takes over. The agent now adds the later ones as well.
+  high-availability pair takes over. The agent now adds the later ones as well,
+  and stays open if the kernel cannot finish the list because it still changes.
 - **A restarted controller waits for the routes from Wren** before it answers
   agents, until BGP has converged. They used to lose the learned routes
   meanwhile. If all sessions are up and there is no route, it waits 30 seconds,

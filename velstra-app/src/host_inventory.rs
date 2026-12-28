@@ -65,7 +65,7 @@ pub(crate) fn is_raced(error: &anyhow::Error) -> bool {
     error.downcast_ref::<RacedObservation>().is_some()
 }
 
-fn raced(reason: &'static str) -> anyhow::Error {
+pub(crate) fn raced(reason: &'static str) -> anyhow::Error {
     anyhow::Error::new(RacedObservation(reason))
 }
 

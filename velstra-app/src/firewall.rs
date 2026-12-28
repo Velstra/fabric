@@ -2559,36 +2559,22 @@ impl Firewall {
     fn add_observed_local_addresses(
         &mut self,
         cfg: &RuntimeConfig,
-        mut prepared: PreparedHostConfig,
-        mut additions: BTreeSet<[u8; 8]>,
+        prepared: PreparedHostConfig,
+        additions: BTreeSet<[u8; 8]>,
     ) -> Result<PreparedHostConfig> {
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "additive address refresh requires a ready configuration"
         );
-        let mut tries = 1;
-        loop {
-            self.insert_local_addresses(&additions)?;
-            // Check every prepared host field, including observed overlay MACs,
-            // before acknowledging the snapshot. Never accept stale observations.
-            let observed = {
+        add_until_settled(
+            prepared,
+            additions,
+            |additions| self.insert_local_addresses(additions),
+            || {
                 let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
-                prepare_host_config(cfg)?
-            };
-            if observed == prepared {
-                return Ok(prepared);
-            }
-            additions = local_address_additions(&prepared, &observed)
-                .context("host inventory changed during additive local-address refresh")?;
-            log::info!("the host got more addresses while its addresses were added");
-            // The maps grant less than the host has, never more, so the rest can
-            // wait for the next look at the host.
-            if tries == REWRITE_TRIES {
-                return Ok(prepared);
-            }
-            tries += 1;
-            prepared = observed;
-        }
+                prepare_host_config(cfg)
+            },
+        )
     }
 
     fn insert_local_addresses(&mut self, additions: &BTreeSet<[u8; 8]>) -> Result<()> {
@@ -4714,6 +4700,44 @@ fn kernel_interfaces() -> Result<Vec<String>> {
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<std::io::Result<Vec<String>>>()
         .context("listing host interfaces")
+}
+
+/// Insert `additions`, look at the host again, and go on with what came meanwhile.
+/// Returns the snapshot that the maps match then.
+fn add_until_settled(
+    mut prepared: PreparedHostConfig,
+    mut additions: BTreeSet<[u8; 8]>,
+    mut insert: impl FnMut(&BTreeSet<[u8; 8]>) -> Result<()>,
+    mut observe: impl FnMut() -> Result<PreparedHostConfig>,
+) -> Result<PreparedHostConfig> {
+    let mut tries = 1;
+    loop {
+        insert(&additions)?;
+        // Check every prepared host field, including observed overlay MACs,
+        // before acknowledging the snapshot. Never accept stale observations.
+        let observed = match observe() {
+            // It was read well a moment ago, so this is the last good snapshot,
+            // which a poll keeps as well (see `keep_last_inventory`).
+            Err(error) if crate::host_inventory::is_raced(&error) => {
+                log::info!("the host keeps changing while its addresses are added: {error:#}");
+                return Ok(prepared);
+            }
+            other => other?,
+        };
+        if observed == prepared {
+            return Ok(prepared);
+        }
+        additions = local_address_additions(&prepared, &observed)
+            .context("host inventory changed during additive local-address refresh")?;
+        log::info!("the host got more addresses while its addresses were added");
+        // The maps grant less than the host has, never more, so the rest can
+        // wait for the next look at the host.
+        if tries == REWRITE_TRIES {
+            return Ok(prepared);
+        }
+        tries += 1;
+        prepared = observed;
+    }
 }
 
 /// Plan a host-only refresh for the *same applied intent*. Every exclusion must
@@ -8563,6 +8587,64 @@ mod tests {
             .prefixes
             .insert(([192, 0, 2, 100], [255, 255, 255, 0]));
         (previous, observed)
+    }
+
+    /// [`add_until_settled`] from one address to two, with what the host says after
+    /// each insertion. Returns the result and how many addresses were inserted.
+    fn add_while(answers: Vec<Result<PreparedHostConfig>>) -> (Result<PreparedHostConfig>, usize) {
+        let (previous, prepared) = address_addition_fixture();
+        let additions = local_address_additions(&previous, &prepared).unwrap();
+        let (mut inserted, mut answers) = (0, answers.into_iter());
+        let result = add_until_settled(
+            prepared,
+            additions,
+            |additions| {
+                inserted += additions.len();
+                Ok(())
+            },
+            || answers.next().expect("asked too often"),
+        );
+        (result, inserted)
+    }
+
+    fn with_another_address(host: &PreparedHostConfig, last: u8) -> PreparedHostConfig {
+        let mut host = host.clone();
+        (host.ipv4.values_mut().next().unwrap().prefixes)
+            .insert(([192, 0, 2, last], [255, 255, 255, 0]));
+        host
+    }
+
+    /// Addresses come in groups. The kernel then interrupts the listing of them,
+    /// which says nothing about those that were just added.
+    #[test]
+    fn an_interrupted_look_at_the_host_keeps_the_addresses_just_added() {
+        let torn = || crate::host_inventory::raced("interrupted netlink dump");
+        let (_, prepared) = address_addition_fixture();
+        let (result, inserted) = add_while(vec![Err(torn())]);
+        assert!(result.unwrap() == prepared);
+        assert_eq!(inserted, 1);
+
+        let more = with_another_address(&prepared, 101);
+        let (result, inserted) = add_while(vec![
+            Ok(more.clone()),
+            Err(torn().context("interface inventory still torn")),
+        ]);
+        assert!(result.unwrap() == more);
+        assert_eq!(inserted, 2);
+    }
+
+    #[test]
+    fn an_addition_fails_if_the_host_cannot_be_read_or_lost_an_address() {
+        let (previous, prepared) = address_addition_fixture();
+        assert!(
+            add_while(vec![Err(anyhow!("netlink request failed"))])
+                .0
+                .is_err()
+        );
+        // The address that was just added is gone again.
+        assert!(add_while(vec![Ok(previous)]).0.is_err());
+        let more = with_another_address(&prepared, 101);
+        assert!(add_while(vec![Ok(more), Ok(prepared)]).0.is_err());
     }
 
     #[test]
