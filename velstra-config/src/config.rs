@@ -879,8 +879,8 @@ pub struct InterfaceFile {
     ///
     /// For the link of a VPN or PPP session that shares a policy with others: its
     /// address is known only after the login, so [`Self::bind_addresses`] cannot
-    /// name it, but the route to it is there. Refused where tunnel packets are
-    /// unwrapped, because that comes before the check.
+    /// name it, but the route to it is there. Such an interface is no underlay: tunnel
+    /// packets are not unwrapped there, and it is refused on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_source: bool,
 }
@@ -3204,7 +3204,7 @@ impl FileConfig {
                 port.mss = stated.mss.unwrap_or(0);
             }
         }
-        refuse_unchecked_sources(&config)?;
+        refuse_strict_underlays(&config)?;
         config.validate_firewall_capacity()?;
         Ok(config)
     }
@@ -3246,22 +3246,19 @@ fn resolve_underlays(file: &FileConfig) -> Result<Option<BTreeSet<String>>> {
     Ok(Some(names))
 }
 
-/// Refuse `strict_source` on an interface where tunnel packets are unwrapped: that
-/// comes before the check, so their source would not be looked at.
-fn refuse_unchecked_sources(config: &RuntimeConfig) -> Result<()> {
-    if config.overlay.is_none() && config.srv6.is_none() {
-        return Ok(());
-    }
-    for port in config.interfaces.iter().filter(|port| port.strict_source) {
-        let is_unwrapped = match &config.underlay_ifaces {
-            Some(listed) => listed.contains(&port.name),
-            None => port.vni == 0 && port.guest & velstra_common::PORT_GUEST == 0,
-        };
+/// Refuse `strict_source` on an underlay. Tunnel packets are unwrapped there before
+/// their source would be checked. Everywhere else `strict_source` keeps them from
+/// being unwrapped.
+fn refuse_strict_underlays(config: &RuntimeConfig) -> Result<()> {
+    let underlays: BTreeSet<&String> = match &config.underlay_ifaces {
+        Some(listed) => listed.iter().collect(),
+        None => config.tunnel_exits().collect(),
+    };
+    for port in &config.interfaces {
         anyhow::ensure!(
-            !is_unwrapped,
-            "interface {:?} has strict_source, but tunnel packets are unwrapped there before \
-             their source is checked. If it is an underlay, remove strict_source. If not, name \
-             the underlays in underlay_ifaces, without this one",
+            !(port.strict_source && underlays.contains(&port.name)),
+            "interface {:?} is an underlay and has strict_source: the source of a tunnel packet \
+             is not checked before it is unwrapped. Remove one of the two",
             port.name
         );
     }
@@ -5062,7 +5059,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_source_is_refused_where_tunnels_are_unwrapped() {
+    fn a_strict_source_is_refused_on_an_underlay() {
         let strict = |name: &str, more: &str| {
             let name = format!("name = \"{name}\"");
             UPLINKS.replace(&name, &format!("{name}\nstrict_source = true\n{more}"))
@@ -5074,11 +5071,14 @@ mod tests {
         let one = r#"underlay_ifaces = ["eth0"]"#;
         let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
         refused("", &strict("eth0", ""));
-        refused("", &strict("eth1", "vni = 0"));
         refused(both, &strict("eth1", ""));
+        let exit = "[[mac_route]]\nvni = 7\nmac = \"02:00:00:00:00:07\"\nremote_vtep = \"10.0.0.2\"\nvia_mac = \"02:00:00:00:00:02\"\nout_iface = \"eth1\"\n";
+        refused("", &(strict("eth1", "") + exit));
+        // An exit that is not on the list is no underlay.
+        with_underlays(one, &(strict("eth1", "") + exit)).unwrap();
         for (list, rest) in [
             ("", strict("eth1", "")),
-            ("", strict("eth1", "vni = 0\nguest = true")),
+            ("", strict("eth1", "vni = 0")),
             (one, strict("eth1", "vni = 0")),
         ] {
             let config = with_underlays(list, &rest).unwrap();

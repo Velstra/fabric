@@ -30,6 +30,10 @@ pub(super) fn mark(
     if (cfg.underlay_ifaces.as_ref()).is_some_and(|listed| listed.contains(name)) {
         return Some(UNDERLAY_LISTED);
     }
+    // Its segment does not say so on a link without an Ethernet header, which has none.
+    if (cfg.interfaces.iter()).any(|port| port.strict_source && port.name == name) {
+        return Some(UNDERLAY_NEVER);
+    }
     let is_guest = guests.names(name)
         && !primary.iter().any(|own| own == name)
         && !cfg.tunnel_exits().any(|exit| exit == name);
@@ -192,6 +196,17 @@ mod tests {
         assert_eq!(by_name("vel9", &guests(None, None)), None);
         // The tunnels need it, whatever the prefix covers.
         assert_eq!(by_name("eth0", &guests(Some("eth"), None)), None);
+    }
+
+    #[test]
+    fn an_interface_with_a_strict_source_is_no_underlay() {
+        let mut cfg = config("");
+        let of = |cfg: &RuntimeConfig, name| mark(name, cfg, &guests(None, None), &["tap0".into()]);
+        assert_eq!(of(&cfg, "tap0"), None);
+        let port = (cfg.interfaces.iter_mut()).find(|port| port.name == "tap0");
+        port.unwrap().strict_source = true;
+        assert_eq!(of(&cfg, "tap0"), Some(UNDERLAY_NEVER), "also as an --iface");
+        assert_eq!(of(&cfg, "eth1"), None);
     }
 
     #[test]

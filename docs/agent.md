@@ -71,7 +71,7 @@ A packet from this interface then passes only if the route back to its source le
 
 - This holds for IPv6 as well. If no IPv6 route leads to the link, IPv6 packets from it are dropped.
 - As with `source_validation = "strict"`, packets without a source address yet (DHCP, duplicate address detection), IPv6 link-local sources and ARP are not checked. Nothing is checked either while IP forwarding is off for that interface and address family, because the kernel does not answer the question then.
-- It is refused on an interface where tunnel packets are unwrapped, because that comes before the check: on an underlay, and without `underlay_ifaces` on every interface without a `vni` of its own, by `vni = 0` or policy 0.
+- Tunnel packets are never unwrapped on such an interface, whatever its `vni` or policy is, so a client cannot get into a segment with the address of another node. It is refused on an underlay: an interface in `underlay_ifaces`, or without that list `underlay_iface` and every `out_iface`.
 - A reload switches it on and off. A controller does not set it.
 
 ## Live updates
@@ -225,7 +225,7 @@ With persistence, a hook that a previous agent left goes on by what that agent w
 
 ### Tunnels and the ports of tenants
 
-The agent unwraps VXLAN, Geneve and SRv6 packets from the underlay only. An interface with a `vni` or with `guest = true` is the port of a tenant, and nothing that arrives there is unwrapped, whatever its outer addresses are. An underlay therefore needs an interface without either. A VLAN on the same card is one. It may have a policy: `underlay_iface` and every `out_iface` are on no segment unless you give them a `vni`. Every other interface with a policy and no `vni` is on the segment with the number of the policy. If `underlay_iface` or an `out_iface` is the port of a tenant itself, the log and the `hooks` query say so.
+The agent unwraps VXLAN, Geneve and SRv6 packets from the underlay only. An interface with a `vni` or with `guest = true` is the port of a tenant, and nothing that arrives there is unwrapped, whatever its outer addresses are. An underlay therefore needs an interface without either. A VLAN on the same card is one. It may have a policy: `underlay_iface` and every `out_iface` are on no segment unless you give them a `vni`. Every other Ethernet interface with a policy and no `vni` is on the segment with the number of the policy. A link without an Ethernet header, such as a WireGuard, PPP or tun interface, is on no segment, so without `underlay_ifaces` it counts as an underlay unless it has `guest = true` or `strict_source = true`. If `underlay_iface` or an `out_iface` is the port of a tenant itself, the log and the `hooks` query say so.
 
 If tunnel packets can arrive on more than one interface, because a host has two uplinks and the routes back differ, list all of them:
 

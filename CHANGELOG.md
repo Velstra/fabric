@@ -61,6 +61,7 @@
   to its source leaves by this very interface, whatever `source_validation` its policy
   has. For the links of VPN and PPP sessions that share a policy with others. See
   [Links of sessions that share a policy](docs/agent.md#links-of-sessions-that-share-a-policy).
+  Tunnel packets are not unwrapped on such an interface, and an underlay cannot have it.
 - **`underlay_ifaces` in the agent's configuration lists the interfaces on which
   tunnel packets are unwrapped**, for a host with two uplinks. Without it these are
   the interfaces that the tunnels leave by. A host whose second uplink has a policy

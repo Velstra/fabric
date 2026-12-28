@@ -3,6 +3,7 @@
 # must not send with the address of another, whatever the policy says.
 #
 #   ssa ---- ses1  ssx  ses2 ---- ssb      as Ethernet, or both as tun devices in ssx
+#          sst ---- tap0  up0 ---- ssu      a guest, and another node on the underlay
 
 SS_COUNT=5
 
@@ -13,37 +14,42 @@ scenario_strict_source() {
     return
   fi
   section "Strict source of an interface: Ethernet, its policy checks nothing"
-  ss_case veth disable
+  ss_case veth disable vxlan
   section "Strict source of an interface: no Ethernet header, its policy checks loosely"
-  ss_case tun loose
+  ss_case tun loose vxlan
+  section "Strict source of an interface: no Ethernet header, no policy, SRv6"
+  SS_POLICY=0 ss_case tun disable srv6
 }
 
-ss_case() { # veth|tun source_validation
+ss_case() { # veth|tun source_validation vxlan|srv6
+  local SS_KIND=$3
   ss_topology "$1" || { skip "no $1 device; skipping"; return; }
   ss_config "$2"
-  agent_start ssx -- --iface ssd --config "$WORKDIR/ss.toml" --query-socket "$WORKDIR/ss.sock" \
+  agent_start ssx -- --iface ssd --iface up0 --config "$WORKDIR/ss.toml" --query-socket "$WORKDIR/ss.sock" \
     || { bad "agent start"; return; }
   ss_attached 1 || bad "both links have a hook"
   ss_arrives "without it a session can use the address of another" "$1" ses1 2
   ss_config "$2" ses1
   ss_reload "it is switched on for one link while the agent runs"
   ss_strict "$1"
+  ss_tunnel "$1"
   ss_arrives "the other link goes by its policy" "$1" ses2 1
   # A new login gets a new device with the same name.
   nse ssx ip link del ses1
   ss_link "$1" 1
   if ss_attached 2; then ok "the link of a new login gets its hook"; else bad "the link of a new login gets its hook"; fi
   ss_strict "$1"
+  ss_tunnel "$1"
   ss_config "$2"
   ss_reload "it is switched off"
   ss_arrives "then the policy alone counts again" "$1" ses1 2
   agent_stop
   kill "$SS_SERVER"
-  ip netns del ssx; ip netns del ssa; ip netns del ssb
+  ip netns del ssx; ip netns del ssa; ip netns del ssb; ip netns del sst; ip netns del ssu
 }
 
 ss_topology() { # veth|tun
-  ns_add ssx; ns_add ssa; ns_add ssb
+  ns_add ssx; ns_add ssa; ns_add ssb; ns_add sst; ns_add ssu
   # The kernel's own check would hide what the agent lets through.
   nse ssx sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
     net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
@@ -51,6 +57,10 @@ ss_topology() { # veth|tun
   nse ssx ip link set ssd up
   nse ssx ip addr add 10.10.50.254/32 dev ssd
   add6 ssx ssd fd50::fe/128
+  veth_pair ssx tap0 - sst tap0c 192.168.100.1/24
+  veth_pair ssx up0 10.20.0.1/24 ssu under0 10.20.0.2/24
+  add6 ssx up0 fc00:0:1::1/64
+  add6 ssu under0 fc00:0:1::2/64
   ss_link "$1" 1 && ss_link "$1" 2 || return 1
   nse ssx python3 -B strict-source-probe.py receive 10.10.50.254 fd50::fe "$WORKDIR/ss.got" &
   SS_SERVER=$!
@@ -72,11 +82,23 @@ ss_link() { # veth|tun number
 }
 
 ss_config() { # source_validation, and the interface that is strict
+  local policy=${SS_POLICY:-7}
   {
-    printf '[[policy]]\nid = 7\ndefault_action = "pass"\nsource_validation = "%s"\n' "$1"
-    printf '[[interface]]\nname = "ses1"\npolicy = 7\n'
+    if [ "$SS_KIND" = vxlan ]; then
+      printf '[overlay]\nlocal_vtep = "10.20.0.1"\nunderlay_iface = "up0"\n'
+      printf '[[mac_route]]\nvni = 5000\nmac = "02:00:00:00:0b:02"\nremote_vtep = "10.20.0.2"\n'
+      printf 'via_mac = "%s"\nout_iface = "up0"\n' "$(nse ssu cat /sys/class/net/under0/address)"
+    else
+      printf '[srv6]\nlocal_src = "fc00:0:1::1"\nunderlay_iface = "up0"\npeers = ["fc00:0:1::2"]\n'
+      printf '[[srv6_local_sid]]\nsid = "fc00:0:2:1388::"\nvni = 5000\nbehavior = "end.dt2u"\n'
+    fi
+    [ "$policy" = 0 ] ||
+      printf '[[policy]]\nid = 7\ndefault_action = "pass"\nsource_validation = "%s"\n' "$1"
+    printf '[[interface]]\nname = "tap0"\npolicy = 0\nvni = 5000\nbind_mac = "%s"\n' \
+      "$(nse sst cat /sys/class/net/tap0c/address)"
+    printf '[[interface]]\nname = "ses1"\npolicy = %s\n' "$policy"
     [ "${2:-}" = ses1 ] && echo 'strict_source = true'
-    printf '[[interface]]\nname = "ses2"\npolicy = 7\n'
+    printf '[[interface]]\nname = "ses2"\npolicy = %s\n' "$policy"
   } >"$WORKDIR/ss.toml"
 }
 
@@ -91,15 +113,21 @@ ss_reload() { # msg
   if [ "$reply" = ok ]; then ok "$1"; else bad "$1 [$reply]"; fi
 }
 
-# Sends with that source, over the link or from the other end of it. SS_GOT says how
-# many arrived.
-ss_send() { # veth|tun link source
-  local tag="t$RANDOM$RANDOM" ns=ssx dev=$2 to=-
-  if [ "$1" = veth ]; then
-    dev=c0 to="$(nse ssx cat "/sys/class/net/$2/address")"
-    if [ "$2" = ses1 ]; then ns=ssa; else ns=ssb; fi
+# From the client of that link: written to the tun device, or from the other end.
+ss_probe() { # send|tunnel veth|tun link arguments...
+  local what=$1 ns=ssx dev=$3 to=-
+  if [ "$2" = veth ]; then
+    dev=c0 to="$(nse ssx cat "/sys/class/net/$3/address")"
+    if [ "$3" = ses1 ]; then ns=ssa; else ns=ssb; fi
   fi
-  nse "$ns" python3 -B strict-source-probe.py send "$dev" "$to" "$3" "$tag" "$SS_COUNT"
+  shift 3
+  nse "$ns" python3 -B strict-source-probe.py "$what" "$dev" "$to" "$@"
+}
+
+# Sends with that source. SS_GOT says how many arrived.
+ss_send() { # veth|tun link source
+  local tag="t$RANDOM$RANDOM"
+  ss_probe send "$1" "$2" "$3" "$tag" "$SS_COUNT"
   sleep 1
   SS_GOT="$(grep -c "^$tag$" "$WORKDIR/ss.got")"
 }
@@ -128,4 +156,27 @@ ss_strict() { # veth|tun
     settle
     assert_rose "$LAST_LOG" "$snap" dropped_spoofed "$SS_COUNT" "it counts as forged" exact
   done
+}
+
+# A client may send with the address of another node. What it wraps like that must not
+# get into a segment, although it is not looked at before the source is checked.
+ss_tunnel() { # veth|tun
+  local from=10.20.0.2 to=10.20.0.1 guest snap
+  [ "$SS_KIND" = vxlan ] || from=fc00:0:1::2 to=fc00:0:2:1388::
+  guest="$(nse sst cat /sys/class/net/tap0c/address)"
+  settle
+  snap="$(snapshot "$LAST_LOG")"
+  hear sst tap0c
+  nse ssu python3 -B strict-source-probe.py tunnel under0 "$(nse ssx cat /sys/class/net/up0/address)" \
+    "$from" "$to" "$guest" from-the-node
+  ss_probe tunnel "$1" ses1 "$from" "$to" "$guest" from-the-session
+  heard
+  assert_heard "$SS_KIND from another node is unwrapped on the underlay" yes from-the-node
+  assert_heard "the same from the session is not" no from-the-session
+  settle
+  if [ "$SS_KIND" = vxlan ]; then
+    assert_rose "$LAST_LOG" "$snap" overlay_drop_untrusted 1 "it is counted" exact
+  else
+    assert_rose "$LAST_LOG" "$snap" srv6_drop_untrusted 1 "it is counted" exact
+  fi
 }
