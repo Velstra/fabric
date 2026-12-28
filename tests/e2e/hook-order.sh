@@ -435,8 +435,11 @@ order_bridge() {
 order_bond_link() {
   nse ofw ip addr flush dev ow0
   nse ofw ip link set ow0 down
-  nse ofw ip link add obond type bond mode active-backup miimon 50
-  nse ofw ip link set ow0 master obond; nse ofw ip link set ow0 up
+  # It gets its name last: a running agent would hook it while it is empty, and
+  # then the kernel takes no member that has a program.
+  nse ofw ip link add obnew type bond mode active-backup miimon 50
+  nse ofw ip link set ow0 master obnew || bad "ow0 becomes a member"
+  nse ofw ip link set obnew name obond; nse ofw ip link set ow0 up
   order_link ofw obond 1 1
 }
 
