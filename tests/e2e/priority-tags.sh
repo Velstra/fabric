@@ -38,10 +38,12 @@ pt_case() { # label zone mode
     for kind in "" 802.1Q "802.1Q 802.1Q" 802.1ad "802.1ad 802.1Q"; do
       pt_tags "$zone" $kind
       pt_open "${kind:-no tag}: the zone accepts its port and drops the other" "open closed"
+      pt_arp "${kind:-no tag}: ARP is answered" answered
     done
     pt_tags "$zone" 802.1Q 802.1Q 802.1Q
     if [ "${zone#pt0}" != "$zone" ] || [ "$3" = driver ]; then
       pt_open "three tags: neither" "closed closed"
+      pt_arp "three tags: ARP is not answered" silent
       settle
       assert_ge "$LAST_LOG" malformed 1 "they are counted"
     else
@@ -118,12 +120,13 @@ pt_tags() { # interface with the zone, protocols of the tags
   nse ptc ip link del p1 2>/dev/null
   for below in "$@"; do
     n=$((n + 1))
-    nse ptc ip link add link "$dev" name "p$n" type vlan proto "$below" id 0 || bad "a tag of $below"
+    nse ptc ip link add link "$dev" name "p$n" type vlan proto "$below" id 0 egress-qos-map 0:5 || bad "a tag of $below"
     dev=p$n
     pt_in_frame ptc "$dev"
     nse ptc sysctl -qw "net.ipv4.conf.$dev.rp_filter=0"
     nse ptc ip link set "$dev" up
   done
+  PT_DEV=$dev
   for address in 10.74.1.1 10.74.2.2 fd74:1::1 fd74:2::2; do
     nse ptc ip neigh replace "$address" lladdr "$mac" dev "$dev"
     case "$address" in
@@ -167,6 +170,13 @@ pt_open() { # label, whether ports 8080 and 8081 are open
     got="$(python3 -B priority-tags-probe.py tcp ptc "${where% *}" "$address" 8080 8081)"
     if [ "$got" = "$2" ]; then ok "$1, to $address"; else bad "$1, to $address [$got, expected $2]"; fi
   done
+}
+
+pt_arp() { # label answered|silent
+  local got below=t0
+  case "$(nse ptc ip -o link show t0.100 2>/dev/null)" in *t0.100*) below=t0.100 ;; esac
+  got="$(python3 -B priority-tags-probe.py arp ptc "$PT_DEV" "$below" 10.74.1.2 10.74.1.1)"
+  if [ "$got" = "$2" ]; then ok "$1"; else bad "$1 [$got, expected $2]"; fi
 }
 
 pt_datagrams() { # label, how many arrive

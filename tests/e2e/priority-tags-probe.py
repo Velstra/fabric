@@ -3,6 +3,8 @@
 
 priority-tags-probe.py tcp CLIENT SERVER ADDRESS PORT...   prints open or closed for each port
 priority-tags-probe.py udp CLIENT SERVER ADDRESS PORT      sends ten datagrams and prints how many arrive
+priority-tags-probe.py arp CLIENT DEVICE LISTEN SOURCE ADDRESS
+    asks for ADDRESS over DEVICE and prints whether LISTEN, the device below the tags, hears the answer
 CLIENT and SERVER are network namespaces.
 """
 
@@ -90,4 +92,27 @@ def udp(client, server, address, port):
     print(count)
 
 
-{"tcp": tcp, "udp": udp}[sys.argv[1]](*sys.argv[2:])
+def arp(client, device, listen, source, address):
+    enter(client)
+    listener = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+    listener.bind((listen, 0x0806))
+    sender = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+    sender.bind((device, 0))
+    own = sender.getsockname()[4]
+    source, address = socket.inet_aton(source), socket.inet_aton(address)
+    request = b"\x00\x01\x08\x00\x06\x04\x00\x01" + own + source + bytes(6) + address
+    sender.send(b"\xff" * 6 + own + b"\x08\x06" + request)
+    end = time.monotonic() + 1
+    while (left := end - time.monotonic()) > 0:
+        listener.settimeout(left)
+        try:
+            frame = listener.recv(128)
+        except TimeoutError:
+            break
+        if frame[20:22] == b"\x00\x02" and frame[28:32] == address:
+            print("answered")
+            return
+    print("silent")
+
+
+{"tcp": tcp, "udp": udp, "arp": arp}[sys.argv[1]](*sys.argv[2:])
