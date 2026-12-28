@@ -19,6 +19,17 @@ pub fn unfit(iface: &str) -> Option<String> {
     look(Path::new(INTERFACES), iface, 0)
 }
 
+/// Why what a native program sends back on `iface` may be lost, although it sees
+/// every frame. The kernel hands such a frame to the other end of a veth pair, and
+/// some versions do not wake that end up for it.
+pub fn loses_answers(iface: &str) -> Option<String> {
+    crate::xdp_devices::checksums::is_veth(iface).then(|| {
+        "it is a veth, where the kernel can lose what a native program sends back, such as a \
+         reset, an ARP answer or a redirected packet"
+            .to_owned()
+    })
+}
+
 fn look(interfaces: &Path, iface: &str, above: usize) -> Option<String> {
     let path = interfaces.join(iface);
     if !path.exists() {

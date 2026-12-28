@@ -1271,17 +1271,24 @@ scenario_overlay_vlan_port() {
   agent_stop
   overlay_vlan_merged
 
-  overlay_vlan_agent auto --iface trunk0 --iface trunk0.20 || return
-  assert_cmd "auto: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
-  assert_cmd "auto: native hooks do not reach the VLAN" -- not ping_answered ovu 192.168.100.1
-  assert_cmd "auto: the agent says whose frames get lost" -- undelivered "trunk0.20 tap1 uplink0"
-  assert_cmd "auto: its log says so too" -- \
+  # A veth gets generic mode, so nothing gets lost.
+  overlay_vlan_agent auto --iface trunk0 --iface trunk0.20 --underlay-checksums finished || return
+  assert_cmd "auto: from the tunnel to the VLAN and back" -- ping_answered ovu 192.168.100.1
+  assert_cmd "auto: the agent knows of no frames that get lost" -- undelivered none
+  agent_stop
+
+  # No VLAN takes a native hook of its own.
+  overlay_vlan_agent driver --iface trunk0 --underlay-checksums finished || return
+  assert_cmd "driver: from the tunnel to a port without a VLAN" -- ping_answered ovu 192.168.100.3
+  assert_cmd "driver: native hooks do not reach the VLAN" -- not ping_answered ovu 192.168.100.1
+  assert_cmd "driver: the agent says whose frames get lost" -- undelivered "trunk0.20 tap1 uplink0"
+  assert_cmd "driver: its log says so too" -- \
     within 15 grep "Native XDP on tap1, uplink0 cannot deliver to trunk0.20" "$LAST_LOG"
   agent_stop
 
   # The VLAN comes while the agent runs.
   nse ovh ip link del trunk0.20
-  overlay_vlan_agent auto --iface trunk0 || return
+  overlay_vlan_agent driver --iface trunk0 || return
   assert_cmd "nothing gets lost while there is no VLAN" -- undelivered none
   nse ovh ip link add link trunk0 name trunk0.20 type vlan id 20
   nse ovh ip link set trunk0.20 up
@@ -1293,7 +1300,7 @@ scenario_overlay_vlan_port() {
   nse ovh ip link add link uplink0 name uplink0.10 type vlan id 10
   nse ovh ip link set uplink0.10 up
   sed -i 's/"uplink0"/"uplink0.10"/' "$WORKDIR/vlan.toml"
-  overlay_vlan_agent auto || return
+  overlay_vlan_agent driver || return
   assert_cmd "the agent says that a tunnel over a VLAN gets no frames" -- \
     undelivered "uplink0.10 tap1"
   assert_cmd "its log says so too" -- \
@@ -3099,13 +3106,78 @@ answers() { # mode
   wait "$probe" 2>/dev/null || true
 }
 
+# What the program itself sends out of a veth. Some kernels lose that in native mode,
+# as long as the other end receives without GRO, which is how a veth starts.
+scenario_answers_on_veth() {
+  section "What the agent sends out of a veth: the mode it chooses"
+  ns_add wah # the host
+  ns_add wac # a pod
+  ns_add wad # another one on the same segment
+  veth_pair wah wa0 - wac wa0c 192.168.110.1/24
+  veth_pair wah wa1 - wad wa1c 192.168.110.2/24
+  nse wah ip link add uplink0 type dummy
+  nse wah ip addr add 10.20.0.1/24 dev uplink0
+  nse wah ip link set uplink0 up
+  cat >"$WORKDIR/wa.toml" <<-EOF
+	[overlay]
+	local_vtep = "10.20.0.1"
+	underlay_iface = "uplink0"
+	[[policy]]
+	id = 3
+	[[policy.port_rule]]
+	proto = "tcp"
+	port = 4444
+	action = "reject"
+	[[policy.port_rule]]
+	proto = "udp"
+	port = 4444
+	action = "reject"
+	[[interface]]
+	name = "wa0"
+	policy = 3
+	vni = 5000
+	bind_mac = "$(nse wac cat /sys/class/net/wa0c/address)"
+	[[interface]]
+	name = "wa1"
+	policy = 3
+	vni = 5000
+	bind_mac = "$(nse wad cat /sys/class/net/wa1c/address)"
+	[[neighbor]]
+	vni = 5000
+	ip = "192.168.110.2"
+	mac = "$(nse wad cat /sys/class/net/wa1c/address)"
+	[[neighbor]]
+	vni = 5000
+	ip = "192.168.110.1"
+	mac = "$(nse wac cat /sys/class/net/wa0c/address)"
+	EOF
+  VELSTRA_E2E_XDP_MODE=auto agent_start wah -- --iface wa0 --iface wa1 --config "$WORKDIR/wa.toml" ||
+    { bad "agent start"; return; }
+  assert_cmd "both get generic mode" -- \
+    test "$(nse wah ip -o link show type veth | grep -c xdpgeneric)" = 2
+  assert_cmd "an ARP answer arrives" -- nse wac arping -c 3 -w 5 -I wa0c 192.168.110.2
+  assert_cmd "what goes to another port arrives, and so does its answer" -- \
+    nse wac ping -c 3 -i 0.2 -W 2 192.168.110.2
+  assert_cmd "a reset arrives" -- nse wac python3 -B probe.py refused tcp 192.168.110.2 4444
+  assert_cmd "port unreachable arrives" -- nse wac python3 -B probe.py refused udp 192.168.110.2 4444
+  assert_fail "and there is no warning" -- grep -q 'native XDP mode on wa' "$LAST_LOG"
+  agent_stop
+
+  VELSTRA_E2E_XDP_MODE=driver agent_start wah -- --iface wa0 --iface wa1 --config "$WORKDIR/wa.toml" ||
+    { bad "agent start in native mode"; return; }
+  assert_cmd "both get native mode if asked for" -- \
+    test "$(nse wah ip -o link show type veth | grep -c 'xdp ')" = 2
+  assert_cmd "with one warning" -- test "$(grep -c 'native XDP mode on wa' "$LAST_LOG")" = 1
+  agent_stop
+}
+
 # ---------------------------------------------------------------------------
 ALL=(
   fw_pass fw_default_drop fw_blocklist_v4 fw_icmp fw_port fw_reload_revoke fw_blocklist_v6
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb overlay_checksums overlay_port_rules overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers both_ways source_validation
+  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth both_ways source_validation
 )
 
 main() {

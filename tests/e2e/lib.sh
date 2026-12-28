@@ -63,6 +63,19 @@ _no_offload() {
   have ethtool && nse "$ns" ethtool -K "$dev" tx off rx off >/dev/null 2>&1 || true
 }
 
+# With `--xdp-mode auto` a veth gets generic mode. Where a test needs what a card
+# gets, a bond of this one veth takes its name: it has native mode.
+as_card() { # ns veth
+  local member="m$2"
+  ip link add velstrabond0 type bond 2>/dev/null || return 0 # it stays a veth
+  ip link del velstrabond0
+  nse "$1" ip link set "$2" down
+  nse "$1" ip link set "$2" name "$member"
+  nse "$1" ip link add "$2" type bond mode active-backup miimon 50
+  nse "$1" ip link set "$member" master "$2"
+  nse "$1" ip link set "$member" up
+}
+
 # An IPv6 address without `nodad` cannot send for its first seconds.
 add_address() { # ns dev cidr
   case "$3" in

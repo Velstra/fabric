@@ -6,6 +6,7 @@
                                     then print "<proto> <address> <answers>"
   probe.py window PORT ADDRESS      send UDP every 5 ms until SIGTERM, then print the
                                     ms between the first and the last one answered
+  probe.py refused PROTO ADDRESS PORT   whether the port says at once that it is closed
   probe.py flood PORT ADDRESS       send UDP every 2 ms, whatever becomes of it
   probe.py heard PORT               until SIGTERM, then print for every sender when the
                                     first and the last packet that arrived was sent,
@@ -43,6 +44,21 @@ BPF_LINK_CREATE = 28
 BPF_PROG_TYPE_SCHED_CLS = 3
 BPF_TCX_EGRESS = 47
 MAX_PROGRAMS = 64  # of the kernel, for one interface and direction
+
+
+def refused(proto, address, port):
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_INET, kind) as client:
+        client.settimeout(0.8)  # TCP asks again after a second
+        try:
+            client.connect((address, port))
+            client.send(b"x" * 200)
+            client.recv(1)
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            pass
+        return False
 
 
 def serve(port):
@@ -245,6 +261,8 @@ match sys.argv[1:]:
         ask(int(port), addresses)
     case ["window", port, address]:
         window(int(port), address)
+    case ["refused", proto, address, port]:
+        sys.exit(not refused(proto, address, int(port)))
     case ["flood", port, address]:
         flood(int(port), address)
     case ["heard", port]:

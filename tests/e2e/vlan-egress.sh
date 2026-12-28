@@ -136,8 +136,8 @@ scenario_listed_peer() {
   vlan_gone
 }
 
-vlan_topology() { # link, tag offload
-  local i
+vlan_topology() { # vp0, vbond, or card for a vp0 that has native mode; tag offload
+  local i link=${1/card/vp0}
   ns_add vfw; ns_add vup; ns_add vin
   nse vfw sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
   ip link add vp0 netns vfw type veth peer name vs0 netns vup
@@ -149,8 +149,12 @@ vlan_topology() { # link, tag offload
     nse vfw ip link set vp0 up
     nse vfw ethtool -K vbond txvlan "$2" >/dev/null
   fi
-  vlan_link vfw "$1" 1 1; vlan_link vup vs0 1 2
-  vlan_add "$1" vs0 20 2
+  if [ "$1" = card ]; then
+    as_card vfw vp0
+    nse vfw ethtool -K vp0 txvlan "$2" >/dev/null
+  fi
+  vlan_link vfw "$link" 1 1; vlan_link vup vs0 1 2
+  vlan_add "$link" vs0 20 2
   ip link add vi0 netns vfw type veth peer name vh0 netns vin
   vlan_link vfw vi0 3 1; vlan_link vin vh0 3 2
   # The peer reaches one address inside directly and the other over the VLAN.
@@ -232,7 +236,8 @@ vlan_agent() { # [--xdp-mode=native|generic] interfaces
   local VELSTRA_E2E_XDP_MODE=auto
   case "$1" in
     --xdp-mode=generic) VELSTRA_E2E_XDP_MODE=skb; shift ;;
-    --xdp-mode=native) shift ;;
+    # No VLAN takes that mode, and `auto` gives it to a bond.
+    --xdp-mode=native) shift; case "$*" in *.*) ;; *) VELSTRA_E2E_XDP_MODE=driver ;; esac ;;
   esac
   for name in "$@"; do args+=(--iface "$name"); done
   agent_start vfw -- "${args[@]}" --config "$WORKDIR/vlan.toml" --query-socket "$WORKDIR/vlan.sock"
@@ -276,7 +281,7 @@ vlan_in_vlan() {
   local zones
   for zones in "vp0.20 vp0.20.30" vp0.20.30; do
     section "A VLAN in a VLAN, with a zone on $zones"
-    vlan_topology vp0 off
+    vlan_topology card off
     vlan_add vp0.20 vs0.20 30 4
     # A veth makes room for one tag only.
     nse vfw ip link set vp0.20.30 mtu 1400; nse vup ip link set vs0.20.30 mtu 1400
@@ -296,7 +301,7 @@ vlan_in_vlan() {
 # Nothing else judges it, so the zone below the VLAN does.
 vlan_without_zone() {
   section "A VLAN without a zone, above an interface with one"
-  vlan_topology vp0 on
+  vlan_topology card on
   vlan_config false vp0
   vlan_blocked
   if vlan_agent vp0 vi0; then
@@ -319,6 +324,8 @@ vlan_unseen() {
   local mode link
   for mode in native generic; do
     for link in vp0 vbr0 vbond; do
+      # Only the bond has it with a VLAN above.
+      [ "$mode $link" = "native vbond" ] || [ "$mode" = generic ] || continue
       if [ "$link" = vbond ] && ! vlan_bonds; then
         skip "no bonding driver; skipping the bond"
         continue
@@ -350,16 +357,20 @@ vlan_unseen() {
 
 # The peer of a veth decides where the tag is, and only the frames tell.
 vlan_peer() {
-  local mode
-  for mode in native generic; do
-    section "A VLAN with a zone above a veth whose peer leaves the tag beside the frame ($mode)"
-    vlan_topology vp0 off
+  local mode link=vp0
+  for mode in generic native; do
+    if [ "$mode" = native ]; then
+      vlan_bonds || { skip "no bonding driver; skipping the bond"; return; }
+      link=vbond
+    fi
+    section "A VLAN with a zone above $link while the peer of the veth leaves the tag beside the frame ($mode)"
+    vlan_topology "$link" off
     nse vup ethtool -K vs0 txvlan on >/dev/null
-    vlan_config false vp0 vp0.20
-    if vlan_agent "--xdp-mode=$mode" vp0 vp0.20 vi0; then
+    vlan_config false "$link" "$link.20"
+    if vlan_agent "--xdp-mode=$mode" "$link" "$link.20" vi0; then
       vlan_heard
       vlan_out_only
-      assert_cmd "the agent says so" -- grep -q "vp0 receives VLAN tags beside the frames" "$LAST_LOG"
+      assert_cmd "the agent says so" -- grep -q "$link receives VLAN tags beside the frames" "$LAST_LOG"
       nse vup ethtool -K vs0 txvlan off >/dev/null
       vlan_heard
       vlan_traffic 2
@@ -388,11 +399,12 @@ vlan_heard() {
 # must not get them past the zone of the VLAN.
 vlan_forward() {
   local link tag
-  for link in vp0 vbr0; do
+  for link in vbond vbr0; do
     for tag in off on; do
       [ "$link $tag" != "vbr0 off" ] || continue
+      [ "$link" = vbr0 ] || vlan_bonds || { skip "no bonding driver; skipping the bond"; continue; }
       section "A port forward from $link into its VLAN, tags beside the frame: $tag"
-      vlan_topology vp0 off
+      if [ "$link" = vbond ]; then vlan_topology vbond off; else vlan_topology vp0 off; fi
       vlan_tags_beside "$tag"
       [ "$link" != vbr0 ] || vlan_onto_bridge
       vlan_hosts
@@ -487,7 +499,7 @@ vlan_out_only() {
 vlan_beside() {
   local mark
   section "A VLAN without a zone beside one with a zone"
-  vlan_topology vp0 off
+  vlan_topology card off
   vlan_add vp0 vs0 30 4
   nse vup ip addr add 10.73.4.3/24 dev vs0.30
   vlan_config true vp0 vp0.20
@@ -517,7 +529,7 @@ vlan_mark() { # interface inside whose packets get the mark of the hook of vp0.2
 # The same VLAN made anew has another index, and gets its hook a little later.
 vlan_new() {
   section "A VLAN with a zone is made anew"
-  vlan_topology vp0 off
+  vlan_topology card off
   vlan_config true vp0 vp0.20
   if vlan_agent vp0 vi0; then
     nse vfw ip link del vp0.20
@@ -537,7 +549,7 @@ vlan_new() {
 vlan_remade() {
   local below
   section "A VLAN with a zone is replaced by another one of the same name"
-  vlan_topology vp0 off
+  vlan_topology card off
   ip link add vq0 netns vfw type veth peer name vt0 netns vup
   nse vfw ethtool -K vq0 rxvlan off txvlan off >/dev/null
   nse vup ethtool -K vt0 rxvlan off txvlan off >/dev/null
@@ -593,7 +605,7 @@ print(*(n for a, b, tag in rows for n in (a, b, tag & 0xfff)))')
 vlan_dead() {
   local BIN=$BIN
   section "A VLAN with a zone whose agent has died"
-  vlan_topology vp0 off
+  vlan_topology card off
   vlan_config true vp0 vp0.20
   printf '[state]\npersist = true\n' >>"$WORKDIR/vlan.toml"
   mkdir -p "$WORKDIR/vlan-bpf"
@@ -621,7 +633,7 @@ vlan_dead() {
 # A guest on a bridge with the VLAN.
 vlan_bridged() {
   section "What a bridge passes on over a VLAN with a zone"
-  vlan_topology vp0 off
+  vlan_topology card off
   nse vfw ip addr flush dev vp0.20
   vlan_guest vp0.20
   nse vin ip addr add 10.73.2.9/24 dev vg1
@@ -650,7 +662,7 @@ vlan_guest() { # interface it shares a bridge with
 # A neighbour on a bridge names the VLAN and claims that its hook has run.
 vlan_forged() {
   section "A tagged frame that does not come from the VLAN with that tag"
-  vlan_topology vp0 off
+  vlan_topology card off
   vlan_guest vp0
   nse vin ip link add link vg1 name vg1.20 type vlan id 20
   nse vin ip addr add 10.73.2.9/24 dev vg1.20; nse vin ip link set vg1.20 up

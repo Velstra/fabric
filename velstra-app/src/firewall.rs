@@ -648,10 +648,20 @@ impl AttachMode {
     pub(crate) fn candidates_on(self, iface: &str) -> Result<&'static [XdpMode]> {
         match self {
             AttachMode::Auto | AttachMode::Driver => {
-                self.without_native(iface, crate::native_xdp::unfit(iface))
+                self.without_native(iface, self.unfit_for_native(iface))
             }
             AttachMode::Skb | AttachMode::Hw => Ok(self.candidates()),
         }
+    }
+
+    /// Why the native mode is not to be used on `iface`. Whoever asks for it gets it
+    /// on a veth all the same.
+    pub(crate) fn unfit_for_native(self, iface: &str) -> Option<String> {
+        crate::native_xdp::unfit(iface).or_else(|| {
+            (self == AttachMode::Auto)
+                .then(|| crate::native_xdp::loses_answers(iface))
+                .flatten()
+        })
     }
 
     fn without_native(self, iface: &str, unfit: Option<String>) -> Result<&'static [XdpMode]> {
@@ -2221,7 +2231,7 @@ impl Firewall {
             .map(|(name, _)| name.clone())
             .collect();
         for name in native {
-            let Some(reason) = crate::native_xdp::unfit(&name) else {
+            let Some(reason) = mode.unfit_for_native(&name) else {
                 continue;
             };
             warn!("{name} has to leave native XDP mode: {reason}");

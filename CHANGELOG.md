@@ -76,6 +76,11 @@
 
 ### Changed
 
+- **`--xdp-mode auto` gives a veth generic mode.** In native mode many kernels lose
+  what the program itself sends out of a veth: resets, ARP answers and frames for
+  another port of the segment. `--xdp-mode driver` is obeyed, with one warning. An
+  agent that finds native hooks of the one before on veths replaces them at its start.
+  See [Veth interfaces get generic mode](docs/agent.md#veth-interfaces-get-generic-mode).
 - **With a controller, a guest's port without a policy is closed.** A port that a
   configuration no longer names used to lose its filter. `--auto-attach` without
   a valid `--auto-policy` closes ports the configuration does not name, and
