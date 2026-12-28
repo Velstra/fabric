@@ -558,7 +558,10 @@ same_as_rewritten() { # what has happened; interfaces that are configured...
   changed=$(differ followed rewritten | grep -vxF "${always:-none}" | grep -vxF "$(may_differ)")
   if grep -qE 'IFACE|TX_PORTS|LOCAL_|XDP_DEVICES|MSS_CLAMP|DST_RULES|PORT_LIMITS|BINDINGS|UNDERLAYS' <<<"$always"; then
     bad "$what: every rewrite changes $(tr '\n' ' ' <<<"$always"), and that is what this is about"
+  elif [ -z "$always" ]; then
+    bad "$what: a rewrite changes nothing at all, so there was none"
   elif [ -z "$changed" ]; then
+    note "every rewrite changes: $(tr '\n' ' ' <<<"$always")"
     ok "$what: the maps are the same ($(wc -l <"$WORKDIR/followed"))"
   else
     bad "$what: a rewrite changes $(tr '\n' ' ' <<<"$changed")"

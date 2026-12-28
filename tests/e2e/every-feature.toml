@@ -179,6 +179,7 @@ peers = [{ remote_vtep = "10.2.0.2", via_mac = "02:00:00:00:00:09" }, { remote_v
 name = "ten0"
 policy = 1
 vni = 100
+strict_source = true
 mss = 1360
 rate-limit-mbit = 100
 bind_mac = "02:00:00:00:01:01"
@@ -217,6 +218,7 @@ gateway_mac = "02:00:00:00:00:0b"
 name = "ten0"
 policy = 1
 vni = 100
+strict_source = true
 mss = 1360
 rate-limit-mbit = 100
 bind_mac = "02:00:00:00:01:01"
