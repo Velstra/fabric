@@ -23,6 +23,7 @@ SERVER=10.9.0.1 # what every session calls the server
 SESSIONS=64
 PERSIST=${PERSIST:-true} # whether the hooks outlive the agent
 STATE=true               # whether the policies are stateful
+TUNNELS=                 # overlay or srv6: every-feature.toml with these tunnels
 
 # The agent runs beside a bpffs that outlives it. `ip netns exec` has none.
 keeper() {
@@ -84,20 +85,29 @@ configure() { # [rule=PORT] interfaces...
   local entry extra=
   case "${1:-}" in rule=*) extra=${1#rule=}; shift ;; esac
   {
-    printf 'virtual_addresses = ["%s"]\n[state]\npersist = %s\n' "$SERVER" "$PERSIST"
-    printf '[[policy]]\nid = 1\nstateful = %s\n' "$STATE"
-    printf '[[policy]]\nid = 2\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
-    printf '[[policy]]\nid = 3\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
-    printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\ndst-local = true\n' "$OPEN"
-    [ -z "$extra" ] ||
-      printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\n' "$extra"
-    printf '[[interface]]\nname = "lan0"\npolicy = 1\n[[interface]]\nname = "wan0"\npolicy = 2\n'
+    if [ -n "$TUNNELS" ]; then every_feature; else plain; fi
+    # A policy that no interface has. It is new, so everything is written anew.
+    [ -z "$extra" ] || printf '[[policy]]\nid = %s\n' "$extra"
     for entry in "$@"; do
       printf '[[interface]]\nname = "%s"\npolicy = 3\n' "${entry%:*}"
       [ "$entry" = "${entry%:*}" ] || printf 'mss = %s\n' "${entry#*:}"
       [ "$entry" = "${entry#ses}" ] || echo 'strict_source = true'
+      [ -z "$TUNNELS" ] || echo 'vni = 0'
     done
   } >"$WORKDIR/node.toml"
+}
+plain() {
+  printf 'virtual_addresses = ["%s"]\n[state]\npersist = %s\n' "$SERVER" "$PERSIST"
+  printf '[[policy]]\nid = 1\nstateful = %s\n' "$STATE"
+  printf '[[policy]]\nid = 2\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
+  printf '[[policy]]\nid = 3\ndefault_action = "drop"\nstateful = %s\n' "$STATE"
+  printf '[[policy.port_rule]]\nproto = "udp"\nport = %s\naction = "pass"\ndst-local = true\n' "$OPEN"
+  printf '[[interface]]\nname = "lan0"\npolicy = 1\n[[interface]]\nname = "wan0"\npolicy = 2\n'
+}
+every_feature() { # without the other format of tunnels
+  local other=srv6
+  [ "$TUNNELS" = srv6 ] && other=overlay
+  sed "/^# $other: /,/^# end of $other/d" every-feature.toml
 }
 all() { seq -f 'ses%.0f' 1 "$SESSIONS"; }
 
@@ -126,7 +136,7 @@ sys.exit(any(hooks.get(name, {}).get("xdp") != "generic" for name in sys.argv[1:
 }
 program_of() { nse node ip -details link show "$1" 2>/dev/null | grep -o 'name velstra[a-z_]*' | head -1; }
 is_closed() { [ "$(program_of "$1")" = "name velstra_closed" ]; }
-egress_program_of() { on_node bpftool net show dev "$1" | grep -o 'egress.*velstra[a-z_]*' | tr '\n' ' '; }
+egress_program_of() { on_node bpftool net show dev "$1" 2>/dev/null | grep -o 'egress.*velstra[a-z_]*' | tr '\n' ' '; }
 egress_is_closed() { [[ "$(egress_program_of "$1")" == *velstra_closed* ]]; }
 has_no_program() { [ -z "$(program_of "$1")" ]; }
 closures() { grep -c 'configuration gate closed' "$LAST_LOG"; }
@@ -508,64 +518,95 @@ differ() { # two files: the names of the maps that are not the same
   diff "$WORKDIR/$1" "$WORKDIR/$2" | awk '/^[<>]/ {print $2}' | sort -u
 }
 rewrite() { # interfaces...: write all maps anew, for the same configuration
-  configure rule=7199 "$@"
+  configure rule=99 "$@"
   [ "$(query reload)" = ok ] || bad "the reload failed"
   configure "$@"
   [ "$(query reload)" = ok ] || bad "the reload failed"
 }
 
-# Two maps may differ. Only what comes out of a tunnel is looked up in LOCAL_VNIS, and
-# there is none. PORT_NUMBERS says which hook a link has, until the next rewrite.
-MAY_DIFFER="LOCAL_VNIS
-PORT_NUMBERS"
-
 no_connections() {
   [ "$(bpftool -j map dump id "$(agent_map FW_FLOWS)" | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))')" = 0 ]
 }
-
-# Whatever else a full rewrite writes for these links, they have already.
-same_maps() {
-  section "session links — a full rewrite finds nothing to change"
-  local names=(ses1 ses2 ses3:1300 ses4) changed always hooks
-  configure "${names[@]}"
-  [ "$(query reload)" = ok ] || bad "the reload failed"
-  { login ses1 1; login ses2 2; } | on_links
-  wait_for 8 all_filtered ses1 ses2 || bad "they are not filtered"
-  BEFORE=$(closures)
-  { logout ses1; login ses3 3; login ses4 4; } | on_links
-  wait_for 8 all_filtered ses2 ses3 ses4 || bad "they are not filtered"
-  login ses1 5 | on_links
-  wait_for 8 all_filtered ses1 || bad "it is not filtered"
+# Two maps may differ. PORT_NUMBERS says which hook a link has, until the next rewrite.
+# Only what comes out of a tunnel is looked up in LOCAL_VNIS, so it counts with tunnels.
+may_differ() {
+  echo PORT_NUMBERS
+  [ -n "$TUNNELS" ] || echo LOCAL_VNIS
+}
+# Whatever else a full rewrite writes for the links that are there, they have already.
+same_as_rewritten() { # what has happened; interfaces that are configured...
+  local what=$1 changed always hooks
+  shift
   sleep 2.5
-  # The stream of the test before is forgotten after 30 seconds, with or without a rewrite.
-  wait_for 20 no_connections || bad "there are connections still"
-  [ "$(closures)" = "$BEFORE" ] || bad "the gate closed, so nothing here proves anything"
+  [ "$(closures)" = "$BEFORE" ] || bad "$what: the gate closed, so nothing here proves anything"
   maps_as followed
-  hooks=$(programs_of ses1 ses2 ses3 ses4)
-  rewrite "${names[@]}"
+  # shellcheck disable=SC2046 # a list
+  hooks=$(programs_of $(all))
+  rewrite "$@"
   maps_as rewritten
   # What changes at every rewrite: counters, and the number of the rewrite.
-  rewrite "${names[@]}"
+  rewrite "$@"
   maps_as control
   always=$(differ rewritten control)
-  changed=$(differ followed rewritten | grep -vxF "${always:-none}" | grep -vxF "$MAY_DIFFER")
-  note "$(wc -l <"$WORKDIR/followed") maps; every rewrite changes: $(tr '\n' ' ' <<<"$always")"
-  if grep -qE 'IFACE|TX_PORTS|LOCAL_EGRESS|XDP_DEVICES|MSS_CLAMP|DST_RULES|PORT_BINDINGS|UNDERLAYS' <<<"$always"; then
-    bad "every rewrite changes what this is about"
+  changed=$(differ followed rewritten | grep -vxF "${always:-none}" | grep -vxF "$(may_differ)")
+  if grep -qE 'IFACE|TX_PORTS|LOCAL_|XDP_DEVICES|MSS_CLAMP|DST_RULES|PORT_LIMITS|BINDINGS|UNDERLAYS' <<<"$always"; then
+    bad "$what: every rewrite changes $(tr '\n' ' ' <<<"$always"), and that is what this is about"
   elif [ -z "$changed" ]; then
-    ok "the maps are the same"
+    ok "$what: the maps are the same ($(wc -l <"$WORKDIR/followed"))"
   else
-    bad "a rewrite changes $(tr '\n' ' ' <<<"$changed")"
+    bad "$what: a rewrite changes $(tr '\n' ' ' <<<"$changed")"
     grep -hF "$changed" "$WORKDIR/followed" "$WORKDIR/rewritten" | sed 's/^/       /'
   fi
-  if [ "$(programs_of ses1 ses2 ses3 ses4)" = "$hooks" ]; then
-    ok "and so are the programs of the links"
-  else
-    bad "a rewrite changes the programs of the links"
-    diff <(echo "$hooks") <(programs_of ses1 ses2 ses3 ses4) | sed 's/^/       /'
+  # shellcheck disable=SC2046 # a list
+  if [ "$(programs_of $(all))" != "$hooks" ]; then
+    bad "$what: a rewrite changes the programs of the links"
+    # shellcheck disable=SC2046 # a list
+    diff <(echo "$hooks") <(programs_of $(all)) | sed 's/^/       /'
   fi
+  BEFORE=$(closures)
+}
+same_maps() {
+  section "session links — a full rewrite finds nothing to change${TUNNELS:+, with every feature and $TUNNELS}"
+  local names name n=0
+  names=$(all | sed 's/^ses3$/ses3:1300/')
+  # shellcheck disable=SC2086 # a list
+  configure $names
+  if [ -z "$TUNNELS" ]; then
+    [ "$(query reload)" = ok ] || bad "the reload failed"
+  else
+    # The sizes of some maps are read at the start.
+    agent_killed
+    on_node "$BIN" release-datapath >/dev/null 2>&1
+    agent || return
+    sleep 2.5
+  fi
+  # The stream of the test before is forgotten after 30 seconds, with or without a rewrite.
+  wait_for 40 no_connections || bad "there are connections still"
+  BEFORE=$(closures)
+  login ses1 1 | on_links
+  wait_for 8 all_filtered ses1 || bad "it is not filtered"
+  # shellcheck disable=SC2086 # a list
+  same_as_rewritten "one login" $names
+  for name in $(all | tail -n +2); do n=$((n + 1)); login "$name" "$((n + 1))"; done | on_links
+  # shellcheck disable=SC2046 # a list
+  wait_for 30 all_filtered $(all) || bad "they are not filtered"
+  # shellcheck disable=SC2086 # a list
+  same_as_rewritten "$SESSIONS logins" $names
+  for name in $(all | tail -n +5); do logout "$name"; done | on_links
+  # shellcheck disable=SC2086 # a list
+  same_as_rewritten "$((SESSIONS - 4)) logouts" $names
+  { logout ses1; logout ses3; login ses1 65; login ses3 66; } | on_links
+  wait_for 8 all_filtered ses1 ses2 ses3 ses4 || bad "they are not filtered"
+  # shellcheck disable=SC2086 # a list
+  same_as_rewritten "the same names again" $names
   { logout ses1; logout ses2; logout ses3; logout ses4; } | on_links
   sleep 3
+}
+same_maps_with_every_feature() {
+  local port
+  # What the file has beside lan0 and wan0.
+  for port in ten0 cus0 nni0; do veth_pair node "$port" - lan "to-$port" -; done
+  for TUNNELS in overlay srv6; do same_maps; done
 }
 programs_of() { # names...
   local name
@@ -707,6 +748,7 @@ main() {
   no_ingress_hook
   at_the_start
   left_closed
+  same_maps_with_every_feature
 }
 
 main "$@"

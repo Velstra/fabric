@@ -3687,6 +3687,43 @@ mod tests {
         assert_eq!((config.neighbors.len(), config.tunnels.len()), (2, 1));
     }
 
+    /// `session-links.sh` compares what a new link gets with what a full rewrite gives
+    /// it, under this file. A section that is not in it is not compared.
+    #[test]
+    fn every_section_is_in_the_file_of_the_comparison() {
+        const FILE: &str = include_str!("../../tests/e2e/every-feature.toml");
+        /// Fails to compile if a field is missing in the list.
+        macro_rules! are_on {
+                ($($field:ident)*) => {{
+                    let super::FileConfig { $($field),* } = toml::from_str(FILE).unwrap();
+                    let off = super::FileConfig::default();
+                    [$((stringify!($field), format!("{:?}", $field) != format!("{:?}", off.$field))),*]
+                }};
+            }
+        let sections = are_on!(
+            ha virtual_addresses conntrack state default_action drop_icmp log stateful portal
+            source_validation fail_closed blocklist blocklist_ingress_only port_rules policies
+            interfaces routes services port_forwards synproxy overlay tunnels mac_routes
+            irb_routes neighbors nd_neighbors flood_vteps ethernet_segments mac_aliases npt66
+            conntrack_sync flow_export srv6 srv6_routes srv6_local_sids srv6_floods
+            srv6_irb_routes spb
+        );
+        let off: Vec<_> = (sections.iter())
+            .filter(|(_, is_on)| !is_on)
+            .map(|(name, _)| *name)
+            .collect();
+        // This one needs a coordinator that says who forwards. Its maps name the
+        // interfaces of its own list, and a link in there is not alone.
+        assert_eq!(off, ["ha"]);
+        for other in ["overlay", "srv6"] {
+            let (before, rest) = FILE.split_once(&format!("\n# {other}: ")).unwrap();
+            let (_, after) = rest.split_once(&format!("\n# end of {other}")).unwrap();
+            let one_format = format!("{before}\n#{after}");
+            let cfg = toml::from_str::<super::FileConfig>(&one_format).unwrap();
+            cfg.resolve().unwrap();
+        }
+    }
+
     #[test]
     fn virtual_addresses_are_optional_and_must_be_unicast() {
         let resolve = |text: &str| toml::from_str::<super::FileConfig>(text).unwrap().resolve();
