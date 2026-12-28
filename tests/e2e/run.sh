@@ -1083,6 +1083,9 @@ late_link() { # the link to hl2, with everything it needs to carry traffic
   nse hl2 ip link set far2 up
   nse hlr ip link set wan2 up
   nse hl2 ip route add default via 10.42.0.1
+  # When a device comes up, the kernel adds the network of an address that it had
+  # before. That fails now and then if it has no per-CPU memory at hand.
+  nse hl2 ip -6 route replace fd42::/64 dev far2
   nse hl2 ip -6 route add default via fd42::1
 }
 
