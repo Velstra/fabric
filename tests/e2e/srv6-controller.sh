@@ -138,8 +138,10 @@ main() {
   # skips TC-redirected skbs, unlike packets received from a physical NIC.
   # Each agent registers ITSELF, the way a cloud node agent does: the wire
   # family follows the locator, and the underlay MAC is read from the interface
-  # rather than repeated by hand.
+  # rather than repeated by hand. n2 has no port for the guest, so the frame goes to its
+  # kernel, and from a veth that takes the word for the checksums.
   VELSTRA_E2E_XDP_MODE=driver agent_start h2 -- --iface under0 --node-id n2 \
+    --underlay-checksums finished \
     --underlay-iface under0 --vtep-ip 10.99.0.2 \
     --encap srv6 --srv6-locator "$LOC2" \
     --controller "$CONTROL" --orchestrator "$ADMIN" \
