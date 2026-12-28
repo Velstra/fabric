@@ -110,6 +110,9 @@
   of the interface they arrive on. Such a tag only carries a priority, which a frame
   that is bridged or handed to a port now loses. See
   [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **The source of a packet is checked before its address is translated back**, also for
+  the later fragments of a datagram and for protocols without ports, such as GRE. This
+  applies where `source_validation` or `strict_source` is on.
 - **Answers to refused packets keep the size of the packet.** A `reject` rule used to
   cut its TCP reset and its ICMPv6 message short. In generic XDP mode the checksum
   of a packet can still be open, and a virtual network card then has to find its

@@ -19,6 +19,10 @@ scenario_strict_source() {
   ss_case tun loose vxlan
   section "Strict source of an interface: no Ethernet header, no policy, SRv6"
   SS_POLICY=0 ss_case tun disable srv6
+  section "Strict source of an interface: answers that get an address translated"
+  ss_translated none
+  ss_translated port
+  ss_translated policy
 }
 
 ss_case() { # veth|tun source_validation vxlan|srv6
@@ -188,4 +192,71 @@ ss_tunnel() { # veth|tun
   else
     assert_rose "$LAST_LOG" "$snap" srv6_drop_untrusted 1 "it is counted" exact
   fi
+}
+
+# The answers to what a masquerading uplink sent go to a host behind the box before a
+# rule is asked. With the address of the server a client must not get in there as well.
+#
+#   ssa ---- ses1  ssx  up0 ---- ssu (the server)
+#                       in0 ---- sst (the host behind the box)
+ss_translated() { # none|port|policy: what checks the source
+  local name snap got=no
+  [ "$1" = none ] && got=yes
+  ns_add ssx; ns_add ssa; ns_add sst; ns_add ssu
+  nse ssx sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+  veth_pair ssa c0 - ssx ses1 -
+  veth_pair ssx up0 10.20.0.1/24 ssu under0 10.20.0.2/24
+  veth_pair ssx in0 192.168.100.254/24 sst host0 192.168.100.1/24
+  nse ssx ip route add 10.10.50.1/32 dev ses1
+  nse sst ip route add default via 192.168.100.254
+  # Known, so that the first packet finds its way.
+  nse ssx ping -c1 -W2 10.20.0.2 >/dev/null; nse ssx ping -c1 -W2 192.168.100.1 >/dev/null
+  {
+    printf '[[policy]]\nid = 7\ndefault_action = "pass"\nstateful = true\n'
+    [ "$1" = policy ] && echo 'source_validation = "strict"'
+    printf '[[interface]]\nname = "up0"\npolicy = 7\nmasquerade = true\n'
+    printf '[[interface]]\nname = "in0"\npolicy = 7\n[[interface]]\nname = "ses1"\npolicy = 7\n'
+    [ "$1" = port ] && echo 'strict_source = true'
+  } >"$WORKDIR/st.toml"
+  agent_start ssx -- --iface up0 --iface in0 --iface ses1 --config "$WORKDIR/st.toml" ||
+    { bad "agent start"; return; }
+
+  hear ssu under0
+  ss_part sst host0 ssx in0 192.168.100.1 10.20.0.2 whole asked 1
+  heard
+  assert_heard "the question of the host behind the box leaves" yes asked
+  settle
+  snap="$(snapshot "$LAST_LOG")"
+  hear sst host0
+  ss_part ssu under0 ssx up0 10.20.0.2 10.20.0.1 whole answer 1
+  ss_part ssu under0 ssx up0 10.20.0.2 10.20.0.1 first answer-first 1
+  ss_part ssu under0 ssx up0 10.20.0.2 10.20.0.1 later answer-later 1
+  heard
+  for name in answer answer-first answer-later; do
+    assert_heard "the server's $name gets to it" yes "$name"
+  done
+  settle
+  assert_rose "$LAST_LOG" "$snap" dropped_spoofed 0 "none of it counts as forged" exact
+
+  snap="$(snapshot "$LAST_LOG")"
+  hear sst host0
+  ss_part ssa c0 ssx ses1 10.20.0.2 10.20.0.1 whole forged "$SS_COUNT"
+  ss_part ssa c0 ssx ses1 10.20.0.2 10.20.0.1 later forged-later "$SS_COUNT"
+  heard
+  for name in forged forged-later; do
+    assert_heard "source checked by: $1; a client's $name gets to it: $got" "$got" "$name"
+  done
+  settle
+  if [ "$got" = no ]; then
+    assert_rose "$LAST_LOG" "$snap" dropped_spoofed $((2 * SS_COUNT)) "they count as forged" exact
+  fi
+  agent_stop
+  ip netns del ssx; ip netns del ssa; ip netns del sst; ip netns del ssu
+}
+
+ss_part() { # namespace device, namespace device it goes to, arguments for the probe...
+  local ns=$1 dev=$2 to
+  to="$(nse "$3" cat "/sys/class/net/$4/address")"
+  shift 4
+  nse "$ns" python3 -B strict-source-probe.py part "$dev" "$to" "$@"
 }

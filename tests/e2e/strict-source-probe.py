@@ -5,6 +5,8 @@ receive IPV4 IPV6 FILE       write a line with the payload of each datagram
 send DEV MAC SOURCE TAG N    N datagrams; MAC is the receiver's, or - for a tun device
 tunnel DEV MAC SOURCE TARGET INNER NAME   a tunnel packet with a frame for the MAC address
                              INNER, that tunnel-probe.py knows as NAME
+part DEV MAC SOURCE TARGET first|later|whole NAME N   N GRE packets that tunnel-probe.py knows as
+                             NAME, each whole or as this fragment of the same datagram
 reload SOCKET                have the agent read its configuration again
 """
 
@@ -30,12 +32,12 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def ip(source, target, proto, body):
+def ip(source, target, proto, body, identity=1, fragment=0):
     source, target = ipaddress.ip_address(source), ipaddress.ip_address(target)
     addresses = source.packed + target.packed
     if source.version == 6:
         return struct.pack("!IHBB", 6 << 28, len(body), proto, 64) + addresses + body
-    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(body), 1, 0, 64, proto, 0) + addresses
+    head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(body), identity, fragment, 64, proto, 0) + addresses
     return head[:10] + struct.pack("!H", checksum(head)) + head[12:] + body
 
 
@@ -85,6 +87,15 @@ def tunnel(device, to, source, target, inner_mac, name):
         put(device, to, udp(source, target, 4789, shim + inner))
 
 
+def part(device, to, source, target, which, name, count):
+    """GRE: a protocol without ports, so a fragment differs from the whole in little."""
+    body = struct.pack("!HH", 0, 0x0800) + f"<{name}>".encode()
+    body += b"\0" * (64 - len(body))
+    # More follow, or 64 bytes were before.
+    identity, fragment = {"whole": (1, 0), "first": (77, 0x2000), "later": (77, 8)}[which]
+    put(device, to, ip(source, target, 47, body, identity, fragment), int(count))
+
+
 def receive(v4, v6, path):
     ready = selectors.DefaultSelector()
     for family, address in ((socket.AF_INET, v4), (socket.AF_INET6, v6)):
@@ -105,4 +116,5 @@ def reload(path):
         print(control.recv(256).decode().strip())
 
 
-{"send": send, "tunnel": tunnel, "receive": receive, "reload": reload}[sys.argv[1]](*sys.argv[2:])
+COMMANDS = {"send": send, "tunnel": tunnel, "part": part, "receive": receive, "reload": reload}
+COMMANDS[sys.argv[1]](*sys.argv[2:])

@@ -4226,7 +4226,10 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
     // translated (an inbound NAT reply) gets the same address rewrite and is
     // routed by the kernel. It has no L4 header for policy to judge; its
     // datagram was admitted with the first fragment.
+    //
+    // Not one that the source check below refuses, here and for DP-04.
     if u16::from_be_bytes(ipv4.frags) & 0x1fff != 0
+        && !portless_is_spoofed(ctx, src_addr, dst_addr, proto)
         && frag_nat::ingress_later(
             ctx,
             u32::from_ne_bytes(src_addr),
@@ -4239,6 +4242,7 @@ fn try_velstra(ctx: &XdpContext) -> Result<u32, ()> {
     // DP-04: the reply of an address-only (portless protocol) masquerade.
     if !matches!(proto, ip_proto::TCP | ip_proto::UDP | ip_proto::ICMP)
         && u16::from_be_bytes(ipv4.frags) & 0x1fff == 0
+        && !portless_is_spoofed(ctx, src_addr, dst_addr, proto)
         && generic_nat::ingress(
             ctx,
             u32::from_ne_bytes(src_addr),
@@ -6195,6 +6199,23 @@ fn source_is_spoofed(ctx: &XdpContext, meta: &PacketMeta, ifindex: u32, strict: 
     }
 
     fib_says_spoofed(ctx, params, ifindex, strict)
+}
+
+/// The source check of [`try_velstra`] for a packet whose ports cannot be seen, or
+/// that has none, asked before its address is translated back.
+#[inline(never)]
+fn portless_is_spoofed(ctx: &XdpContext, src: [u8; 4], dst: [u8; 4], proto: u8) -> bool {
+    let ifindex = ingress::ifindex();
+    let policy = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
+    let cfg = unsafe { CONFIG.get(&policy) };
+    let rpf = source_validation(cfg.unwrap_or(&GlobalConfig::DEFAULT), ifindex);
+    rpf != SourceValidation::Disabled
+        && source_is_spoofed(
+            ctx,
+            &PacketMeta::new(src, dst, proto, 0, 0, 0),
+            ifindex,
+            rpf == SourceValidation::Strict,
+        )
 }
 
 /// Source-address validation for IPv6 — the mirror of [`source_is_spoofed`],
