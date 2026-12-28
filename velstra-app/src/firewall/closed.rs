@@ -206,20 +206,25 @@ struct Hooks {
 
 /// Close `iface`. Hooks that are on it already are switched over, so nothing
 /// passes in between. One in a mode that is not to be used on `iface` comes off
-/// first, and a filter at the TC ingress hook stands in for it. One direction is
-/// closed also if the other cannot be. After an error `hooks` has what is still on
-/// the port. That is all of them if the programs could not be loaded, but a hook
-/// that could not be switched over is gone.
+/// first, and a filter at the TC ingress hook stands in for it. If the ingress cannot
+/// be closed, the port of a guest is taken down, and the egress of another one is
+/// closed `anyway`. After an error `hooks` has what is still on the port. That is all
+/// of them if the programs could not be loaded, but a hook that could not be switched
+/// over is gone.
 fn close(
     ebpf: &mut Ebpf,
     iface: &str,
     mode: AttachMode,
     persist: Option<&Persist>,
     hooks: &mut Hooks,
+    anyway: bool,
 ) -> Result<()> {
     load(ebpf, &[CLOSED_PROGRAM, TC_PROGRAM])?;
     if_nametoindex(iface)?;
     let ingress = close_ingress(ebpf, iface, mode, persist, hooks);
+    if ingress.is_err() && !anyway {
+        return ingress;
+    }
     let egress = close_egress(ebpf, iface, persist, hooks);
     ingress.and(egress)
 }
@@ -463,7 +468,8 @@ impl Firewall {
             hooks.is_egress_closed = hooks.egress.is_some();
         }
         let persist = self.persist.as_ref();
-        let closed = close(&mut self.ebpf, name, self.attach_mode, persist, &mut hooks);
+        let (mode, anyway) = (self.attach_mode, !self.guests.close);
+        let closed = close(&mut self.ebpf, name, mode, persist, &mut hooks, anyway);
         self.put_back(name, hooks);
         closed
     }
@@ -924,7 +930,7 @@ impl Guard {
         if !self.is_open(name) || (!self.guests.close && self.ebpf.is_none()) {
             return Ok(());
         }
-        let (mode, persist) = (self.mode, self.persist.clone());
+        let (mode, persist, anyway) = (self.mode, self.persist.clone(), !self.guests.close);
         let mut hooks = Hooks {
             ingress: self.ingress.remove(name),
             egress: self.egress.remove(name),
@@ -932,7 +938,7 @@ impl Guard {
         };
         let closed = self
             .ebpf()
-            .and_then(|ebpf| close(ebpf, name, mode, persist.as_ref(), &mut hooks));
+            .and_then(|ebpf| close(ebpf, name, mode, persist.as_ref(), &mut hooks, anyway));
         // A link of the configuration keeps the way it has to its peer.
         if hooks.ingress.is_none() && self.guests.close {
             match take_down(name, self.persist.as_ref()) {
