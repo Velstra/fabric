@@ -277,7 +277,7 @@ With `--controller` the agent leaves its hooks in the kernel when it stops, cras
 
 An XDP hook that is taken over keeps its attach mode, unless `--xdp-mode` does not allow that mode or the [card does not suit it](#cards-that-get-generic-mode). The agent then takes the hook off and attaches its own. What the interface receives in between is dropped.
 
-This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning, its status says that nothing filters the node once it stops, and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it, and a second one with `--controller` ends. With a local `--config`, set `[state] persist` ([details](expiry-maintenance.md#persistence)).
+This needs a bpffs at `/sys/fs/bpf`, and kernel 6.6 for the egress hooks. Without the bpffs the agent logs a warning, its status says that nothing filters the node once it stops, and its hooks end with it. `--persist true` makes it refuse to start instead, `--persist false` switches the feature off. One agent on a host can use it, and a second one with `--controller` ends. With a local `--config`, set `[state] persist` ([details](https://github.com/Velstra/fabric/blob/main/docs/expiry-maintenance.md#persistence)).
 
 To take the filters away for good, stop the agent and run `velstra release-datapath`.
 
