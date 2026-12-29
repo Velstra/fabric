@@ -261,6 +261,8 @@ stateless() {
   stream_begins
   login ses1 1 | on_links
   client 1
+  # Without a way back, a client with rp_filter drops what arrives. Ubuntu sets it.
+  nse clients ip route add "$SERVER" dev to-1
   wait_for 6 is_filtered ses1 || bad "it is not filtered: $(query port ses1)"
   reaches_client "packets leave by a new link"
   stream_ends
