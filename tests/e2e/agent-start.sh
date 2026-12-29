@@ -277,6 +277,12 @@ stuck() {
   fi
 }
 
+# A directory in the place of the file that the agent writes. The agent saves what the
+# controller sent before it reports it. Until then that file can be there itself.
+saving_blocked() {
+  wait_for 10 grep -q 'applied controller update' "$LAST_LOG" \
+    && wait_for 5 mkdir "$STATE/applied.new" 2>/dev/null
+}
 # The configuration on disk is older than the one in force, and opens a port
 # that is closed now.
 unsaved() {
@@ -284,20 +290,30 @@ unsaved() {
   agent_end TERM
   agent_begin --iface eth0
   wait_for 20 live && wait_for 10 routed || { start_failed; return; }
-  mkdir "$STATE/applied.new"
+  if ! saving_blocked; then
+    bad "the agent can still save, so nothing here proves anything"
+    return
+  fi
   node_file $'[[policy]]\nid = 9\ndefault_action = "drop"\ndrop_icmp = true'
   sed 's/^policy = 8/policy = 9/' "$WORKDIR/nodes/n1.toml" >"$WORKDIR/nodes/.n1"
   mv "$WORKDIR/nodes/.n1" "$WORKDIR/nodes/n1.toml"
-  wait_for 10 routed_refused || bad "the update does not apply"
+  if ! wait_for 10 routed_refused; then
+    bad "the update does not apply, so nothing here proves anything"
+    rmdir "$STATE/applied.new"
+    node_file
+    return
+  fi
   if wait_for 5 grep -q 'not on disk' "$LAST_LOG"; then ok "the agent says so"; else bad "nobody hears about it"; fi
   controller_kill 1
   reboot
   agent_begin --iface eth0
   sleep 4
-  if wait_for 5 routed_refused && refused && ! live; then
-    ok "a start does not apply the older one"
-  else
+  if ! wait_for 5 routed_refused || ! refused; then
     bad "an outdated configuration opens a port"
+  elif live; then
+    bad "a start applies a configuration that is not the last one"
+  else
+    ok "a start does not apply the older one"
   fi
   controller
   wait_for 20 live || bad "the agent does not get its configuration"
