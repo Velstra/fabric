@@ -5,7 +5,7 @@
 ## [0.7.1] — 2026-12-29
 
 **This is the first published release of 0.7. It closes ways past the policy of a port,
-some of which every earlier version has. Upgrade soon**, the controllers before the
+some of which every earlier release has. Upgrade soon**, the controllers before the
 agents, and read [Upgrade from
 0.6](https://github.com/Velstra/fabric/blob/v0.7.1/docs/agent.md#upgrade-from-06) first.
 
