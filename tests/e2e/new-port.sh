@@ -639,8 +639,8 @@ during_an_update() {
   configure "$names"
   wait_for 20 rules_for u0 || { bad "the port never gets its rules"; quiet u0; return; }
   sleep 3
-  at_each_update another_port
-  for n in $(seq 1 40); do
+  at_each_update more_ports
+  for n in $(seq 1 $((40 / AT_ONCE))); do
     configure "$names" "$RULES" $((n % 2 * 20))
     sleep 3
     [ "$(updates_hit)" -lt 2 ] || break
@@ -649,7 +649,8 @@ during_an_update() {
   updates_go_on
   for n in $(seq 1 40); do
     nse node test -e "/sys/class/net/tap-u$n" || continue
-    if ! wait_for 5 filters_egress "u$n"; then
+    # What one port got as time, the others had as well.
+    if ! filters_egress "u$n" && { [ "${#closed[@]}" -gt 0 ] || ! wait_for 5 filters_egress "u$n"; }; then
       closed+=("u$n")
       hooks_of "u$n" | sed "s/^/       /"
     fi
@@ -664,16 +665,22 @@ during_an_update() {
   fi
   quiet u0
 }
-another_port() {
-  # The moment that counts is short, and on a fast machine 5 to 20 ms away.
-  sleep "0.0$(printf %02d $(($1 * 7 % ($1 > 20 ? 60 : 30))))"
-  echo "link add tap-u$1 type veth peer name eth0 netns u$1"
-  echo "link set tap-u$1 up"
+# The agent closes new ports one by one, and lets the update go on after each. One that
+# comes alone is nearly always closed before the update gets to the hooks, or comes too
+# late. Of several at once some are still open then, however fast the machine is.
+AT_ONCE=5
+more_ports() { # update
+  local n
+  for ((n = ($1 - 1) * AT_ONCE + 1; n <= $1 * AT_ONCE; n++)); do
+    echo "link add tap-u$n type veth peer name eth0 netns u$n"
+    echo "link set tap-u$n up"
+  done
 }
 updates_hit() {
-  awk '/attached egress firewall to tap-u/ { hooked[$NF] = 1 }
-    /tap-u[0-9]*: closed until/ { sub(/.* tap-/, "tap-"); sub(/:.*/, ""); n += hooked[$0] }
-    END { print n + 0 }' "$LAST_LOG"
+  awk '/gate closed for a full rewrite/ { update++ }
+    /attached egress firewall to tap-u/ { hooked[$NF] = 1 }
+    /tap-u[0-9]*: closed until/ { sub(/.* tap-/, "tap-"); sub(/:.*/, ""); if (hooked[$0]) hit[update] = 1 }
+    END { for (update in hit) n++; print n + 0 }' "$LAST_LOG"
 }
 hooks_of() { nse node bpftool net show dev "tap-$1" | grep "tap-$1("; }
 filters_egress() { [[ $(hooks_of "$1") == *"egress velstra_egress "* ]]; }
