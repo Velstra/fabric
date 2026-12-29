@@ -4,11 +4,20 @@
 
 ## [0.7.1] — 2026-12-29
 
-### Security
+**This is the first published release of 0.7. It closes ways past the policy of a port,
+some of which every earlier version has. Upgrade soon**, the controllers before the
+agents, and read [Upgrade from
+0.6](https://github.com/Velstra/fabric/blob/v0.7.1/docs/agent.md#upgrade-from-06) first.
+
+0.7.0 has a tag, but no release: one of its end-to-end tests failed because of a mistake
+in the test. Apart from the version number, the programs are the same. What is new since
+0.6 is listed under
+[0.7.0](https://github.com/Velstra/fabric/blob/v0.7.1/CHANGELOG.md#070--2026-12-29).
 
 ### Fixed
 
-### Changed
+- The end-to-end test of session links also works on a host with `rp_filter`, as Ubuntu
+  has it.
 
 ## [0.7.0] — 2026-12-29
 
