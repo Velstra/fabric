@@ -35,16 +35,18 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
-use log::{info, warn};
-use tokio::sync::{RwLock, mpsc, watch};
+use log::{error, info, warn};
+use node_files::NodeFiles;
+use readiness::Readiness;
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
-    Request, Response, Status,
+    Code, Request, Response, Status,
     transport::{
         Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
     },
@@ -52,22 +54,23 @@ use tonic::{
 use velstra_config::{
     ActionName, EncapName, FileConfig, PortRule as ConfigPortRule, ProtoName, file_config_to_proto,
 };
-use velstra_orchestrator::Topology;
+use velstra_orchestrator::{InboundDefault, Topology};
 use velstra_proto::{
-    Ack, Action, AllocateAddressRequest, AllocateAddressResponse, AllocateFloatingIpRequest,
-    AssociateFloatingIpRequest, BindPortSecurityGroupRequest, BindPortSubnetRequest,
-    Counter as ProtoCounter, CreatePortRequest, DisassociateFloatingIpRequest, Encap,
-    FloatingIpInfo, GetStatsRequest, GetStatsResponse, HostSpec, IpVrfSpec, LbMember,
-    LeaderRequest, LeaderResponse, LimitPortRequest, ListFloatingIpsRequest,
-    ListFloatingIpsResponse, ListIpVrfsRequest, ListIpVrfsResponse, ListLoadBalancersRequest,
-    ListLoadBalancersResponse, ListNodesRequest, ListNodesResponse, ListPortsRequest,
-    ListPortsResponse, ListSecurityGroupsRequest, ListSecurityGroupsResponse, ListSubnetsRequest,
-    ListSubnetsResponse, LoadBalancerSpec, MigratePortRequest, NetworkSpec, NodeConfig,
+    Ack, Action, AdoptRestoredStateRequest, AllocateAddressRequest, AllocateAddressResponse,
+    AllocateFloatingIpRequest, AssociateFloatingIpRequest, BindPortSecurityGroupRequest,
+    BindPortSubnetRequest, Counter as ProtoCounter, CreatePortRequest,
+    DisassociateFloatingIpRequest, Encap, FabricMark, FloatingIpInfo, GetStatsRequest,
+    GetStatsResponse, HostSpec, InboundDefault as ProtoInbound, IpVrfSpec, LbMember, LeaderRequest,
+    LeaderResponse, LimitPortRequest, ListFloatingIpsRequest, ListFloatingIpsResponse,
+    ListIpVrfsRequest, ListIpVrfsResponse, ListLoadBalancersRequest, ListLoadBalancersResponse,
+    ListNodesRequest, ListNodesResponse, ListPortsRequest, ListPortsResponse,
+    ListSecurityGroupsRequest, ListSecurityGroupsResponse, ListSubnetsRequest, ListSubnetsResponse,
+    LoadBalancerSpec, MigratePortRequest, NetworkSpec, NewClusterIdRequest, NodeConfig,
     NodeRequest, NodeStats, NodeSummary, PortAddrInfo, PortInfo, PortRule, Proto,
     ReleaseAddressRequest, ReleaseFloatingIpRequest, RemoveHostRequest, RemoveIpVrfRequest,
     RemoveLoadBalancerRequest, RemoveNetworkRequest, RemovePortRequest, RemoveSecurityGroupRequest,
-    RemoveSubnetRequest, SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, StatsReport,
-    SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
+    RemoveSubnetRequest, SecurityGroupInfo, SecurityGroupSpec, SetConfigRequest, SetConfigResponse,
+    StatsReport, SubnetInfo, SubnetSpec, UnbindPortAddressRequest,
     velstra_admin_client::VelstraAdminClient,
     velstra_admin_server::{VelstraAdmin, VelstraAdminServer},
     velstra_control_server::{VelstraControl, VelstraControlServer},
@@ -77,6 +80,9 @@ use velstra_proto::{
 
 mod authz;
 mod evpn;
+mod node_files;
+mod overrides;
+mod readiness;
 mod rest;
 mod topology;
 mod webhook;
@@ -126,6 +132,11 @@ struct ServeArgs {
     /// The orchestrator derives each host's config from it (Track C).
     #[arg(long)]
     topology: Option<PathBuf>,
+
+    /// Where a single controller keeps the configurations set with `admin set`.
+    /// A cluster keeps them in its log.
+    #[arg(long, default_value = "/var/lib/velstra-controller")]
+    state_dir: PathBuf,
 
     /// Seconds between rescans of the config directory / topology file.
     #[arg(long, default_value_t = 2)]
@@ -283,6 +294,20 @@ struct OrchArgs {
 
 #[derive(Debug, Subcommand)]
 enum OrchAction {
+    /// Make agents accept this cluster's state although it is older than what
+    /// they have. Run it once on the leader after restoring the cluster from a
+    /// backup or building it anew, when its state is complete again. Until then
+    /// agents keep their configuration.
+    AdoptRestoredState,
+    /// Give the cluster a new random ID. Run it on the leader as the first thing
+    /// after restoring a cluster from a backup: agents that follow the cluster of
+    /// the backup then ignore this one until `adopt-restored-state`.
+    NewClusterId {
+        /// For a cluster that waits for its first ID: go on without these
+        /// controllers, for example `--without 3`. Name all that are missing.
+        #[arg(long, value_delimiter = ',')]
+        without: Vec<u64>,
+    },
     /// Register a host (VTEP).
     AddHost(AddHostArgs),
     /// Define a network (tenant).
@@ -293,10 +318,21 @@ enum OrchAction {
         name: String,
         #[arg(long)]
         subnet: String,
+        /// Default action for traffic of ports without a security group, into
+        /// and out of the guest: `pass` (default) or `drop`.
+        #[arg(long, default_value = "pass")]
+        default_action: String,
+        /// The same for traffic into the guest alone: `allow` or `drop`.
+        #[arg(long, value_parser = parse_inbound)]
+        inbound_default: Option<InboundDefault>,
         /// Drop ICMP in this network's policy. Takes an explicit value
         /// (`--drop-icmp true` / `--drop-icmp false`); defaults to false.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
         drop_icmp: bool,
+        /// Hold the guests to the IPv6 link-local address their MAC gives.
+        /// Systems that choose one at random then have no IPv6.
+        #[arg(long)]
+        strict_link_local: bool,
     },
     /// Create a port (VM NIC); IP/MAC auto-allocated if `--ip` is omitted.
     CreatePort {
@@ -311,10 +347,17 @@ enum OrchAction {
         /// Security-group policy id (M4); omitted ⇒ defaults to the network VNI.
         #[arg(long)]
         policy: Option<u32>,
+        /// Security group to create the port in, by name.
+        #[arg(long, conflicts_with = "policy")]
+        group: Option<String>,
         /// The workload's hardware address. Omitted ⇒ derived from the address,
         /// which is right unless something above has already chosen one.
         #[arg(long)]
         mac: Option<String>,
+        /// The guest routes or hands out addresses for the network: let its
+        /// router advertisements, redirects and DHCP answers through.
+        #[arg(long)]
+        router: bool,
     },
     /// Remove a port by id.
     RemovePort {
@@ -480,9 +523,16 @@ struct AddHostArgs {
 struct AddSecurityGroupArgs {
     #[arg(long)]
     name: String,
-    /// Default action for unmatched traffic: `pass` (default) or `drop`.
+    /// Default action for unmatched traffic, into and out of the guest: `pass`
+    /// (default) or `drop`.
     #[arg(long, default_value = "pass")]
     default_action: String,
+    /// What to do with unmatched traffic into the guest, where it differs from
+    /// `--default-action`: `allow` or `drop`. With `drop` the guest may open
+    /// connections and gets their answers, but cannot be reached.
+    #[arg(long, value_parser = parse_inbound)]
+    inbound_default: Option<InboundDefault>,
+    /// Drop all ICMP, into and out of the guest.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
     drop_icmp: bool,
     #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
@@ -574,11 +624,77 @@ enum AdminAction {
 /// from the declarative topology (Track C).
 #[derive(Default)]
 struct State {
-    files: HashMap<String, NodeConfig>,
+    files: NodeFiles,
     derived: HashMap<String, NodeConfig>,
+    /// Set by operators, in a cluster by way of its log.
     overrides: HashMap<String, NodeConfig>,
     served: HashMap<String, NodeConfig>,
+    /// Nodes whose host or override someone deleted, or whose file says that they
+    /// are removed. Unless another source names them, they are served an empty
+    /// config that says it is meant.
+    emptied: HashSet<String>,
+    /// The point in the cluster's history `derived` stands for; `None` without
+    /// a cluster.
+    mark: Option<velstra_raft::Mark>,
+    /// Nodes that an agent asked for and no source names.
+    unknown: BTreeSet<String>,
+    /// Nodes whose file is not the same on all controllers, and those that
+    /// differ from this one. Only a leader knows.
+    differing: BTreeMap<String, Vec<velstra_raft::NodeId>>,
 }
+
+impl State {
+    /// What an operator should know about `node`, if anything.
+    fn problem(&self, node: &str) -> Option<String> {
+        if let Some(problem) = self.files.problems.get(node) {
+            return Some(problem.clone());
+        }
+        if let Some(members) = self.differing.get(node) {
+            return Some(format!(
+                "its file is not the same on controller {members:?}"
+            ));
+        }
+        if let Some(set) = self.overrides.get(node) {
+            return self.left_out(node, set);
+        }
+        (self.unknown.contains(node) && !self.served.contains_key(node))
+            .then(|| UNKNOWN_NODE.to_string())
+    }
+
+    /// What `node` would have without an override, and does not have with `set`.
+    fn left_out(&self, node: &str, set: &NodeConfig) -> Option<String> {
+        let beneath = (self.derived.get(node)).or_else(|| self.files.configs.get(node))?;
+        overrides::left_out(beneath, set)
+    }
+
+    fn summary(&self, node_id: &str) -> NodeSummary {
+        let from_admin = self.overrides.contains_key(node_id);
+        let source = if from_admin {
+            "admin"
+        } else if self.derived.contains_key(node_id) {
+            "derived"
+        } else if self.files.configs.contains_key(node_id)
+            || self.files.problems.contains_key(node_id)
+        {
+            "file"
+        } else {
+            "default"
+        };
+        NodeSummary {
+            node_id: node_id.to_string(),
+            version: self.served.get(node_id).map_or(0, |config| config.version),
+            from_admin,
+            source: source.to_string(),
+            problem: self.problem(node_id).unwrap_or_default(),
+        }
+    }
+}
+
+const UNKNOWN_NODE: &str = "its agent asks for a configuration, but no file, host or override \
+                            names it. If its file was deleted, put it back or write `removed = true` \
+                            into it";
+/// Agents that ask under ever new names must not fill the memory.
+const MAX_UNKNOWN: usize = 1024;
 
 struct Shared {
     state: RwLock<State>,
@@ -589,6 +705,8 @@ struct Shared {
     /// Where to persist the topology after each mutation (single-controller mode).
     /// `None` in cluster mode — Raft snapshots are the durability there.
     topology_path: Option<PathBuf>,
+    /// Where overrides are kept without a cluster.
+    overrides: Option<overrides::Store>,
     /// The embedded Raft node in **cluster mode** (Track D); `None` for a single
     /// controller. When set, the fabric is replicated: the leader serves writes,
     /// followers redirect, and `state.derived` is recomputed on every Raft apply.
@@ -618,8 +736,14 @@ struct Shared {
     /// contract as [`Self::srv6_divergence`]: `current` is the live gate, `seen` grows
     /// for a monotonic `total` and a once-per-SID log.
     srv6_irb_gated: RwLock<Srv6IrbGatedState>,
+    /// Groups and networks already named in the log for refusing unmatched
+    /// traffic into their guests by `default_action` alone.
+    closed_by_default: RwLock<BTreeSet<String>>,
     generation: AtomicU64,
     notify: watch::Sender<u64>,
+    /// Held while [`re_derive`] runs.
+    deriving: Mutex<()>,
+    readiness: Readiness,
 }
 
 /// Controller-side view of SRv6 SID divergence (Stage 1 of the EVPN-over-SRv6
@@ -654,18 +778,152 @@ impl Shared {
             topology: RwLock::new(Topology::new()),
             // In cluster mode the Raft state machine owns durability, not a file.
             topology_path: if raft.is_some() { None } else { topology_path },
+            overrides: None,
+            deriving: Mutex::new(()),
+            readiness: Readiness::new(raft.is_some()),
             raft,
             evpn_learned: RwLock::new(EvpnLearned::default()),
             stats: RwLock::new(BTreeMap::new()),
             srv6_divergence: RwLock::new(Srv6DivergenceState::default()),
             srv6_irb_gated: RwLock::new(Srv6IrbGatedState::default()),
+            closed_by_default: RwLock::new(BTreeSet::new()),
             generation: AtomicU64::new(0),
             notify: watch::channel(0).0,
         }
     }
 
+    /// Read the live fabric model, wherever this mode keeps it.
+    async fn with_topology<T>(&self, read: impl FnOnce(&Topology) -> T) -> T {
+        match &self.raft {
+            Some(raft) => read(&raft.topology().await),
+            None => read(&*self.topology.read().await),
+        }
+    }
+
     fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The config to give `node`, or why there is none to give. A config is
+    /// never made up, because an agent applies what it gets.
+    /// `has_config` is what the agent said when it asked.
+    async fn config_for(&self, node: &str, has_config: bool) -> Result<NodeConfig, Status> {
+        self.readiness
+            .check(has_config)
+            .map_err(Status::unavailable)?;
+        let state = self.state.read().await;
+        let Some(mut config) = state.served.get(node).cloned() else {
+            // The files come last, so they can only matter for a node that no
+            // other source names.
+            return Err(if !state.files.loaded {
+                Status::unavailable("the node files have not been read yet")
+            } else if let Some(problem) = state.files.problems.get(node) {
+                Status::failed_precondition(format!("node {node:?}: {problem}"))
+            } else {
+                Status::not_found(format!("node {node:?} is not known"))
+            });
+        };
+        config.mark = state.mark.map(|mark| FabricMark {
+            cluster: mark.cluster,
+            epoch: mark.epoch,
+            index: mark.index,
+        });
+        config.intentionally_empty = config.is_without_content();
+        Ok(config)
+    }
+
+    /// Note that the agent of `node`, which no source names, asks for it. That is
+    /// how a file shows up that was deleted while no controller was running.
+    async fn report_unknown(&self, node: &str) {
+        let mut state = self.state.write().await;
+        let is_new = !state.unknown.contains(node);
+        if is_new && state.unknown.len() < MAX_UNKNOWN {
+            warn!("node {node:?}: {UNKNOWN_NODE}");
+            state.unknown.insert(node.to_owned());
+        }
+    }
+
+    /// Every node this controller serves or should serve, by name.
+    async fn node_summaries(&self) -> Vec<NodeSummary> {
+        let state = self.state.read().await;
+        // A node whose file never was valid is served nothing, and is what an
+        // operator looks for here.
+        let names: BTreeSet<_> = state
+            .served
+            .keys()
+            .chain(state.files.problems.keys())
+            .chain(&state.unknown)
+            .chain(state.differing.keys())
+            .collect();
+        names.into_iter().map(|node| state.summary(node)).collect()
+    }
+
+    /// Set the config of `node` whatever its other sources say, or let go of it
+    /// with `None`. Returns whether it had one before. In a cluster every
+    /// controller does so, or none.
+    async fn set_override(&self, node: String, config: Option<NodeConfig>) -> Result<bool, Status> {
+        if let Some(raft) = &self.raft {
+            must_lead(raft)?;
+            // Without this a deletion right after the start might find nothing.
+            self.readiness.check(false).map_err(Status::unavailable)?;
+            let existed = raft.applied().await.overrides.contains_key(&node);
+            if config.is_some() || existed {
+                let config = config.as_ref().map(overrides::encode);
+                accepted(raft.set_override(node, config).await)?;
+            }
+            return Ok(existed);
+        }
+        let mut state = self.state.write().await;
+        let is_deletion = config.is_none();
+        let mut overrides = state.overrides.clone();
+        let existed = match config {
+            Some(config) => overrides.insert(node.clone(), config),
+            None => overrides.remove(&node),
+        }
+        .is_some();
+        // First on disk: what an agent got must not be gone after a restart.
+        if let Some(store) = &self.overrides
+            && (existed || !is_deletion)
+        {
+            store.save(&overrides).map_err(|e| {
+                warn!("node {node:?}: its override was not changed: {e:#}");
+                Status::failed_precondition(format!(
+                    "not changed, because it would not survive a restart: {e:#}"
+                ))
+            })?;
+        }
+        state.overrides = overrides;
+        if existed && is_deletion {
+            state.emptied.insert(node);
+        }
+        self.recompute(&mut state);
+        Ok(existed)
+    }
+
+    /// The state of the cluster in one line, for an operator.
+    async fn cluster_summary(&self) -> String {
+        let Some(raft) = &self.raft else {
+            return String::new();
+        };
+        let mark = self.state.read().await.mark.unwrap_or_default();
+        let id = match mark.cluster {
+            0 => "without an ID until every controller runs this version".to_string(),
+            id => format!("{id:016x}"),
+        };
+        let leader = match raft.current_leader() {
+            Some(leader) => format!("leader {leader}"),
+            None => "no leader".into(),
+        };
+        format!(
+            "{id}, epoch {}, entry {}, {leader}, asked controller {}",
+            mark.epoch, mark.index, raft.id
+        )
+    }
+
+    /// Make every config stream look at the state again.
+    fn wake_watchers(&self) {
+        self.notify
+            .send_replace(self.generation.load(Ordering::SeqCst));
     }
 
     /// Recompute `served` from `overrides` layered over `files`, assigning a new
@@ -674,6 +932,7 @@ impl Shared {
     fn recompute(&self, state: &mut State) {
         let nodes: HashSet<String> = state
             .files
+            .configs
             .keys()
             .chain(state.derived.keys())
             .chain(state.overrides.keys())
@@ -688,7 +947,7 @@ impl Shared {
                 .overrides
                 .get(node)
                 .or_else(|| state.derived.get(node))
-                .or_else(|| state.files.get(node))
+                .or_else(|| state.files.configs.get(node))
                 .cloned()
                 .expect("node came from files, derived, or overrides");
             let differs = state
@@ -704,37 +963,55 @@ impl Shared {
             }
         }
 
-        // A node with neither a file nor an override reverts to the default.
-        let stale: Vec<String> = state
+        // A node no source names any more, because someone deleted it. It gets
+        // an empty config that says so. If that is not certain, the node is
+        // unknown and its agent keeps what it has.
+        state.emptied.retain(|node| !nodes.contains(node));
+        state.unknown.retain(|node| !nodes.contains(node));
+        let stale: BTreeSet<String> = state
             .served
             .keys()
             .filter(|n| !nodes.contains(*n))
+            .chain(&state.emptied)
             .cloned()
             .collect();
         for node in stale {
-            let version = self.next_generation();
-            info!("node {node:?}: reverted to default (v{version})");
-            state.served.insert(
-                node,
-                NodeConfig {
+            let served = state.served.get(&node);
+            if !state.emptied.contains(&node) {
+                warn!("node {node:?}: no longer known; its agent keeps its configuration");
+                state.served.remove(&node);
+            } else if served.is_none_or(|config| !config.is_without_content()) {
+                let version = self.next_generation();
+                info!("node {node:?}: deleted, now empty (v{version})");
+                let empty = NodeConfig {
                     version,
                     ..Default::default()
-                },
-            );
-            changed = true;
+                };
+                state.served.insert(node, empty);
+                changed = true;
+            }
         }
 
         if changed {
-            let _ = self.notify.send(self.generation.load(Ordering::SeqCst));
+            self.wake_watchers();
         }
     }
 }
 
 /// Re-derive every host's config from the live topology and, if anything
 /// changed, swap it into `state.derived` and recompute. In single-controller mode
-/// it reads (and persists) the local model; in cluster mode it reads the Raft
-/// state machine's applied topology (called from the Raft apply-notification task).
+/// it reads the local model; in cluster mode it reads the Raft state machine's
+/// applied topology (called from the Raft apply-notification task).
 async fn re_derive(shared: &Shared) -> Result<()> {
+    derive(shared, None).await
+}
+
+/// [`re_derive`] after the local model was changed: write it to `save_to` once
+/// it has proved valid, and serve it only after that.
+async fn derive(shared: &Shared, save_to: Option<&Path>) -> Result<()> {
+    // A raft apply and an EVPN change can ask at once. Whoever read the older
+    // topology must not win by finishing last.
+    let _turn = shared.deriving.lock().await;
     // Fold in any EVPN-learned routes (empty/None-equivalent when the feature is
     // off, so the derived output is unchanged in that case).
     let evpn = shared.evpn_learned.read().await;
@@ -742,13 +1019,15 @@ async fn re_derive(shared: &Shared) -> Result<()> {
     // fabric would derive. Same `(topology, learned)` inputs, computed under the
     // same read of each, so the gauge can never describe a topology the served
     // configs were not derived from.
-    let (derived, divergences, irb_gated) = if let Some(raft) = &shared.raft {
+    let (derived, divergences, irb_gated, applied) = if let Some(raft) = &shared.raft {
         // Cluster mode: derive from the replicated, committed topology.
-        let topo = raft.topology().await;
+        let applied = raft.applied().await;
+        let topo = &applied.topology;
         (
-            topology::derive_configs(&topo, Some(&evpn))?,
-            topology::srv6_divergences(&topo, &evpn),
-            topology::srv6_irb_gated_sids(&topo, &evpn),
+            topology::derive_configs(topo, Some(&evpn))?,
+            topology::srv6_divergences(topo, &evpn),
+            topology::srv6_irb_gated_sids(topo, &evpn),
+            Some(applied),
         )
     } else {
         let topo = shared.topology.read().await;
@@ -756,20 +1035,81 @@ async fn re_derive(shared: &Shared) -> Result<()> {
         let divergences = topology::srv6_divergences(&topo, &evpn);
         let irb_gated = topology::srv6_irb_gated_sids(&topo, &evpn);
         // Single-controller mode: persist the mutated model atomically.
-        if let Some(path) = &shared.topology_path {
+        if let Some(path) = save_to {
             topology::save_model(&topo, path).context("persisting topology")?;
         }
-        (derived, divergences, irb_gated)
+        (derived, divergences, irb_gated, None)
     };
     drop(evpn);
+    announce_closed_by_default(shared).await;
     update_srv6_divergence(shared, divergences).await;
     update_srv6_irb_gated(shared, irb_gated).await;
     let mut state = shared.state.write().await;
-    if state.derived != derived {
+    let overrides = match applied {
+        Some(applied) => {
+            let known_cluster = applied.mark.map_or(0, |mark| mark.cluster);
+            if state.mark.map_or(0, |mark| mark.cluster) != known_cluster {
+                info!("the cluster's ID is {known_cluster:016x}");
+                // Agents that have a configuration without it get it again.
+                shared.wake_watchers();
+            }
+            state.mark = applied.mark;
+            decode_overrides(&applied.overrides)
+        }
+        None => state.overrides.clone(),
+    };
+    if state.derived != derived || state.overrides != overrides {
+        let State {
+            derived: old_derived,
+            overrides: old_overrides,
+            emptied,
+            ..
+        } = &mut *state;
+        let gone = (old_derived
+            .keys()
+            .filter(|node| !derived.contains_key(*node)))
+        .chain(
+            old_overrides
+                .keys()
+                .filter(|node| !overrides.contains_key(*node)),
+        );
+        emptied.extend(gone.cloned());
         state.derived = derived;
+        state.overrides = overrides;
         shared.recompute(&mut state);
     }
     Ok(())
+}
+
+fn decode_overrides(overrides: &BTreeMap<String, String>) -> HashMap<String, NodeConfig> {
+    let mut configs = HashMap::new();
+    for (node, text) in overrides {
+        match overrides::decode(text) {
+            Ok(config) => {
+                configs.insert(node.clone(), config);
+            }
+            Err(e) => error!("node {node:?}: cannot read its override: {e:#}"),
+        }
+    }
+    configs
+}
+
+/// Name every group and network whose guests refuse unmatched traffic only
+/// because of `default_action`, once each. 0.5.0 and 0.6.0 let it in.
+async fn announce_closed_by_default(shared: &Shared) {
+    let closed = shared
+        .with_topology(Topology::closed_by_default_action)
+        .await;
+    let mut seen = shared.closed_by_default.write().await;
+    for name in closed {
+        if seen.insert(name.clone()) {
+            warn!(
+                "{name}: default_action also refuses unmatched traffic into its guests, which \
+                 0.5.0 and 0.6.0 let in; add rules for what they serve, or set \
+                 inbound_default to \"drop\" to confirm this or to \"allow\" to open them"
+            );
+        }
+    }
 }
 
 /// Fold a fresh divergence snapshot into `Shared`, announcing any newly-seen
@@ -824,54 +1164,6 @@ fn same_except_version(a: &NodeConfig, b: &NodeConfig) -> bool {
     a == b
 }
 
-/// Load every `<node>.toml` in `dir` into version-less `NodeConfig`s.
-fn load_dir(dir: &Path) -> Result<HashMap<String, NodeConfig>> {
-    let mut out = HashMap::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        let Some(node_id) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        match load_node_file(&path) {
-            Ok(cfg) => {
-                out.insert(node_id.to_string(), cfg);
-            }
-            Err(e) => warn!("ignoring {}: {e}", path.display()),
-        }
-    }
-    Ok(out)
-}
-
-/// Read and validate one node TOML file into a version-less `NodeConfig`.
-fn load_node_file(path: &Path) -> Result<NodeConfig> {
-    let text = std::fs::read_to_string(path).context("reading file")?;
-    let file: FileConfig = toml::from_str(&text).context("parse error")?;
-    file.resolve().context("invalid config")?; // validate before serving
-    Ok(file_config_to_proto(&file, 0))
-}
-
-/// Background task: rescan the per-node config directory and recompute on change.
-/// (The topology is seeded once at startup and then owned by the orchestration
-/// API, so it is not polled from disk here.)
-async fn poll_loop(shared: Arc<Shared>, dir: PathBuf, interval: Duration) {
-    loop {
-        tokio::time::sleep(interval).await;
-        match load_dir(&dir) {
-            Ok(files) => {
-                let mut state = shared.state.write().await;
-                if state.files != files {
-                    state.files = files;
-                    shared.recompute(&mut state);
-                }
-            }
-            Err(e) => warn!("config reload failed: {e}"),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Agent-facing service
 // ---------------------------------------------------------------------------
@@ -888,7 +1180,10 @@ impl VelstraControl for ControlSvc {
         request: Request<NodeRequest>,
     ) -> Result<Response<NodeConfig>, Status> {
         let caller = caller_of(&request);
-        let node = request.into_inner().node_id;
+        let NodeRequest {
+            node_id: node,
+            has_config,
+        } = request.into_inner();
         // A node's derived config exposes the whole fabric from its vantage — peer
         // VTEP IPs, underlay/neighbour MACs and inner IPs, policy/SG rules — so a
         // read must be scoped to the caller's own host, mirroring the write path
@@ -897,12 +1192,12 @@ impl VelstraControl for ControlSvc {
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("get config for node {node:?}")));
         }
-        let cfg = self.shared.state.read().await.served.get(&node).cloned();
-        info!(
-            "GetConfig({node:?}) -> {}",
-            if cfg.is_some() { "config" } else { "default" }
-        );
-        Ok(Response::new(cfg.unwrap_or_default()))
+        let config = self.shared.config_for(&node, has_config).await;
+        match &config {
+            Ok(config) => info!("GetConfig({node:?}) -> v{}", config.version),
+            Err(status) => info!("GetConfig({node:?}) -> {}", status.message()),
+        }
+        config.map(Response::new)
     }
 
     type WatchConfigStream = ReceiverStream<Result<NodeConfig, Status>>;
@@ -912,35 +1207,60 @@ impl VelstraControl for ControlSvc {
         request: Request<NodeRequest>,
     ) -> Result<Response<Self::WatchConfigStream>, Status> {
         let caller = caller_of(&request);
-        let node = request.into_inner().node_id;
+        let NodeRequest {
+            node_id: node,
+            has_config,
+        } = request.into_inner();
         // Same scoping as get_config: a node may only watch its own config stream.
         if !self.authz.allow_host(&caller, &node) {
             return Err(deny(&format!("watch config for node {node:?}")));
         }
-        info!("WatchConfig({node:?}) subscribed");
         let shared = self.shared.clone();
+        // Before the first look, so that no change falls in between.
         let mut notify = shared.notify.subscribe();
+        // An agent that gets no config is told so at once and asks elsewhere.
+        let first = match shared.config_for(&node, has_config).await {
+            Ok(first) => first,
+            Err(status) => {
+                info!("WatchConfig({node:?}) refused: {}", status.message());
+                if status.code() == Code::NotFound {
+                    shared.report_unknown(&node).await;
+                }
+                return Err(status);
+            }
+        };
+        info!("WatchConfig({node:?}) subscribed");
         let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            let mut last_sent = u64::MAX;
+            let id_of = |config: &NodeConfig| (config.version, config.mark.map(|m| m.cluster));
+            let mut last_sent = id_of(&first);
+            if tx.send(Ok(first)).await.is_err() {
+                return;
+            }
             loop {
-                let cfg = shared
-                    .state
-                    .read()
-                    .await
-                    .served
-                    .get(&node)
-                    .cloned()
-                    .unwrap_or_default();
-                if cfg.version != last_sent {
-                    last_sent = cfg.version;
-                    if tx.send(Ok(cfg)).await.is_err() {
-                        break; // agent disconnected
-                    }
+                tokio::select! {
+                    changed = notify.changed() => if changed.is_err() {
+                        break; // controller shutting down
+                    },
+                    // Without this, an agent that left would keep its task
+                    // until the next change.
+                    _ = tx.closed() => break,
                 }
-                if notify.changed().await.is_err() {
-                    break; // controller shutting down
+                let config = match shared.config_for(&node, has_config).await {
+                    Ok(config) if id_of(&config) == last_sent => continue,
+                    Ok(config) => config,
+                    // Nobody knows better, so the agent may as well stay.
+                    Err(status) if status.code() != Code::Unavailable => continue,
+                    Err(status) => {
+                        info!("WatchConfig({node:?}) ended: {}", status.message());
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                };
+                last_sent = id_of(&config);
+                if tx.send(Ok(config)).await.is_err() {
+                    break; // agent disconnected
                 }
             }
         });
@@ -996,7 +1316,7 @@ impl VelstraAdmin for AdminSvc {
     async fn set_config(
         &self,
         request: Request<SetConfigRequest>,
-    ) -> Result<Response<Ack>, Status> {
+    ) -> Result<Response<SetConfigResponse>, Status> {
         let caller = caller_of(&request);
         let req = request.into_inner();
         // A per-node config override is a write scoped to that node.
@@ -1011,10 +1331,21 @@ impl VelstraAdmin for AdminSvc {
             return Err(Status::invalid_argument(format!("invalid config: {e}")));
         }
         info!("admin SetConfig({:?})", req.node_id);
-        let mut state = self.shared.state.write().await;
-        state.overrides.insert(req.node_id, config);
-        self.shared.recompute(&mut state);
-        Ok(Response::new(Ack { ok: true }))
+        // These are the controller's to say, not the sender's.
+        let config = NodeConfig {
+            mark: None,
+            intentionally_empty: false,
+            ..config
+        };
+        let warning = {
+            let state = self.shared.state.read().await;
+            state.left_out(&req.node_id, &config).unwrap_or_default()
+        };
+        if !warning.is_empty() {
+            warn!("node {:?}: {warning}", req.node_id);
+        }
+        self.shared.set_override(req.node_id, Some(config)).await?;
+        Ok(Response::new(SetConfigResponse { ok: true, warning }))
     }
 
     async fn delete_config(&self, request: Request<NodeRequest>) -> Result<Response<Ack>, Status> {
@@ -1024,11 +1355,7 @@ impl VelstraAdmin for AdminSvc {
             return Err(deny(&format!("delete config for node {node:?}")));
         }
         info!("admin DeleteConfig({node:?})");
-        let mut state = self.shared.state.write().await;
-        let existed = state.overrides.remove(&node).is_some();
-        if existed {
-            self.shared.recompute(&mut state);
-        }
+        let existed = self.shared.set_override(node, None).await?;
         Ok(Response::new(Ack { ok: existed }))
     }
 
@@ -1062,29 +1389,9 @@ impl VelstraAdmin for AdminSvc {
         &self,
         _request: Request<ListNodesRequest>,
     ) -> Result<Response<ListNodesResponse>, Status> {
-        let state = self.shared.state.read().await;
-        let nodes = state
-            .served
-            .iter()
-            .map(|(node_id, cfg)| {
-                let source = if state.overrides.contains_key(node_id) {
-                    "admin"
-                } else if state.derived.contains_key(node_id) {
-                    "derived"
-                } else if state.files.contains_key(node_id) {
-                    "file"
-                } else {
-                    "default"
-                };
-                NodeSummary {
-                    node_id: node_id.clone(),
-                    version: cfg.version,
-                    from_admin: state.overrides.contains_key(node_id),
-                    source: source.to_string(),
-                }
-            })
-            .collect();
-        Ok(Response::new(ListNodesResponse { nodes }))
+        let nodes = self.shared.node_summaries().await;
+        let cluster = self.shared.cluster_summary().await;
+        Ok(Response::new(ListNodesResponse { nodes, cluster }))
     }
 }
 
@@ -1127,11 +1434,35 @@ fn raft_network_spec(s: NetworkSpec) -> velstra_raft::NetworkSpec {
         vni: s.vni,
         name: s.name.clone(),
         subnet: s.subnet.clone(),
-        default_action: match s.default_action() {
-            Action::Drop => ActionName::Drop,
-            Action::Pass => ActionName::Pass,
-        },
+        default_action: action_from_proto(s.default_action()),
+        inbound_default: inbound_from_proto(s.inbound_default()),
         drop_icmp: s.drop_icmp,
+        strict_link_local: s.strict_link_local,
+    }
+}
+
+fn inbound_from_proto(d: ProtoInbound) -> Option<InboundDefault> {
+    match d {
+        ProtoInbound::Unspecified => None,
+        ProtoInbound::Allow => Some(InboundDefault::Allow),
+        ProtoInbound::Drop => Some(InboundDefault::Drop),
+    }
+}
+
+pub(crate) fn inbound_to_proto(d: Option<InboundDefault>) -> ProtoInbound {
+    match d {
+        None => ProtoInbound::Unspecified,
+        Some(InboundDefault::Allow) => ProtoInbound::Allow,
+        Some(InboundDefault::Drop) => ProtoInbound::Drop,
+    }
+}
+
+/// `allow` or `drop`, as the command line and the REST gateway spell it.
+pub(crate) fn parse_inbound(text: &str) -> Result<InboundDefault> {
+    match text {
+        "allow" => Ok(InboundDefault::Allow),
+        "drop" => Ok(InboundDefault::Drop),
+        other => bail!("unknown inbound_default {other:?} (use allow or drop)"),
     }
 }
 
@@ -1227,6 +1558,7 @@ fn raft_security_group_spec(s: SecurityGroupSpec) -> velstra_raft::SecurityGroup
     velstra_raft::SecurityGroupSpec {
         name: s.name.clone(),
         default_action: action_from_proto(s.default_action()),
+        inbound_default: inbound_from_proto(s.inbound_default()),
         egress_default_drop: s.egress_default_drop,
         drop_icmp: s.drop_icmp,
         stateful: s.stateful,
@@ -1306,9 +1638,10 @@ fn sg_to_info(g: &velstra_orchestrator::SecurityGroup) -> SecurityGroupInfo {
         name: g.name.clone(),
         policy_id: g.policy_id(),
         default_action: action_to_proto(g.default_action) as i32,
-        egress_default_drop: g.egress_default_drop,
+        egress_default_drop: g.closes_inbound(),
+        inbound_default: inbound_to_proto(g.inbound_default) as i32,
         drop_icmp: g.drop_icmp,
-        stateful: g.stateful,
+        stateful: g.tracks_connections(),
         blocklist: g.blocklist.clone(),
         rules: g.rules.iter().map(proto_rule_from_config).collect(),
     }
@@ -1323,6 +1656,7 @@ fn port_record_to_info(p: velstra_raft::PortRecord) -> PortInfo {
         mac: p.mac,
         tap: p.tap,
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -1394,6 +1728,65 @@ fn fip_record_to_info(r: velstra_raft::FloatingIpRecord) -> FloatingIpInfo {
     }
 }
 
+/// Writes go to the leader.
+fn must_lead(raft: &velstra_raft::RaftNode) -> Result<(), Status> {
+    if raft.is_leader() {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(format!(
+        "not the leader; current leader is node {:?} — send writes there",
+        raft.current_leader()
+    )))
+}
+
+/// Whether the cluster took a change of its settings.
+fn accepted(answer: Result<velstra_raft::TopoResponse>) -> Result<(), Status> {
+    let answer = answer.map_err(|e| Status::unavailable(format!("{e:#}")))?;
+    match answer.error {
+        Some(error) => Err(Status::aborted(error)),
+        None => Ok(()),
+    }
+}
+
+/// The policy id a new port gets: the group named, or the id given.
+///
+/// Resolved before the request is replicated, so that the log keeps its format
+/// and controllers of different versions apply the same thing.
+pub(crate) async fn port_policy(
+    shared: &Shared,
+    policy: Option<u32>,
+    group: Option<&str>,
+) -> Result<Option<u32>> {
+    let Some(name) = group else {
+        return Ok(policy);
+    };
+    let id = shared
+        .with_topology(|t| t.security_group(name).map(|g| g.policy_id()))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("unknown security group {name:?}"))?;
+    if policy.is_some_and(|given| given != id) {
+        bail!("policy and security_group name different policies");
+    }
+    Ok(Some(id))
+}
+
+/// Creating a port that exists returns it as it is. Whoever asked for a group
+/// must not take that for the group being in force.
+pub(crate) async fn check_port_group(shared: &Shared, port_id: &str, group: &str) -> Result<()> {
+    let bound = shared
+        .with_topology(|t| {
+            let wanted = t.security_group(group).map(|g| g.policy_id());
+            t.ports()
+                .iter()
+                .any(|p| p.id == port_id && wanted.is_some() && p.policy == wanted)
+        })
+        .await;
+    if !bound {
+        bail!("port {port_id:?} exists and is not in security group {group:?}; bind it instead");
+    }
+    Ok(())
+}
+
 /// Apply a fabric mutation, in whichever mode the controller runs:
 /// - **cluster mode**: propose through Raft (leader only; a follower returns a
 ///   redirect to the current leader). The Raft apply-notification task re-derives.
@@ -1403,12 +1796,7 @@ async fn propose(
     req: velstra_raft::TopoRequest,
 ) -> Result<velstra_raft::TopoResponse, Status> {
     if let Some(raft) = &shared.raft {
-        if !raft.is_leader() {
-            return Err(Status::failed_precondition(format!(
-                "not the leader; current leader is node {:?} — send writes there",
-                raft.current_leader()
-            )));
-        }
+        must_lead(raft)?;
         raft.propose(req)
             .await
             .map_err(|e| Status::internal(e.to_string()))
@@ -1417,7 +1805,7 @@ async fn propose(
             let mut topo = shared.topology.write().await;
             velstra_raft::apply(&mut topo, &req)
         };
-        re_derive(shared)
+        derive(shared, shared.topology_path.as_deref())
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(resp)
@@ -1433,6 +1821,7 @@ fn port_to_info(p: &velstra_orchestrator::Port) -> PortInfo {
         mac: fmt_mac(p.mac),
         tap: p.tap.clone(),
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -1511,6 +1900,9 @@ impl VelstraOrchestrator for OrchestratorSvc {
             return Err(deny(&format!("create ports on host {:?}", req.host)));
         }
         info!("CreatePort(vni {} on {:?})", req.network, req.host);
+        let policy = port_policy(&self.shared, req.policy, req.security_group.as_deref())
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resp = propose(
             &self.shared,
             velstra_raft::TopoRequest::CreatePort {
@@ -1518,8 +1910,9 @@ impl VelstraOrchestrator for OrchestratorSvc {
                 host: req.host,
                 tap: req.tap,
                 ip: (!req.ip.is_empty()).then_some(req.ip),
-                policy: req.policy,
+                policy,
                 mac: req.mac,
+                router: req.router,
             },
         )
         .await?;
@@ -1529,6 +1922,11 @@ impl VelstraOrchestrator for OrchestratorSvc {
         let port = resp
             .port
             .ok_or_else(|| Status::internal("create_port returned no port"))?;
+        if let Some(group) = &req.security_group {
+            check_port_group(&self.shared, &port.id, group)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
         Ok(Response::new(port_record_to_info(port)))
     }
 
@@ -1631,6 +2029,46 @@ impl VelstraOrchestrator for OrchestratorSvc {
         Ok(Response::new(ListPortsResponse { ports }))
     }
 
+    async fn adopt_restored_state(
+        &self,
+        request: Request<AdoptRestoredStateRequest>,
+    ) -> Result<Response<Ack>, Status> {
+        if !self.authz.allow_admin(&caller_of(&request)) {
+            return Err(deny("adopt a restored state (admin only)"));
+        }
+        warn!("AdoptRestoredState: agents will go back to this cluster's state");
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Status::failed_precondition("this controller's clock is before 1970"))?
+            .as_secs();
+        let Some(raft) = &self.shared.raft else {
+            let reason = "only a cluster has a state to restore";
+            return Err(Status::failed_precondition(reason));
+        };
+        must_lead(raft)?;
+        accepted(raft.adopt_restored_state(epoch).await)?;
+        Ok(Response::new(Ack { ok: true }))
+    }
+
+    async fn new_cluster_id(
+        &self,
+        request: Request<NewClusterIdRequest>,
+    ) -> Result<Response<Ack>, Status> {
+        if !self.authz.allow_admin(&caller_of(&request)) {
+            return Err(deny("give the cluster a new ID (admin only)"));
+        }
+        let Some(raft) = &self.shared.raft else {
+            return Err(Status::failed_precondition("only a cluster has an ID"));
+        };
+        must_lead(raft)?;
+        let mut without = request.into_inner().without;
+        without.sort_unstable();
+        without.dedup();
+        accepted(raft.set_new_id(&without).await)?;
+        warn!("NewClusterId: the cluster has a new ID, given without controller {without:?}");
+        Ok(Response::new(Ack { ok: true }))
+    }
+
     async fn remove_host(
         &self,
         request: Request<RemoveHostRequest>,
@@ -1641,7 +2079,8 @@ impl VelstraOrchestrator for OrchestratorSvc {
             return Err(deny(&format!("remove host {id:?}")));
         }
         info!("RemoveHost({id:?})");
-        let resp = propose(&self.shared, velstra_raft::TopoRequest::RemoveHost { id }).await?;
+        let request = velstra_raft::TopoRequest::RemoveHost { id, instead: None };
+        let resp = propose(&self.shared, request).await?;
         if !resp.ok {
             return Err(Status::failed_precondition(resp.error.unwrap_or_default()));
         }
@@ -2379,6 +2818,20 @@ fn rest_tls(args: &ServeArgs) -> Result<Option<Arc<rustls::ServerConfig>>> {
     )
 }
 
+/// A peer from which nothing arrived for this long is probed with an HTTP/2
+/// ping, and its connection is closed if no answer comes within the timeout. A
+/// config stream may be quiet for days, so without the probe a node that lost
+/// power would stay connected.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The base of every gRPC server of this process.
+fn grpc_server() -> Server {
+    Server::builder()
+        .http2_keepalive_interval(Some(KEEP_ALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(KEEP_ALIVE_TIMEOUT))
+}
+
 async fn serve(args: ServeArgs) -> Result<()> {
     if args.config_dir.is_none() && args.topology.is_none() && args.node_id.is_none() {
         bail!("provide --config-dir, --topology, or --node-id (cluster mode)");
@@ -2418,6 +2871,11 @@ async fn serve(args: ServeArgs) -> Result<()> {
         );
         if let Some(dir) = &args.raft_dir {
             info!("raft snapshots persisted under {}", dir.display());
+        } else {
+            warn!(
+                "no --raft-dir: the fabric is only in memory. If all controllers stop, it is \
+                 lost and has to be built anew; nodes keep their last configuration until then"
+            );
         }
         let raft_addr = args
             .raft_listen
@@ -2426,7 +2884,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         let svc = node.service();
         tokio::spawn(async move {
             info!("raft peer service listening on {raft_addr}");
-            let mut builder = Server::builder();
+            let mut builder = grpc_server();
             if let Some(tls) = server_tls {
                 match builder.tls_config(tls) {
                     Ok(b) => builder = b,
@@ -2446,7 +2904,23 @@ async fn serve(args: ServeArgs) -> Result<()> {
         None
     };
 
-    let shared = Arc::new(Shared::new(args.topology.clone(), raft.clone()));
+    let mut shared = Shared::new(args.topology.clone(), raft.clone());
+    let store = overrides::Store::new(&args.state_dir);
+    if raft.is_none() {
+        let overrides = store.load().await?;
+        if !overrides.is_empty() {
+            let (count, path) = (overrides.len(), store.path());
+            info!("loaded {count} override(s) from {}", path.display());
+        }
+        shared.state.get_mut().overrides = overrides;
+        shared.overrides = Some(store);
+    } else {
+        store.leave_to_cluster(args.raft_dir.as_deref())?;
+    }
+    let shared = Arc::new(shared);
+    if args.wren_socket.is_some() {
+        shared.readiness.wait_for_routes();
+    }
 
     // Single-controller mode: load the topology file (the persistent store).
     if raft.is_none()
@@ -2478,33 +2952,30 @@ async fn serve(args: ServeArgs) -> Result<()> {
         });
     }
 
-    // Synchronous initial load so the first agent gets a real config.
-    {
-        let mut state = shared.state.write().await;
-        if let Some(dir) = &args.config_dir {
-            match load_dir(dir) {
-                Ok(files) => {
-                    info!(
-                        "loaded {} node config(s) from {}",
-                        files.len(),
-                        dir.display()
-                    );
-                    state.files = files;
-                }
-                Err(e) => warn!("initial config load failed: {e}"),
+    // Load everything before the first agent can ask. Until the directory can be
+    // read, only nodes that another source names are served.
+    match &args.config_dir {
+        Some(dir) => {
+            node_files::refresh(&shared, dir).await;
+            let files = &shared.state.read().await.files;
+            if files.loaded {
+                let count = files.configs.len();
+                info!("loaded {count} node config(s) from {}", dir.display());
             }
         }
-        let evpn = shared.evpn_learned.read().await;
-        state.derived = if let Some(raft) = &shared.raft {
-            topology::derive_configs(&raft.topology().await, Some(&evpn))
-                .context("deriving topology")?
-        } else {
-            let topo = shared.topology.read().await;
-            topology::derive_configs(&topo, Some(&evpn)).context("deriving topology")?
-        };
-        drop(evpn);
+        None => shared.state.write().await.files.loaded = true,
+    }
+    re_derive(&shared).await.context("deriving topology")?;
+    {
+        let mut state = shared.state.write().await;
         shared.recompute(&mut state);
     }
+    if let Some(raft) = &raft {
+        tokio::spawn(readiness::follow_cluster(shared.clone(), raft.clone()));
+    }
+    // What the topology file or the replicated snapshot already holds. A log
+    // entry replayed later goes through `re_derive`.
+    announce_closed_by_default(&shared).await;
 
     // Bootstrap the cluster (run once, on one node). On a restart the cluster is
     // already initialised — bootstrapping again is a harmless no-op, so a failure
@@ -2520,7 +2991,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     }
 
     if let Some(dir) = &args.config_dir {
-        tokio::spawn(poll_loop(
+        tokio::spawn(node_files::watch(
             shared.clone(),
             dir.clone(),
             Duration::from_secs(args.poll_interval.max(1)),
@@ -2532,6 +3003,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
     // unset the controller behaves exactly as before.
     if let Some(socket) = &args.wren_socket {
         tokio::spawn(evpn::run_evpn_monitor(socket.clone(), shared.clone()));
+        tokio::spawn(evpn::settled::wait_for_routes(
+            socket.clone(),
+            shared.clone(),
+        ));
     }
 
     // Admin + orchestrator server on its own (localhost-by-default) port. It
@@ -2561,7 +3036,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let admin_shared = shared.clone();
     tokio::spawn(async move {
         info!("admin/orchestrator API listening on {admin_addr}");
-        let mut builder = Server::builder();
+        let mut builder = grpc_server();
         if let Some(tls) = admin_tls {
             match builder.tls_config(tls) {
                 Ok(b) => builder = b,
@@ -2661,12 +3136,13 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .listen
         .parse()
         .with_context(|| format!("invalid listen address {:?}", args.listen))?;
-    let mut builder = Server::builder();
+    let mut builder = grpc_server();
     if let Some(tls) = server_tls(&args)? {
         builder = builder.tls_config(tls).context("configuring TLS")?;
     }
     info!("agent API listening on {addr}");
     let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
+    let stopped = shared.clone();
     let server = builder
         .add_service(VelstraControlServer::new(ControlSvc {
             shared,
@@ -2674,6 +3150,8 @@ async fn serve(args: ServeArgs) -> Result<()> {
         }))
         .serve_with_shutdown(addr, async move {
             shutdown_signal().await;
+            stopped.readiness.stop();
+            stopped.wake_watchers();
             let _ = stopping_tx.send(());
         });
     tokio::pin!(server);
@@ -2707,10 +3185,18 @@ async fn shutdown_signal() {
     }
 }
 
+/// Longest wait of a command for its connection, TLS included.
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval and timeout of the probe while a command waits for its answer.
+const CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(5);
+
 /// Build a channel to the admin/orchestrator endpoint, with optional (m)TLS.
 async fn client_channel(endpoint: &str, tls: &ClientTls) -> Result<Channel> {
-    let mut ep: Endpoint =
-        Channel::from_shared(endpoint.to_string()).context("invalid endpoint")?;
+    // A controller that went silent must end the command, not hang it.
+    let mut ep: Endpoint = Channel::from_shared(endpoint.to_string())
+        .context("invalid endpoint")?
+        .http2_keep_alive_interval(CLIENT_KEEP_ALIVE)
+        .keep_alive_timeout(CLIENT_KEEP_ALIVE);
     if let Some(ca) = &tls.tls_ca {
         let ca = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
         let mut cfg = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca));
@@ -2725,8 +3211,9 @@ async fn client_channel(endpoint: &str, tls: &ClientTls) -> Result<Channel> {
         }
         ep = ep.tls_config(cfg).context("client TLS config")?;
     }
-    ep.connect()
+    tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, ep.connect())
         .await
+        .with_context(|| format!("connecting to {endpoint} timed out"))?
         .with_context(|| format!("connecting to {endpoint}"))
 }
 
@@ -2751,11 +3238,15 @@ async fn admin(args: AdminArgs) -> Result<()> {
                 bail!("controller rejected the config");
             }
             println!("set config for node {node:?}");
+            if !ack.warning.is_empty() {
+                println!("warning: {}", ack.warning);
+            }
         }
         AdminAction::Delete { node } => {
             let ack = client
                 .delete_config(NodeRequest {
                     node_id: node.clone(),
+                    ..Default::default()
                 })
                 .await?
                 .into_inner();
@@ -2766,9 +3257,15 @@ async fn admin(args: AdminArgs) -> Result<()> {
         }
         AdminAction::List => {
             let resp = client.list_nodes(ListNodesRequest {}).await?.into_inner();
-            println!("{:<20} {:>8}  source", "node", "version");
+            if !resp.cluster.is_empty() {
+                println!("cluster {}", resp.cluster);
+            }
+            println!("{:<20} {:>8}  {:<8} problem", "node", "version", "source");
             for node in resp.nodes {
-                println!("{:<20} {:>8}  {}", node.node_id, node.version, node.source);
+                println!(
+                    "{:<20} {:>8}  {:<8} {}",
+                    node.node_id, node.version, node.source, node.problem
+                );
             }
         }
     }
@@ -2812,15 +3309,20 @@ async fn orch(args: OrchArgs) -> Result<()> {
             vni,
             name,
             subnet,
+            default_action,
+            inbound_default,
             drop_icmp,
+            strict_link_local,
         } => {
             client
                 .add_network(NetworkSpec {
                     vni,
                     name,
                     subnet,
-                    default_action: Action::Pass as i32,
+                    default_action: parse_default_action(&default_action)? as i32,
+                    inbound_default: inbound_to_proto(inbound_default) as i32,
                     drop_icmp,
+                    strict_link_local,
                 })
                 .await?;
             println!("added network vni {vni}");
@@ -2831,7 +3333,9 @@ async fn orch(args: OrchArgs) -> Result<()> {
             tap,
             ip,
             policy,
+            group,
             mac,
+            router,
         } => {
             let port = client
                 .create_port(CreatePortRequest {
@@ -2841,6 +3345,8 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     ip: ip.unwrap_or_default(),
                     policy,
                     mac,
+                    security_group: group,
+                    router,
                 })
                 .await?
                 .into_inner();
@@ -2866,6 +3372,31 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 port.id, port.ip, port.mac, port.host, port.tap
             );
         }
+        OrchAction::AdoptRestoredState => {
+            client
+                .adopt_restored_state(AdoptRestoredStateRequest {})
+                .await?;
+            println!(
+                "Agents now accept this cluster's state, also where it is older than what they \
+                 have. Guests' ports that it does not name are closed. Until now agents ignored \
+                 it wherever it was older."
+            );
+        }
+        OrchAction::NewClusterId { without } => {
+            let is_first = !without.is_empty();
+            client
+                .new_cluster_id(NewClusterIdRequest { without })
+                .await?;
+            println!(
+                "The cluster has a new ID.{}",
+                if is_first {
+                    ""
+                } else {
+                    " Agents that followed the old one ignore this cluster now. When its \
+                     fabric is complete, run `adopt-restored-state`."
+                }
+            );
+        }
         OrchAction::ListPorts => {
             let resp = client.list_ports(ListPortsRequest {}).await?.into_inner();
             println!(
@@ -2882,17 +3413,14 @@ async fn orch(args: OrchArgs) -> Result<()> {
         OrchAction::AddSecurityGroup(AddSecurityGroupArgs {
             name,
             default_action,
+            inbound_default,
             drop_icmp,
             stateful,
             allow,
             deny,
             block,
         }) => {
-            let default_action = match default_action.as_str() {
-                "pass" => Action::Pass,
-                "drop" => Action::Drop,
-                other => bail!("unknown default_action {other:?} (use pass or drop)"),
-            };
+            let default_action = parse_default_action(&default_action)?;
             let mut rules = Vec::new();
             for spec in &allow {
                 rules.push(parse_cli_rule(spec, Action::Pass)?);
@@ -2905,6 +3433,7 @@ async fn orch(args: OrchArgs) -> Result<()> {
                     name: name.clone(),
                     default_action: default_action as i32,
                     egress_default_drop: false,
+                    inbound_default: inbound_to_proto(inbound_default) as i32,
                     drop_icmp,
                     stateful,
                     blocklist: block,
@@ -2928,9 +3457,27 @@ async fn orch(args: OrchArgs) -> Result<()> {
                 .list_security_groups(ListSecurityGroupsRequest {})
                 .await?
                 .into_inner();
-            println!("{:<24} {:>12}  rules", "name", "policy_id");
+            println!(
+                "{:<24} {:>12}  {:<14} {:<15} rules",
+                "name", "policy_id", "default_action", "inbound_default"
+            );
             for g in resp.groups {
-                println!("{:<24} {:>12}  {}", g.name, g.policy_id, g.rules.len());
+                let inbound = match (g.inbound_default(), g.egress_default_drop) {
+                    (ProtoInbound::Unspecified, true) => "drop (implied)",
+                    (_, true) => "drop",
+                    (_, false) => "allow",
+                };
+                println!(
+                    "{:<24} {:>12}  {:<14} {:<15} {}",
+                    g.name,
+                    g.policy_id,
+                    match g.default_action() {
+                        Action::Pass => "pass",
+                        Action::Drop => "drop",
+                    },
+                    inbound,
+                    g.rules.len()
+                );
             }
         }
         OrchAction::BindPort { port, group, clear } => {
@@ -3238,6 +3785,15 @@ async fn orch(args: OrchArgs) -> Result<()> {
     Ok(())
 }
 
+/// `pass` or `drop`, as the command line spells a default action.
+fn parse_default_action(text: &str) -> Result<Action> {
+    match text {
+        "pass" => Ok(Action::Pass),
+        "drop" => Ok(Action::Drop),
+        other => bail!("unknown default_action {other:?} (use pass or drop)"),
+    }
+}
+
 /// Parse a CLI rule spec `proto:port` (e.g. `tcp:80`) into a proto [`PortRule`]
 /// with the given action.
 fn parse_cli_rule(spec: &str, action: Action) -> Result<PortRule> {
@@ -3272,6 +3828,104 @@ fn parse_cli_rule(spec: &str, action: Action) -> Result<PortRule> {
         limit: 0,
         burst: 0,
     })
+}
+
+/// Creating a port in its security group, and what the log says once.
+#[cfg(test)]
+mod port_group_tests {
+    use velstra_raft::TopoRequest;
+
+    use super::*;
+
+    fn group(name: &str, default_action: ActionName) -> TopoRequest {
+        TopoRequest::AddSecurityGroup(velstra_raft::SecurityGroupSpec {
+            name: name.into(),
+            default_action,
+            inbound_default: None,
+            egress_default_drop: false,
+            drop_icmp: false,
+            stateful: false,
+            blocklist: Vec::new(),
+            rules: Vec::new(),
+        })
+    }
+
+    async fn shared() -> Shared {
+        let shared = Shared::new(None, None);
+        {
+            let mut topo = shared.topology.write().await;
+            topo.add_host(velstra_orchestrator::Host {
+                id: "h1".into(),
+                vtep_ip: "192.0.2.1".parse().unwrap(),
+                underlay_iface: "eth0".into(),
+                underlay_mac: [2, 0, 0, 0, 0, 1],
+                encap: Default::default(),
+                udp_port: None,
+                underlay_mtu: None,
+                srv6_locator: None,
+            })
+            .unwrap();
+        }
+        for request in [
+            TopoRequest::AddNetwork(velstra_raft::NetworkSpec {
+                strict_link_local: false,
+                vni: 7,
+                name: "blue".into(),
+                subnet: "198.51.100.0/24".into(),
+                default_action: ActionName::Pass,
+                inbound_default: None,
+                drop_icmp: false,
+            }),
+            group("web", ActionName::Drop),
+            group("db", ActionName::Pass),
+        ] {
+            assert!(propose(&shared, request).await.unwrap().ok);
+        }
+        shared
+    }
+
+    #[tokio::test]
+    async fn a_port_is_in_its_group_from_the_start() {
+        let shared = shared().await;
+        let policy = port_policy(&shared, None, Some("web")).await.unwrap();
+        let port = propose(
+            &shared,
+            TopoRequest::CreatePort {
+                router: false,
+                vni: 7,
+                host: "h1".into(),
+                tap: "tap0".into(),
+                ip: None,
+                policy,
+                mac: None,
+            },
+        )
+        .await
+        .unwrap()
+        .port
+        .unwrap();
+        assert!(check_port_group(&shared, &port.id, "web").await.is_ok());
+        // The port exists: another group is an error, not a silent "yes".
+        assert!(check_port_group(&shared, &port.id, "db").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_contradicting_group_is_refused() {
+        let shared = shared().await;
+        assert!(port_policy(&shared, None, Some("nope")).await.is_err());
+        assert!(port_policy(&shared, Some(1), Some("web")).await.is_err());
+        assert_eq!(port_policy(&shared, Some(1), None).await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_group_closed_by_its_default_action_is_named_once() {
+        let shared = shared().await;
+        let named = shared.closed_by_default.read().await.clone();
+        assert_eq!(
+            named.into_iter().collect::<Vec<_>>(),
+            [r#"security group "web""#]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3369,6 +4023,8 @@ mod cli_tests {
             "false",
             "--default-action",
             "drop",
+            "--inbound-default",
+            "allow",
         ]) else {
             panic!("expected security group");
         };
@@ -3377,6 +4033,7 @@ mod cli_tests {
         assert_eq!(group.block, ["198.51.100.0/24"]);
         assert!(group.stateful && !group.drop_icmp);
         assert_eq!(group.default_action, "drop");
+        assert_eq!(group.inbound_default, Some(InboundDefault::Allow));
     }
 
     #[test]

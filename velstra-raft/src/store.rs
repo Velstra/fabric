@@ -29,9 +29,11 @@ use tokio::sync::{Mutex, watch};
 use velstra_common::{parse_cidr_v4, parse_cidr_v6, parse_mac};
 use velstra_config::{ActionName, EncapName, PortRule, ProtoName};
 use velstra_orchestrator::{
-    AllocRange, FloatingIp, Host, IpVrf, LbMember, LoadBalancer, Network, SecurityGroup, Subnet,
-    SubnetCidr, Topology,
+    AllocRange, FloatingIp, Host, InboundDefault, IpVrf, LbMember, LoadBalancer, Network,
+    SecurityGroup, Subnet, SubnetCidr, Topology,
 };
+
+pub use crate::settings::Settings;
 
 pub type NodeId = u64;
 
@@ -73,7 +75,11 @@ pub struct NetworkSpec {
     pub name: String,
     pub subnet: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
+    #[serde(default)]
+    pub strict_link_local: bool,
 }
 
 /// A serializable security-group description carried in
@@ -83,6 +89,8 @@ pub struct NetworkSpec {
 pub struct SecurityGroupSpec {
     pub name: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     #[serde(default)]
     pub egress_default_drop: bool,
     pub drop_icmp: bool,
@@ -165,6 +173,35 @@ pub struct FloatingIpRecord {
     pub assoc_fixed: Option<String>,
 }
 
+/// A request about the cluster's [`Settings`] rather than its fabric. `after` is
+/// what [`Settings::changed`] was when the request was made.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClusterRequest {
+    /// Declare the present state valid although agents have applied a newer one.
+    /// `epoch` is the wall clock in seconds: a restored state does not know
+    /// which epoch was reached before, and time has passed since.
+    AdoptRestoredState { epoch: u64, after: u64 },
+    /// Give the cluster this ID, also in place of the one it has.
+    SetId { id: u64, after: u64 },
+    /// Set the config of a node, or let go of it with `None`.
+    SetOverride {
+        node: String,
+        config: Option<String>,
+        after: u64,
+    },
+    /// The newest settings, for members that lack some of them.
+    Restate(Settings),
+}
+
+impl From<ClusterRequest> for TopoRequest {
+    fn from(request: ClusterRequest) -> Self {
+        TopoRequest::RemoveHost {
+            id: String::new(),
+            instead: Some(request),
+        }
+    }
+}
+
 /// A fabric mutation — the unit of replication. Every committed request is
 /// applied, in log order, to every replica's [`Topology`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +224,9 @@ pub enum TopoRequest {
         /// that cannot restart.
         #[serde(default)]
         mac: Option<String>,
+        /// Mark the port as its network's router; `false` states nothing.
+        #[serde(default)]
+        router: bool,
     },
     RemovePort {
         id: String,
@@ -198,6 +238,11 @@ pub enum TopoRequest {
     },
     RemoveHost {
         id: String,
+        /// Something else entirely, with an `id` that names no host. A member of
+        /// an earlier version could not read a new kind of request, and with it
+        /// not its own log. This one it reads, and removes nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead: Option<ClusterRequest>,
     },
     RemoveNetwork {
         vni: u32,
@@ -301,6 +346,8 @@ pub struct PortRecord {
     /// as it was before the decision it just made.
     #[serde(default)]
     pub rate_limit_mbit: Option<u32>,
+    #[serde(default)]
+    pub router: bool,
 }
 
 /// The result of applying a [`TopoRequest`].
@@ -405,7 +452,9 @@ fn network_from_spec(s: &NetworkSpec) -> Result<Network> {
         name: s.name.clone(),
         subnet: parse_cidr_v4(&s.subnet).map_err(|e| anyhow!("invalid subnet: {e}"))?,
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         drop_icmp: s.drop_icmp,
+        strict_link_local: s.strict_link_local,
     })
 }
 
@@ -413,6 +462,7 @@ fn sg_from_spec(s: &SecurityGroupSpec) -> SecurityGroup {
     SecurityGroup {
         name: s.name.clone(),
         default_action: s.default_action,
+        inbound_default: s.inbound_default,
         egress_default_drop: s.egress_default_drop,
         drop_icmp: s.drop_icmp,
         stateful: s.stateful,
@@ -507,6 +557,7 @@ fn port_record(p: &velstra_orchestrator::Port) -> PortRecord {
         mac: fmt_mac(p.mac),
         tap: p.tap.clone(),
         rate_limit_mbit: p.rate_limit_mbit,
+        router: p.router,
     }
 }
 
@@ -541,6 +592,7 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
             ip,
             policy,
             mac,
+            router,
         } => {
             let ip = match ip {
                 Some(s) => Some(s.parse().map_err(|_| anyhow!("invalid ip {s:?}"))?),
@@ -550,14 +602,22 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
                 Some(s) => Some(parse_mac(s)?),
                 None => None,
             };
-            let p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            let mut p = topo.create_port(*vni, host, tap, ip, *policy, mac)?;
+            if *router {
+                p = topo.mark_router(&p.id)?;
+            }
             Ok(TopoResponse::ok_port(port_record(&p)))
         }
         TopoRequest::RemovePort { id } => {
             topo.remove_port(id);
             Ok(TopoResponse::ok())
         }
-        TopoRequest::RemoveHost { id } => {
+        // Concerns the cluster's history, not the fabric: the state machine
+        // handles it, and a single controller has no use for it.
+        TopoRequest::RemoveHost {
+            instead: Some(_), ..
+        } => bail!("only a cluster has settings"),
+        TopoRequest::RemoveHost { id, instead: None } => {
             topo.remove_host(id)?;
             Ok(TopoResponse::ok())
         }
@@ -677,6 +737,27 @@ pub fn apply(topo: &mut Topology, req: &TopoRequest) -> TopoResponse {
         }
     })();
     outcome.unwrap_or_else(TopoResponse::err)
+}
+
+/// A point in the cluster's history, counted alike by every member.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mark {
+    /// The cluster this history belongs to, chosen at random when it was formed.
+    /// Zero as long as it has none.
+    pub cluster: u64,
+    /// Raised by [`ClusterRequest::AdoptRestoredState`] and by nothing else.
+    pub epoch: u64,
+    /// Index of the last applied log entry.
+    pub index: u64,
+}
+
+/// What a member has applied, taken at one moment.
+pub struct Applied {
+    pub topology: Topology,
+    /// See [`Settings::overrides`].
+    pub overrides: BTreeMap<String, String>,
+    /// The point in history all of it stands for, `None` before the first entry.
+    pub mark: Option<Mark>,
 }
 
 // --- Log store --------------------------------------------------------------
@@ -868,6 +949,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 #[derive(Serialize, Deserialize)]
 struct SnapshotPayload {
     fabric: velstra_orchestrator::FabricSnapshot,
+    /// Absent from snapshots of older versions.
+    #[serde(flatten)]
+    settings: Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -904,22 +988,35 @@ pub fn load_snapshot(dir: &Path) -> Result<Option<StoredSnapshot>> {
     }
 }
 
+/// What a member that no longer runs had applied, read from its directory without
+/// changing it. Entries that it did not know to be committed are left out.
+pub async fn read_applied(dir: &Path) -> Result<Applied> {
+    let snapshot = load_snapshot(dir)?;
+    let log = load_log(dir)?;
+    if snapshot.is_none() && log.is_none() {
+        bail!("{} has no state of a cluster", dir.display());
+    }
+    let mut sm = StateMachineStore::new(None, snapshot)?;
+    if let Some(log) = log
+        && let Some(committed) = log.committed
+    {
+        let applied = (sm.inner.lock().await.last_applied).map_or(0, |log| log.index);
+        let entries = log.log.into_values().filter(|entry| {
+            let index = entry.log_id.index;
+            index > applied && index <= committed.index
+        });
+        sm.apply(entries.collect::<Vec<_>>()).await?;
+    }
+    Ok(sm.applied().await)
+}
+
+#[derive(Default)]
 struct SmInner {
     last_applied: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     topology: Topology,
+    settings: Settings,
     current_snapshot: Option<StoredSnapshot>,
-}
-
-impl Default for SmInner {
-    fn default() -> Self {
-        Self {
-            last_applied: None,
-            last_membership: StoredMembership::default(),
-            topology: Topology::new(),
-            current_snapshot: None,
-        }
-    }
 }
 
 /// The replicated state machine: the fabric topology. Cloneable (Arc-backed) so
@@ -959,6 +1056,7 @@ impl StateMachineStore {
                     last_applied: s.meta.last_log_id,
                     last_membership: s.meta.last_membership.clone(),
                     topology: Topology::from_snapshot(&payload.fabric),
+                    settings: payload.settings,
                     current_snapshot: Some(s.clone()),
                 }
             }
@@ -992,6 +1090,28 @@ impl StateMachineStore {
         self.inner.lock().await.topology.clone()
     }
 
+    /// Everything that was applied.
+    pub async fn applied(&self) -> Applied {
+        let inner = self.inner.lock().await;
+        let mark = inner.last_applied.map(|log| Mark {
+            cluster: inner.settings.cluster,
+            epoch: inner.settings.epoch,
+            index: log.index,
+        });
+        Applied {
+            topology: inner.topology.clone(),
+            overrides: inner.settings.overrides.clone(),
+            mark,
+        }
+    }
+
+    /// The current settings, and the index of the last applied entry.
+    pub(crate) async fn settings(&self) -> (Settings, u64) {
+        let inner = self.inner.lock().await;
+        let applied = inner.last_applied.map_or(0, |log| log.index);
+        (inner.settings.clone(), applied)
+    }
+
     /// Subscribe to "the applied topology changed" notifications.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
@@ -1012,6 +1132,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             let inner = self.inner.lock().await;
             let payload = SnapshotPayload {
                 fabric: inner.topology.to_snapshot(),
+                settings: inner.settings.clone(),
             };
             let data = serde_json::to_vec(&payload).map_err(io_err)?;
             (data, inner.last_applied, inner.last_membership.clone())
@@ -1063,6 +1184,13 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 inner.last_applied = Some(entry.log_id);
                 let resp = match entry.payload {
                     EntryPayload::Blank => TopoResponse::ok(),
+                    EntryPayload::Normal(TopoRequest::RemoveHost {
+                        instead: Some(request),
+                        ..
+                    }) => match inner.settings.apply(request, entry.log_id.index) {
+                        Ok(()) => TopoResponse::ok(),
+                        Err(e) => TopoResponse::err(e),
+                    },
                     EntryPayload::Normal(ref req) => apply(&mut inner.topology, req),
                     EntryPayload::Membership(mem) => {
                         inner.last_membership = StoredMembership::new(Some(entry.log_id), mem);
@@ -1101,6 +1229,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         {
             let mut inner = self.inner.lock().await;
             inner.topology = Topology::from_snapshot(&payload.fabric);
+            inner.settings = payload.settings;
             inner.last_applied = meta.last_log_id;
             inner.last_membership = meta.last_membership.clone();
             inner.current_snapshot = Some(stored);
@@ -1149,10 +1278,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1161,6 +1292,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1215,10 +1347,12 @@ mod tests {
                 apply(
                     &mut t,
                     &TopoRequest::AddNetwork(NetworkSpec {
+                        strict_link_local: false,
                         vni,
                         name: name.into(),
                         subnet: format!("192.168.{}.0/24", vni - 4900),
                         default_action: ActionName::Pass,
+                        inbound_default: None,
                         drop_icmp: false,
                     })
                 )
@@ -1278,10 +1412,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1290,6 +1426,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1300,6 +1437,23 @@ mod tests {
         )
         .port
         .expect("create returns a port");
+        // Asked again with the mark, the same port is a router; asked again
+        // without it, it stays one.
+        for (mark, router) in [(false, false), (true, true), (false, true)] {
+            let again = apply(
+                &mut t,
+                &TopoRequest::CreatePort {
+                    router: mark,
+                    vni: 5000,
+                    host: "h1".into(),
+                    tap: "tapA".into(),
+                    ip: None,
+                    policy: None,
+                    mac: None,
+                },
+            );
+            assert_eq!(again.port.expect("the port").router, router);
+        }
         // A port is created without one: creating and deciding what it may send
         // are two decisions, and a create that carried both would make the
         // second unaskable on its own.
@@ -1387,10 +1541,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1399,6 +1555,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1417,6 +1574,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -1451,6 +1609,7 @@ mod tests {
                 &TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: false,
@@ -1522,10 +1681,12 @@ mod tests {
             apply(
                 &mut t,
                 &TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 })
             )
@@ -1613,6 +1774,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1713,6 +1875,7 @@ mod tests {
         let port = apply(
             &mut t,
             &TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -1935,5 +2098,87 @@ mod tests {
         assert!(state.get_current_snapshot().await.unwrap().is_none());
         let mut log = LogStore::new(Some(missing), None).unwrap();
         assert!(log.save_vote(&Vote::new_committed(3, 1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn settings_survive_a_snapshot() {
+        let entry = |index, request| Entry::<TypeConfig> {
+            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+            payload: EntryPayload::Normal(request),
+        };
+        let mut store = StateMachineStore::default();
+        assert_eq!(store.applied().await.mark, None);
+        let host = TopoRequest::AddHost(host_spec("h1", "10.0.0.1"));
+        store.apply([entry(5, host)]).await.unwrap();
+        let mark = |cluster, epoch, index| {
+            Some(Mark {
+                cluster,
+                epoch,
+                index,
+            })
+        };
+        assert_eq!(store.applied().await.mark, mark(0, 0, 5));
+
+        let settings = Settings {
+            cluster: 77,
+            ..Settings::default()
+        };
+        let restate = ClusterRequest::Restate(settings).into();
+        store.apply([entry(5, restate)]).await.unwrap();
+        assert_eq!(store.applied().await.mark, mark(77, 0, 5));
+
+        let (epoch, after) = (100, 0);
+        let adopt = ClusterRequest::AdoptRestoredState { epoch, after }.into();
+        store.apply([entry(6, adopt)]).await.unwrap();
+        let set = |after| {
+            let request = ClusterRequest::SetOverride {
+                node: "h1".into(),
+                config: Some("config".into()),
+                after,
+            };
+            request.into()
+        };
+        let responses = store.apply([entry(7, set(6)), entry(8, set(6))]).await;
+        let ok: Vec<_> = responses.unwrap().iter().map(|r| r.ok).collect();
+        assert_eq!(ok, [true, false]);
+
+        let snapshot = store.build_snapshot().await.unwrap();
+        let mut other = StateMachineStore::default();
+        other
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let restored = other.applied().await;
+        assert_eq!(restored.mark, mark(77, 100, 8));
+        assert_eq!(restored.overrides["h1"], "config");
+        assert_eq!(restored.topology.hosts().count(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_of_an_earlier_version_is_read() {
+        let fabric = Topology::new().to_snapshot();
+        let old = serde_json::json!({ "fabric": fabric }).to_string();
+        let payload: SnapshotPayload = serde_json::from_str(&old).unwrap();
+        assert_eq!(payload.settings, Settings::default());
+    }
+
+    /// A member that cannot read an entry of its log does not start.
+    #[test]
+    fn an_earlier_version_can_read_the_new_requests() {
+        #[derive(Deserialize)]
+        enum Earlier {
+            RemoveHost { id: String },
+        }
+        let request: TopoRequest = ClusterRequest::Restate(Settings::default()).into();
+        let written = serde_json::to_string(&request).unwrap();
+        let Earlier::RemoveHost { id } = serde_json::from_str(&written).unwrap();
+        assert!(!Topology::new().remove_host(&id).unwrap());
+
+        let plain = TopoRequest::RemoveHost {
+            id: "h1".into(),
+            instead: None,
+        };
+        let written = serde_json::to_string(&plain).unwrap();
+        assert_eq!(written, r#"{"RemoveHost":{"id":"h1"}}"#);
     }
 }

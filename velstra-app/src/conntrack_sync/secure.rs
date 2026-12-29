@@ -2066,8 +2066,12 @@ mod tests {
     #[ignore = "requires CAP_BPF/CAP_SYS_ADMIN; runs in the HA kernel VM"]
     async fn kernel_authenticated_transport_applies_deltas_and_fences_policy_changes() {
         let initial = RuntimeConfig::passthrough();
+        let mode = crate::firewall::AttachMode::Skb;
+        let guard =
+            crate::firewall::Guard::new(mode, None, crate::firewall::GuestPorts::default(), &[]);
+        let guard = crate::firewall::SharedGuard::new(guard.into());
         let mut fw =
-            Firewall::load_and_attach(&[], crate::firewall::AttachMode::Skb, &initial, false)
+            Firewall::load_and_attach(&[], mode, &initial, false, Default::default(), &guard)
                 .unwrap();
         let nat = fw.conntrack_handle().unwrap();
         let flows = fw.fw_flows_handle().unwrap();

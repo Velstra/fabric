@@ -19,7 +19,8 @@ use velstra_common::{
 
 use super::{
     CGNAT, CONNTRACK, FW_FLOWS, IFACE_POLICY, MASQUERADE, NPTV6, ROUTER_NAT_POLICY,
-    conntrack::timeouts, existing_napt_port,
+    conntrack::{ct_wanted, timeouts},
+    existing_napt_port, guest_port,
 };
 
 #[repr(C)]
@@ -102,20 +103,36 @@ static RELATED6_SCRATCH: PerCpuArray<Scratch6> = PerCpuArray::with_max_entries(1
 /// the error is admitted. See `related_icmpv6_key` for what is refused. Helper
 /// loads only, so the walked offset never becomes a packet pointer the
 /// verifier must bound.
+///
+/// `into_guest`: `ifindex` is where the error is about to be delivered. If a
+/// guest is there, the quoted packet must be one that guest has sent, not just
+/// one of its policy ([`ct_wanted`]).
 #[inline(never)]
-pub(super) fn related_v6_xdp(ctx: &XdpContext, policy: u32, off: u32, ifindex: u32) -> bool {
-    related_v6::<false>(ctx.ctx.cast(), policy, off, ifindex)
+pub(super) fn related_v6_xdp(
+    ctx: &XdpContext,
+    policy: u32,
+    off: u32,
+    ifindex: u32,
+    into_guest: bool,
+) -> bool {
+    related_v6::<false>(ctx.ctx.cast(), policy, off, ifindex, into_guest)
 }
 
 /// The TC-egress form of [`related_v6_xdp`], for a guest-bound error on a
 /// tenant tap whose egress face is its deny-by-default inbound side.
 #[inline(never)]
 pub(super) fn related_v6_tc(ctx: &TcContext, policy: u32, off: u32, ifindex: u32) -> bool {
-    related_v6::<true>(ctx.skb.skb.cast(), policy, off, ifindex)
+    related_v6::<true>(ctx.skb.skb.cast(), policy, off, ifindex, true)
 }
 
 #[inline(always)]
-fn related_v6<const TC: bool>(context: *mut c_void, policy: u32, off: u32, ifindex: u32) -> bool {
+fn related_v6<const TC: bool>(
+    context: *mut c_void,
+    policy: u32,
+    off: u32,
+    ifindex: u32,
+    into_guest: bool,
+) -> bool {
     let Some(s) = RELATED6_SCRATCH.get_ptr_mut(0) else {
         return false;
     };
@@ -150,6 +167,10 @@ fn related_v6<const TC: bool>(context: *mut c_void, policy: u32, off: u32, ifind
         && rule.matches_external(&s.key.src)
     {
         s.key.src = rule.translate_in(s.key.src);
+    }
+    if into_guest && guest_port(ifindex) {
+        s.key = s.key.reverse();
+        return ct_wanted(&s.key, ifindex);
     }
     let now = unsafe { bpf_ktime_get_ns() };
     let timeouts = timeouts();
@@ -295,7 +316,7 @@ pub(super) fn record_xdp(ctx: &XdpContext, epoch: u64, related: bool) -> bool {
     record::<false>(
         ctx.ctx.cast(),
         epoch,
-        ((ctx.ingress_ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        ((crate::ingress::ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
         CLASSIFIED,
         related,
     )
@@ -306,7 +327,7 @@ pub(super) fn take_xdp(ctx: &XdpContext, epoch: u64) -> bool {
     take::<false>(
         ctx.ctx.cast(),
         epoch,
-        ((ctx.ingress_ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
+        ((crate::ingress::ifindex() as u64) << 32) | (ctx.data_end() - ctx.data()) as u64,
         CLASSIFIED,
     )
 }
@@ -462,7 +483,7 @@ fn valid_checksum<const TC: bool>(
 }
 
 #[inline(always)]
-fn live_firewall(s: &mut Scratch, policy: u32, candidate: u8) -> bool {
+fn live_firewall(s: &mut Scratch, policy: u32, candidate: u8, egress_ifindex: u32) -> bool {
     s.lookup = if candidate == 1 {
         s.restored
     } else {
@@ -475,6 +496,11 @@ fn live_firewall(s: &mut Scratch, policy: u32, candidate: u8) -> bool {
     }
     s.lookup.policy = policy;
     s.firewall = FirewallKey::ipv4(s.lookup);
+    // Into a guest: only about what that guest has sent.
+    if egress_ifindex != 0 && guest_port(egress_ifindex) {
+        s.firewall = s.firewall.reverse();
+        return ct_wanted(&s.firewall, egress_ifindex);
+    }
     let now = unsafe { bpf_ktime_get_ns() };
     let timeouts = timeouts();
     if let Some(state) = unsafe { FW_FLOWS.get(&s.firewall) }
@@ -725,7 +751,7 @@ fn prepare<const TC: bool>(context: *mut c_void, policy: u32, egress_ifindex: u3
     if parse::<TC>(s, context, policy).is_err() {
         return false;
     }
-    let physical = live_firewall(s, policy, 0);
+    let physical = live_firewall(s, policy, 0, egress_ifindex);
     let egress = egress_ifindex != 0;
     let nat = inverse_nat(s, policy)
         || (policy != ROUTER_NAT_POLICY && inverse_nat(s, ROUTER_NAT_POLICY))
@@ -734,11 +760,11 @@ fn prepare<const TC: bool>(context: *mut c_void, policy: u32, egress_ifindex: u3
     // A hairpin quote therefore contains router->backend, while that hook
     // recorded client->backend. Derive ONLY that exact intermediate tuple from
     // the existing live dual mapping; never substitute global canonical state.
-    let physical = physical || (nat && live_firewall(s, policy, 2));
+    let physical = physical || (nat && live_firewall(s, policy, 2, egress_ifindex));
     // XDP must have physical wire-state proof before using the global router
     // namespace. TC may instead prove the restored original tuple: locally
     // generated errors have not visited XDP with their untranslated quote.
-    if !physical && !(egress && nat && live_firewall(s, policy, 1)) {
+    if !physical && !(egress && nat && live_firewall(s, policy, 1, egress_ifindex)) {
         return false;
     }
     s.new_destination = s.restored.src_ip;
@@ -803,6 +829,59 @@ pub(super) fn classify_tc(ctx: &TcContext, policy: u32) -> bool {
     prepare::<true>(ctx.skb.skb.cast(), policy, unsafe {
         (*ctx.skb.skb).ifindex
     })
+}
+
+/// Whether the ICMPv4 error in this frame, about to be redirected into the
+/// guest behind `port`, is about a packet that guest has sent. The XDP
+/// deliveries ask this where the guest's egress hook has [`classify_tc`].
+///
+/// Admission only, nothing is translated: a tenant's own packets reach the
+/// overlay untranslated, so the quote is what its port recorded. The guest's
+/// stack checks the checksums.
+#[inline(never)]
+pub(super) fn related_v4_guest(ctx: &XdpContext, policy: u32, ihl: u32, port: u32) -> bool {
+    let Some(s) = RELATED_SCRATCH.get_ptr_mut(0) else {
+        return false;
+    };
+    let s = unsafe { &mut *s };
+    let context: *mut c_void = ctx.ctx.cast();
+    let quote = 14 + ihl + 8;
+    if read::<false, 20>(context, 14, &mut s.outer).is_err()
+        || read::<false, 8>(context, 14 + ihl, &mut s.header).is_err()
+        || !related_icmp_error(s.header[0], s.header[1])
+        || read::<false, 20>(context, quote, &mut s.quoted).is_err()
+    {
+        return false;
+    }
+    let inner = ((s.quoted[0] & 15) as u32) * 4;
+    if s.quoted[0] >> 4 != 4
+        || inner < 20
+        // Only a first fragment carries the ports.
+        || u16::from_be_bytes([s.quoted[6], s.quoted[7]]) & 0x1fff != 0
+        || s.outer[16..20] != s.quoted[12..16]
+        || read::<false, 8>(context, quote + inner, &mut s.transport).is_err()
+    {
+        return false;
+    }
+    let t = &s.transport;
+    let (sport, dport) = match s.quoted[9] {
+        ip_proto::TCP | ip_proto::UDP => (
+            u16::from_be_bytes([t[0], t[1]]),
+            u16::from_be_bytes([t[2], t[3]]),
+        ),
+        ip_proto::ICMP if matches!(t[0], 0 | 8) => (u16::from_be_bytes([t[4], t[5]]), t[0] as u16),
+        _ => return false,
+    };
+    s.lookup = FlowKey::new(
+        policy,
+        [s.quoted[12], s.quoted[13], s.quoted[14], s.quoted[15]],
+        [s.quoted[16], s.quoted[17], s.quoted[18], s.quoted[19]],
+        sport,
+        dport,
+        s.quoted[9],
+    );
+    s.firewall = FirewallKey::ipv4(s.lookup).reverse();
+    ct_wanted(&s.firewall, port)
 }
 
 /// The firewall rule key biases ICMP types by one (zero means any type).

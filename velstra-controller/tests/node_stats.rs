@@ -45,6 +45,8 @@ async fn a_nodes_counters_can_be_asked_for_after_it_reports_them() {
         Command::new(env!("CARGO_BIN_EXE_velstra-controller"))
             .args([
                 "serve",
+                "--state-dir",
+                dir.join("state").to_str().unwrap(),
                 "--listen",
                 &format!("127.0.0.1:{agent_port}"),
                 "--admin-listen",

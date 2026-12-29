@@ -1,22 +1,21 @@
 //! Overlay path MTU: answer a too-big IPv4 packet with ICMP Fragmentation
 //! Needed instead of only dropping it. Which packets are answered, the header
-//! bytes and the rate are decided in `velstra_common::pmtu`; this grows the
-//! frame, writes those bytes at constant offsets and bounces it out the port
-//! it came in on.
+//! bytes and the rate are decided in `velstra_common::pmtu`; this writes those
+//! bytes over the frame at constant offsets and bounces it out the port it came
+//! in on. The frame keeps its length, see [`answer`].
 use aya_ebpf::{
     bindings::xdp_action,
-    helpers::{bpf_csum_diff, bpf_ktime_get_ns, bpf_xdp_adjust_head, bpf_xdp_adjust_tail},
+    helpers::{bpf_csum_diff, bpf_ktime_get_ns},
     macros::map,
     maps::Array,
     programs::XdpContext,
 };
 use velstra_common::{
-    Counter, ICMP_FRAG_NEEDED_FRAME, ICMP_FRAG_NEEDED_PREPEND, ICMP_FRAG_NEEDED_QUOTE,
-    PMTU_ICMP_BURST, PMTU_ICMP_RATE, RateBucket, icmp_frag_needed_allowed, icmp_frag_needed_header,
-    icmp_frag_needed_ip_header,
+    Counter, ICMP_FRAG_NEEDED_FRAME, ICMP_FRAG_NEEDED_QUOTE, PMTU_ICMP_BURST, PMTU_ICMP_RATE,
+    RateBucket, icmp_frag_needed_allowed, icmp_frag_needed_header, icmp_frag_needed_ip_header,
 };
 
-use super::{bump, ptr_at};
+use super::{answer, bump, ptr_at};
 
 /// The one token bucket every overlay PMTU answer spends from, shared by all
 /// CPUs (a per-CPU bucket would multiply the bound by the core count). Nothing
@@ -63,49 +62,31 @@ fn try_frag_needed(ctx: &XdpContext, mtu: u16) -> Result<u32, ()> {
     // The caller is the IPv4 forward path, but say so here rather than trust
     // that: a version byte of 0x45 alone does not make a frame IPv4.
     let ethertype = unsafe { *ptr_at::<[u8; 2]>(ctx, 12)? };
-    // The linear frame is the whole packet: these programs do not declare
-    // multi-buffer (`xdp.frags`) support, so the tail trim below is exact.
-    let frame_len = ctx.data_end() - ctx.data();
-    if ethertype != [0x08, 0x00]
-        || !icmp_frag_needed_allowed(&ip, l4[0], eth_dst0, mtu)
-        || frame_len > 65535
-    {
+    if ethertype != [0x08, 0x00] || !icmp_frag_needed_allowed(&ip, l4[0], eth_dst0, mtu) {
         return Ok(xdp_action::XDP_DROP);
     }
-    if !budget_allows() {
+    if answer::is_merged(ctx) || !budget_allows() {
         return Ok(xdp_action::XDP_DROP);
     }
     let reply_ip = icmp_frag_needed_ip_header(&ip);
     let header = icmp_frag_needed_header(mtu);
 
-    // Grow a fresh IPv4 + ICMP header at the head, which leaves the frame's own
-    // IPv4 header and first 8 payload bytes exactly where the quote belongs,
-    // then trim everything behind the quote.
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ICMP_FRAG_NEEDED_PREPEND as i32)) } != 0 {
-        return Err(());
-    }
-    let grown = frame_len + ICMP_FRAG_NEEDED_PREPEND;
-    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, ICMP_FRAG_NEEDED_FRAME as i32 - grown as i32) } != 0 {
-        return Err(());
-    }
-    // Both helpers invalidated packet pointers: prove the whole answer again
-    // before any access. The old Ethernet header now sits at 28..42 and the
-    // quote at 42..70.
+    // A frame that is too big for the tunnel is longer than the answer.
     let data = ctx.data();
     if data + ICMP_FRAG_NEEDED_FRAME > ctx.data_end() {
         return Err(());
     }
-    const OLD_ETH: usize = ICMP_FRAG_NEEDED_PREPEND;
     const ICMP: usize = IP + 20;
+    const QUOTE: usize = ICMP + 8;
     unsafe {
-        // The MACs first: the new IPv4 header overwrites the old Ethernet one.
-        let old_dst = *((data + OLD_ETH) as *const [u8; 6]);
-        let old_src = *((data + OLD_ETH + 6) as *const [u8; 6]);
+        let old_dst = *(data as *const [u8; 6]);
+        let old_src = *((data + 6) as *const [u8; 6]);
         *(data as *mut [u8; 6]) = old_src;
         *((data + 6) as *mut [u8; 6]) = old_dst;
-        *((data + 12) as *mut [u8; 2]) = [0x08, 0x00];
         *((data + IP) as *mut [u8; 20]) = reply_ip;
         *((data + ICMP) as *mut [u8; 8]) = header;
+        *((data + QUOTE) as *mut [u8; 20]) = ip;
+        *((data + QUOTE + 20) as *mut [u8; 8]) = l4;
     }
     // The ICMP checksum over its header and the quote, summed in the frame by
     // `bpf_csum_diff` rather than copied onto the stack (see `reject_v6::udp`

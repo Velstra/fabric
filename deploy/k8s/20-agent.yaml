@@ -110,6 +110,7 @@ spec:
           volumeMounts:
             - { name: bpffs, mountPath: /sys/fs/bpf }
             - { name: run-velstra, mountPath: /run/velstra }
+            - { name: state, mountPath: /var/lib/velstra }
       volumes:
         - name: cni-bin
           hostPath: { path: /opt/cni/bin, type: DirectoryOrCreate }
@@ -119,3 +120,5 @@ spec:
           hostPath: { path: /sys/fs/bpf, type: Directory }
         - name: run-velstra
           hostPath: { path: /run/velstra, type: DirectoryOrCreate }
+        - name: state # the last configuration, applied before a controller answers
+          hostPath: { path: /var/lib/velstra, type: DirectoryOrCreate }

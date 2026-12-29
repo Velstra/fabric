@@ -143,8 +143,11 @@ fields() { # pcap filter fields...
   # Ethernet too, which would add its MACs to eth.*. (After an 802.1ad tag
   # Wireshark dissects the I-TAG inside ieee8021ad: filter on
   # ieee8021ah.isid, never on the bare protocol name.)
-  tshark -n -r "$pcap" -Y "$filter" -T fields -E separator=, -E occurrence=f "${args[@]}" 2>/dev/null \
-    | sort -u
+  # Through a pipe: some systems let tshark read only files in certain places.
+  # shellcheck disable=SC2002
+  cat "$pcap" | tshark -n -r - -Y "$filter" -T fields -E separator=, -E occurrence=f "${args[@]}" \
+    2>"$WORKDIR/tshark.txt" | sort -u
+  grep '^tshark: ' "$WORKDIR/tshark.txt" >&2
 }
 
 section "SPB — topology"
@@ -394,7 +397,7 @@ nse sh3 ping -c2 -i0.5 -W1 192.0.2.1 >/dev/null 2>&1
 settle 2
 assert_rose "${LOG[b]}" "$b_before" transit_flooded 1 "b floods c's broadcast along c's tree"
 assert_rose "${LOG[b]}" "$b_before" ingress_check_drop 0 "b drops none of it at the ingress check" exact
-if nse sh1 ip neigh show 192.0.2.3 | grep -q lladdr; then
+if nse sh1 ip neigh show 192.0.2.3 | found lladdr; then
   ok "h1 heard h3's broadcast"
 else
   bad "h3's broadcast never reached h1"

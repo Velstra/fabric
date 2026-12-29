@@ -714,6 +714,10 @@ pub struct PolicyFile {
     pub egress_default_drop: bool,
     #[serde(default)]
     pub drop_icmp: bool,
+    /// `drop_icmp` also for traffic leaving the interface, which on a tenant tap
+    /// is traffic entering the guest. Implied by `egress_default_drop`.
+    #[serde(default)]
+    pub egress_drop_icmp: bool,
     /// Log every packet this policy drops or rejects, with the reason. Never
     /// the packets of flows it admitted: forwarding, NAT and encapsulation are
     /// counted, not logged. Per-rule `log` adds a line for each new flow an
@@ -773,7 +777,8 @@ pub struct InterfaceFile {
     /// **Decoupled from `policy`**: many ports can share one ruleset on
     /// different segments, or one segment can host ports with different rules
     /// (security groups). Omitted ⇒ defaults to `policy` (the convenient
-    /// single-tenant case); `0` ⇒ the interface is local-only (never tunneled).
+    /// single-tenant case), or to `0` on an interface that `underlay_iface` or
+    /// an `out_iface` names; `0` ⇒ the interface is local-only (never tunneled).
     #[serde(default)]
     pub vni: Option<u32>,
     /// Clamp the TCP MSS a departing SYN advertises to at most this, in bytes.
@@ -850,6 +855,34 @@ pub struct InterfaceFile {
     /// RFC 7432 §8), naming an `[[ethernet_segment]]`. Omitted ⇒ single-homed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub esi: Option<String>,
+    /// A guest is behind this interface: a VM's tap, a container's veth.
+    ///
+    /// What the interface sends out is then what the guest receives, and it is
+    /// held to more than a router's interface: tracked state admits only
+    /// connections this guest has a part in, frames the policy cannot judge are
+    /// dropped, and with [`Self::bind_addresses`] the guest may claim no other
+    /// address in ARP and neighbour discovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
+    /// The guest routes or hands out addresses for its network. Without this a
+    /// guest's router advertisements, redirects and DHCP answers are dropped:
+    /// its neighbours would believe them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router: bool,
+    /// Hold a guest with [`Self::bind_mac`] to the IPv6 link-local address that
+    /// MAC gives. Without this it may use any that is not known to be somebody
+    /// else's, because many systems choose one at random.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_link_local: bool,
+    /// A packet from this interface passes only if the route back to its source
+    /// leaves by this very interface, whatever the policy's `source_validation` is.
+    ///
+    /// For the link of a VPN or PPP session that shares a policy with others: its
+    /// address is known only after the login, so [`Self::bind_addresses`] cannot
+    /// name it, but the route to it is there. Such an interface is no underlay: tunnel
+    /// packets are not unwrapped there, and it is refused on one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_source: bool,
 }
 
 /// Stateful-firewall idle timeouts, in seconds. Zero and values over seven
@@ -1012,6 +1045,13 @@ pub struct FileConfig {
     /// C15 SYN-proxy: the TCP ports a proxy stands in front of.
     #[serde(default, rename = "synproxy")]
     pub synproxy: Vec<SynProxyPortCfg>,
+    /// The interfaces on which tunnel packets are unwrapped (VXLAN, Geneve and
+    /// SRv6). Each is an underlay whatever its policy, and no other one is.
+    /// `underlay_iface` has to be among them. Without the key, `underlay_iface`
+    /// and every `out_iface` are, and each interface that is not the port of a
+    /// tenant. Empty is an error.
+    #[serde(default)]
+    pub underlay_ifaces: Option<Vec<String>>,
     /// Phase 4 overlay endpoint for this host. Spelled `[overlay]` in TOML.
     #[serde(default)]
     pub overlay: Option<OverlayCfg>,
@@ -1364,6 +1404,42 @@ pub struct PolicyConfig {
     pub portal: Option<PortalGate>,
 }
 
+impl PolicyConfig {
+    /// Whether this policy can refuse something that leaves its interfaces: by
+    /// default, by a rule for that direction, or by a blocklist, which is asked
+    /// about the source of what arrived in a tunnel as well.
+    pub fn refuses_leaving(&self) -> bool {
+        self.global
+            .has_flag(ConfigFlags::EGRESS_DEFAULT_DROP | ConfigFlags::EGRESS_DROP_ICMP)
+            || !self.blocklist.is_empty()
+            || !self.blocklist6.is_empty()
+            || self.port_rules.iter().any(|rule| {
+                rule.action != Action::Pass && rule.scope & velstra_common::PORT_RULE_IN_ONLY == 0
+            })
+    }
+
+    /// Whether this policy can refuse anything at all, in either direction. One
+    /// that cannot asks nothing of a packet, so it needs no packet it can judge.
+    pub fn can_refuse(&self) -> bool {
+        self.global.default_action() != Action::Pass
+            || self.global.has_flag(
+                ConfigFlags::DROP_ICMP
+                    | ConfigFlags::EGRESS_DROP_ICMP
+                    | ConfigFlags::EGRESS_DEFAULT_DROP,
+            )
+            || !self.blocklist.is_empty()
+            || !self.blocklist6.is_empty()
+            || self
+                .mac_rules
+                .iter()
+                .any(|(_, action)| *action != Action::Pass)
+            || self
+                .port_rules
+                .iter()
+                .any(|rule| rule.action != Action::Pass || rule.limit.is_some())
+    }
+}
+
 /// One resolved firewall rule. `src` and `dst` are the optional address
 /// constraints (`None` == any) and are mutually exclusive — the parser refuses a
 /// rule carrying both, since the two live in different longest-prefix tries.
@@ -1500,6 +1576,12 @@ pub struct ResolvedInterface {
     /// The identity this port is bound to (`PORT_BINDINGS`, `PORT_ADDRS_*`), if
     /// it is a tenant port. See [`InterfaceFile::bind_mac`].
     pub binding: Option<PortIdentity>,
+    /// What the data plane has to know about a port with a guest behind it
+    /// (`velstra_common::PORT_GUEST` and its companions), or `0` for an
+    /// interface without one. See [`guest_flags`].
+    pub guest: u8,
+    /// See [`InterfaceFile::strict_source`] (`PORT_BINDINGS`).
+    pub strict_source: bool,
     /// The port's send ceiling in megabits per second (`PORT_LIMITS`), or `None`
     /// for no ceiling. See [`InterfaceFile::rate_limit_mbit`].
     pub rate_limit_mbit: Option<u32>,
@@ -1781,6 +1863,8 @@ pub struct RuntimeConfig {
     pub policies: Vec<PolicyConfig>,
     /// Interface → (policy, vni) assignments (for `IFACE_POLICY` / `IFACE_VNI`).
     pub interfaces: Vec<ResolvedInterface>,
+    /// See [`FileConfig::underlay_ifaces`].
+    pub underlay_ifaces: Option<BTreeSet<String>>,
     /// Forwarding rules for the `ROUTES` trie (Phase 2). Currently global.
     pub routes: Vec<ResolvedRoute>,
     /// Load-balancer services for the `SERVICES`/`BACKENDS` maps (Phase 3).
@@ -1842,6 +1926,34 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// The interfaces that tunnel packets are known to arrive on: those of the
+    /// list, or else those they leave by.
+    pub fn underlays(&self) -> BTreeSet<String> {
+        match &self.underlay_ifaces {
+            Some(listed) if self.overlay.is_some() || self.srv6.is_some() => listed.clone(),
+            _ => self.tunnel_exits().cloned().collect(),
+        }
+    }
+
+    /// The interfaces that tunnel packets leave by, some of them more than once.
+    pub fn tunnel_exits(&self) -> impl Iterator<Item = &String> {
+        let overlay = self.overlay.iter().flat_map(|overlay| {
+            std::iter::once(&overlay.underlay_iface)
+                .chain(self.tunnels.iter().map(|to| &to.out_iface))
+                .chain(self.mac_routes.iter().map(|to| &to.out_iface))
+                .chain(self.irb_routes.iter().map(|to| &to.out_iface))
+                .chain(self.flood_vteps.iter().map(|to| &to.out_iface))
+                .chain(self.mac_aliases.iter().map(|to| &to.out_iface))
+        });
+        let srv6 = self.srv6.iter().flat_map(|srv6| {
+            std::iter::once(&srv6.underlay_iface)
+                .chain(self.srv6_routes.iter().map(|to| &to.out_iface))
+                .chain(self.srv6_floods.iter().map(|to| &to.out_iface))
+                .chain(self.srv6_irb_routes.iter().map(|to| &to.out_iface))
+        });
+        overlay.chain(srv6)
+    }
+
     /// Refuse configurations that cannot be represented by the shared firewall
     /// maps, before a live update removes or replaces any existing rules.
     pub fn validate_firewall_capacity(&self) -> Result<()> {
@@ -1965,6 +2077,7 @@ impl RuntimeConfig {
                 port_rules: Vec::new(),
             }],
             interfaces: Vec::new(),
+            underlay_ifaces: None,
             routes: Vec::new(),
             services: Vec::new(),
             port_forwards: Vec::new(),
@@ -2042,6 +2155,7 @@ fn resolve_firewall(
     default_action: ActionName,
     egress_default_drop: bool,
     drop_icmp: bool,
+    egress_drop_icmp: bool,
     log: bool,
     stateful: bool,
     source_validation: SourceValidationName,
@@ -2056,6 +2170,9 @@ fn resolve_firewall(
     }
     if drop_icmp {
         flags |= ConfigFlags::DROP_ICMP;
+    }
+    if egress_drop_icmp {
+        flags |= ConfigFlags::EGRESS_DROP_ICMP;
     }
     if log {
         flags |= ConfigFlags::LOG;
@@ -2318,6 +2435,7 @@ impl FileConfig {
             self.default_action,
             false,
             self.drop_icmp,
+            false,
             self.log,
             self.stateful,
             self.source_validation,
@@ -2338,6 +2456,7 @@ impl FileConfig {
                 policy.default_action,
                 policy.egress_default_drop,
                 policy.drop_icmp,
+                policy.egress_drop_icmp,
                 policy.log,
                 policy.stateful,
                 policy.source_validation,
@@ -2364,13 +2483,13 @@ impl FileConfig {
         let srv6_mtu = self.srv6.as_ref().map(|s| s.underlay_mtu.unwrap_or(1500));
         let mut interfaces = Vec::with_capacity(self.interfaces.len());
         for iface in &self.interfaces {
-            if !policies.iter().any(|p| p.id == iface.policy) {
+            let Some(policy) = policies.iter().find(|p| p.id == iface.policy) else {
                 bail!(
                     "interface {:?} references unknown policy id {}",
                     iface.name,
                     iface.policy
                 );
-            }
+            };
             // The VNI is independent of the policy, but defaults to it for the
             // common single-tenant case where one number names both.
             let vni = iface.vni.unwrap_or(iface.policy);
@@ -2415,6 +2534,8 @@ impl FileConfig {
                 },
                 cgnat: CgnatLayout::new(iface.cgnat_base_port, iface.cgnat_block_size),
                 binding: resolve_binding(iface)?,
+                guest: guest_flags(iface, policy, overlay_present),
+                strict_source: iface.strict_source,
                 rate_limit_mbit: iface.rate_limit_mbit.filter(|m| *m > 0),
                 activate: iface.activate,
             });
@@ -2834,6 +2955,7 @@ impl FileConfig {
             });
         }
 
+        let underlay_ifaces = resolve_underlays(self)?;
         let es_ports = crate::segment::resolve_segments(
             &self.ethernet_segments,
             &interfaces
@@ -3016,13 +3138,14 @@ impl FileConfig {
             None => None,
         };
 
-        let config = RuntimeConfig {
+        let mut config = RuntimeConfig {
             virtual_addresses: resolve_virtual_addresses(&self.virtual_addresses)?,
             conntrack: self.conntrack.resolve()?,
             fail_closed: self.fail_closed,
             state: self.state.resolve()?,
             policies,
             interfaces,
+            underlay_ifaces,
             routes,
             services,
             port_forwards,
@@ -3070,9 +3193,76 @@ impl FileConfig {
             srv6_irb_routes,
             spb,
         };
+        // The default is for the ports of tenants. An underlay that has a policy is
+        // on no segment, unless the file says so.
+        let listed = config.underlay_ifaces.iter().flatten();
+        let underlays: BTreeSet<String> = config.tunnel_exits().chain(listed).cloned().collect();
+        for (port, stated) in config.interfaces.iter_mut().zip(&self.interfaces) {
+            if stated.vni.is_none() && underlays.contains(&port.name) {
+                port.vni = 0;
+                // That limit was for a segment.
+                port.mss = stated.mss.unwrap_or(0);
+            }
+        }
+        refuse_strict_underlays(&config)?;
         config.validate_firewall_capacity()?;
         Ok(config)
     }
+}
+
+/// Check the list of underlays against what the rest of the file says.
+fn resolve_underlays(file: &FileConfig) -> Result<Option<BTreeSet<String>>> {
+    let Some(names) = &file.underlay_ifaces else {
+        return Ok(None);
+    };
+    let names: BTreeSet<String> = names.iter().map(|name| name.trim().to_owned()).collect();
+    anyhow::ensure!(
+        !names.is_empty(),
+        "underlay_ifaces is empty, so no tunnel packet would be unwrapped: name the interfaces \
+         they arrive on, or leave the key out"
+    );
+    anyhow::ensure!(!names.contains(""), "underlay_ifaces has an empty name");
+    let used = (file.overlay.iter().map(|overlay| &overlay.underlay_iface))
+        .chain(file.srv6.iter().map(|srv6| &srv6.underlay_iface));
+    for name in used {
+        anyhow::ensure!(
+            names.contains(name),
+            "underlay_iface {name:?} is not in underlay_ifaces"
+        );
+    }
+    for port in (file.interfaces.iter()).filter(|port| names.contains(&port.name)) {
+        let what = match port.vni {
+            Some(vni) if vni != 0 => format!("vni = {vni}"),
+            _ if port.guest => "guest = true".to_owned(),
+            _ if port.esi.is_some() => "an esi".to_owned(),
+            _ => continue,
+        };
+        bail!(
+            "interface {:?} is in underlay_ifaces and has {what}: what a tenant sends is never \
+             unwrapped. Remove one of the two",
+            port.name
+        );
+    }
+    Ok(Some(names))
+}
+
+/// Refuse `strict_source` on an underlay. Tunnel packets are unwrapped there before
+/// their source would be checked. Everywhere else `strict_source` keeps them from
+/// being unwrapped.
+fn refuse_strict_underlays(config: &RuntimeConfig) -> Result<()> {
+    let underlays: BTreeSet<&String> = match &config.underlay_ifaces {
+        Some(listed) => listed.iter().collect(),
+        None => config.tunnel_exits().collect(),
+    };
+    for port in &config.interfaces {
+        anyhow::ensure!(
+            !(port.strict_source && underlays.contains(&port.name)),
+            "interface {:?} is an underlay and has strict_source: the source of a tunnel packet \
+             is not checked before it is unwrapped. Remove one of the two",
+            port.name
+        );
+    }
+    Ok(())
 }
 
 /// Read, parse and resolve a config file in one step.
@@ -3096,10 +3286,12 @@ impl fmt::Display for RuntimeConfig {
             };
             writeln!(
                 f,
-                "  policy {} : default={default}, drop_icmp={}, stateful={}, log={}, \
-                 source_validation={}",
+                "  policy {} : default={default}, egress_default_drop={}, drop_icmp={}, \
+                 egress_drop_icmp={}, stateful={}, log={}, source_validation={}",
                 policy.id,
+                policy.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP),
                 policy.global.has_flag(ConfigFlags::DROP_ICMP),
+                policy.global.has_flag(ConfigFlags::EGRESS_DROP_ICMP),
                 policy.global.has_flag(ConfigFlags::STATEFUL),
                 policy.global.has_flag(ConfigFlags::LOG),
                 match policy.global.source_validation() {
@@ -3476,6 +3668,62 @@ impl fmt::Display for RuntimeConfig {
 mod tests {
     /// The configured virtual addresses (VRRP/HA VIPs) resolve to a set; an
     /// older configuration without the key resolves to none.
+    /// Whoever copies it is about to replace the whole configuration of a node.
+    #[test]
+    fn the_example_in_the_agent_guide_is_complete() {
+        let guide = include_str!("../../docs/agent.md");
+        let (_, example) = guide.split_once("# node1.toml\n").unwrap();
+        let (example, _) = example.split_once("```").unwrap();
+        let config = toml::from_str::<super::FileConfig>(example)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(config.overlay.is_some());
+        assert_eq!(config.interfaces.len(), 2);
+        let closed = &config.policies.iter().find(|p| p.id == 1).unwrap().global;
+        assert_eq!(closed.default_action(), Action::Drop);
+        assert!(closed.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
+        assert!(config.interfaces.iter().all(|i| i.vni == 5000));
+        assert_eq!((config.neighbors.len(), config.tunnels.len()), (2, 1));
+    }
+
+    /// `session-links.sh` compares what a new link gets with what a full rewrite gives
+    /// it, under this file. A section that is not in it is not compared.
+    #[test]
+    fn every_section_is_in_the_file_of_the_comparison() {
+        const FILE: &str = include_str!("../../tests/e2e/every-feature.toml");
+        /// Fails to compile if a field is missing in the list.
+        macro_rules! are_on {
+                ($($field:ident)*) => {{
+                    let super::FileConfig { $($field),* } = toml::from_str(FILE).unwrap();
+                    let off = super::FileConfig::default();
+                    [$((stringify!($field), format!("{:?}", $field) != format!("{:?}", off.$field))),*]
+                }};
+            }
+        let sections = are_on!(
+            ha virtual_addresses conntrack state default_action drop_icmp log stateful portal
+            source_validation fail_closed blocklist blocklist_ingress_only port_rules policies
+            interfaces routes services port_forwards synproxy underlay_ifaces overlay tunnels
+            mac_routes irb_routes neighbors nd_neighbors flood_vteps ethernet_segments mac_aliases npt66
+            conntrack_sync flow_export srv6 srv6_routes srv6_local_sids srv6_floods
+            srv6_irb_routes spb
+        );
+        let off: Vec<_> = (sections.iter())
+            .filter(|(_, is_on)| !is_on)
+            .map(|(name, _)| *name)
+            .collect();
+        // This one needs a coordinator that says who forwards. Its maps name the
+        // interfaces of its own list, and a link in there is not alone.
+        assert_eq!(off, ["ha"]);
+        for other in ["overlay", "srv6"] {
+            let (before, rest) = FILE.split_once(&format!("\n# {other}: ")).unwrap();
+            let (_, after) = rest.split_once(&format!("\n# end of {other}")).unwrap();
+            let one_format = format!("{before}\n#{after}");
+            let cfg = toml::from_str::<super::FileConfig>(&one_format).unwrap();
+            cfg.resolve().unwrap();
+        }
+    }
+
     #[test]
     fn virtual_addresses_are_optional_and_must_be_unicast() {
         let resolve = |text: &str| toml::from_str::<super::FileConfig>(text).unwrap().resolve();
@@ -4125,6 +4373,8 @@ mod tests {
                     mss: 0,
                     cgnat: CgnatLayout::default(),
                     binding: None,
+                    guest: 0,
+                    strict_source: false,
                     rate_limit_mbit: None,
                     activate: false,
                 },
@@ -4138,6 +4388,8 @@ mod tests {
                     mss: 0,
                     cgnat: CgnatLayout::default(),
                     binding: None,
+                    guest: 0,
+                    strict_source: false,
                     rate_limit_mbit: None,
                     activate: false,
                 },
@@ -4742,6 +4994,165 @@ mod tests {
         assert_eq!(cfg.interfaces[1].vni, 7);
     }
 
+    /// A policy on the underlay does not put it on a segment: what a segment sends
+    /// is a tenant's, and no tunnel packet.
+    #[test]
+    fn the_interfaces_of_the_tunnels_are_on_no_segment_unless_they_say_so() {
+        let vnis = |text: &str| -> Vec<(String, u32)> {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            let config = file.resolve().unwrap();
+            (config.interfaces.iter())
+                .map(|port| (port.name.clone(), port.vni))
+                .collect()
+        };
+        let ports = r#"
+            [[policy]]
+            id = 7
+            default_action = "drop"
+            [[interface]]
+            name = "eth0"
+            policy = 7
+            [[interface]]
+            name = "eth1"
+            policy = 7
+            [[interface]]
+            name = "tap0"
+            policy = 7
+        "#;
+        let overlay = r#"
+            [overlay]
+            local_vtep = "10.0.0.1"
+            underlay_iface = "eth0"
+            [[tunnel]]
+            vni = 7
+            inner_dst = "192.168.100.2"
+            remote_vtep = "10.0.0.2"
+            via_mac = "02:00:00:00:00:02"
+            out_iface = "eth1"
+        "#;
+        let srv6 = r#"
+            [srv6]
+            local_src = "fc00:0:1::1"
+            underlay_iface = "eth0"
+        "#;
+        let expect = |eth0, eth1, tap0| {
+            vec![
+                ("eth0".to_string(), eth0),
+                ("eth1".to_string(), eth1),
+                ("tap0".to_string(), tap0),
+            ]
+        };
+        assert_eq!(vnis(&format!("{overlay}{ports}")), expect(0, 0, 7));
+        assert_eq!(vnis(&format!("{srv6}{ports}")), expect(0, 7, 7));
+        assert_eq!(vnis(ports), expect(7, 7, 7), "no tunnels, no underlay");
+        let stated = ports.replacen("policy = 7", "policy = 7\nvni = 5000", 1);
+        assert_eq!(vnis(&format!("{overlay}{stated}")), expect(5000, 0, 7));
+    }
+
+    const UPLINKS: &str = r#"
+        [overlay]
+        local_vtep = "10.0.0.1"
+        underlay_iface = "eth0"
+        [[policy]]
+        id = 7
+        [[interface]]
+        name = "eth0"
+        policy = 7
+        [[interface]]
+        name = "eth1"
+        policy = 7
+        [[interface]]
+        name = "tap0"
+        policy = 7
+    "#;
+
+    fn with_underlays(list: &str, rest: &str) -> Result<RuntimeConfig> {
+        toml::from_str::<FileConfig>(&format!("{list}\n{rest}"))?.resolve()
+    }
+
+    #[test]
+    fn a_listed_underlay_is_on_no_segment_and_the_others_stay_as_they_are() {
+        let of = |config: &RuntimeConfig| -> Vec<_> {
+            (config.interfaces.iter().map(|port| (port.vni, port.mss))).collect()
+        };
+        let listed = with_underlays(r#"underlay_ifaces = ["eth0", "eth1"]"#, UPLINKS).unwrap();
+        assert_eq!(of(&listed), [(0, 0), (0, 0), (7, 1424)]);
+        assert_eq!(
+            listed.underlays(),
+            ["eth0", "eth1"].map(String::from).into()
+        );
+        let unlisted = with_underlays("", UPLINKS).unwrap();
+        assert_eq!(of(&unlisted), [(0, 0), (7, 1424), (7, 1424)]);
+        assert_eq!(unlisted.underlays(), ["eth0"].map(String::from).into());
+        let own = UPLINKS.replacen("policy = 7", "policy = 7\nmss = 1200", 1);
+        assert_eq!(of(&with_underlays("", &own).unwrap())[0], (0, 1200));
+        // It says nothing about whether the interface is there.
+        with_underlays(r#"underlay_ifaces = ["eth0", "later0"]"#, UPLINKS).unwrap();
+        with_underlays(
+            r#"underlay_ifaces = ["eth0"]"#,
+            &UPLINKS.replacen("policy = 7", "policy = 7\nvni = 0", 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_strict_source_is_refused_on_an_underlay() {
+        let strict = |name: &str, more: &str| {
+            let name = format!("name = \"{name}\"");
+            UPLINKS.replace(&name, &format!("{name}\nstrict_source = true\n{more}"))
+        };
+        let refused = |list: &str, rest: &str| {
+            let error = format!("{:#}", with_underlays(list, rest).unwrap_err());
+            assert!(error.contains("strict_source"), "{error}");
+        };
+        let one = r#"underlay_ifaces = ["eth0"]"#;
+        let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
+        refused("", &strict("eth0", ""));
+        refused(both, &strict("eth1", ""));
+        let exit = "[[mac_route]]\nvni = 7\nmac = \"02:00:00:00:00:07\"\nremote_vtep = \"10.0.0.2\"\nvia_mac = \"02:00:00:00:00:02\"\nout_iface = \"eth1\"\n";
+        refused("", &(strict("eth1", "") + exit));
+        // An exit that is not on the list is no underlay.
+        with_underlays(one, &(strict("eth1", "") + exit)).unwrap();
+        for (list, rest) in [
+            ("", strict("eth1", "")),
+            ("", strict("eth1", "vni = 0")),
+            (one, strict("eth1", "vni = 0")),
+        ] {
+            let config = with_underlays(list, &rest).unwrap();
+            let of = |name| config.interfaces.iter().find(|port| port.name == name);
+            assert!(of("eth1").unwrap().strict_source);
+            assert!(!of("tap0").unwrap().strict_source);
+        }
+        // Without tunnels there is nothing to unwrap.
+        let ports = &UPLINKS[UPLINKS.find("[[policy]]").unwrap()..];
+        let plain = ports.replace("\"eth0\"", "\"eth0\"\nstrict_source = true");
+        with_underlays("", &plain).unwrap();
+    }
+
+    #[test]
+    fn a_list_of_underlays_that_contradicts_the_rest_is_refused() {
+        let refused = |list: &str, rest: &str, names: &str| {
+            let error = format!("{:#}", with_underlays(list, rest).unwrap_err());
+            assert!(error.contains(names), "{error}");
+        };
+        refused("underlay_ifaces = []", UPLINKS, "empty");
+        refused(r#"underlay_ifaces = ["eth0", " "]"#, UPLINKS, "empty name");
+        refused(r#"underlay_ifaces = ["eth1"]"#, UPLINKS, "\"eth0\"");
+        let srv6 = "[srv6]\nlocal_src = \"fc00:0:1::1\"\nunderlay_iface = \"eth0\"";
+        refused(r#"underlay_ifaces = ["eth1"]"#, srv6, "\"eth0\"");
+        let both = r#"underlay_ifaces = ["eth0", "eth1"]"#;
+        for (stated, named) in [
+            ("vni = 7", "vni = 7"),
+            ("guest = true", "guest = true"),
+            ("esi = \"es1\"", "an esi"),
+        ] {
+            let eth1 = "name = \"eth1\"";
+            let rest = UPLINKS.replace(eth1, &format!("{eth1}\n{stated}"));
+            refused(both, &rest, "\"eth1\"");
+            refused(both, &rest, named);
+        }
+    }
+
     #[test]
     fn parses_neighbors_and_mtu() {
         let toml = r#"
@@ -5008,6 +5419,61 @@ mod overlay_mss_tests {
     }
 }
 
+/// What the data plane has to know about the port `iface` describes.
+///
+/// A guest is behind it if the configuration says so ([`InterfaceFile::guest`]),
+/// as the controller does for every port. One on an overlay segment by its own
+/// statement whose policy closes it to unmatched inbound traffic counts as well:
+/// that is a guest's port as controllers up to 0.6.0 describe it. A binding alone
+/// does not make one. A router binds the device behind a zone's interface too,
+/// and there a connection one interface admitted is meant to leave by the other.
+fn guest_flags(iface: &InterfaceFile, policy: &PolicyConfig, overlay: bool) -> u8 {
+    let closed_on_segment = overlay
+        && iface.vni.is_some_and(|vni| vni != 0)
+        && policy.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP);
+    if !iface.guest && !closed_on_segment {
+        return 0;
+    }
+    let mut flags = velstra_common::PORT_GUEST;
+    if policy.can_refuse() {
+        flags |= velstra_common::PORT_POLICED;
+    }
+    if !policy.blocklist.is_empty() || !policy.blocklist6.is_empty() {
+        flags |= velstra_common::PORT_BLOCKLIST;
+    }
+    if iface.router {
+        flags |= velstra_common::PORT_ROUTER;
+    }
+    if iface.strict_link_local {
+        flags |= velstra_common::PORT_STRICT_LINK_LOCAL;
+    }
+    flags
+}
+
+/// The link-local address a host derives from its hardware address (RFC 4291
+/// appendix A, modified EUI-64).
+pub fn link_local_of(mac: [u8; 6]) -> std::net::Ipv6Addr {
+    let [a, b, c, d, e, f] = mac;
+    std::net::Ipv6Addr::from([
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        a ^ 2,
+        b,
+        c,
+        0xff,
+        0xfe,
+        d,
+        e,
+        f,
+    ])
+}
+
 /// Turn an interface's `bind_mac` / `bind_addresses` into what the data plane
 /// programs, or `None` when this port is not bound at all.
 ///
@@ -5044,6 +5510,14 @@ fn resolve_binding(iface: &InterfaceFile) -> anyhow::Result<Option<PortIdentity>
             Ok(std::net::IpAddr::V4(a)) => v4.push(a),
             Ok(std::net::IpAddr::V6(a)) => v6.push(a),
             Err(_) => anyhow::bail!("interface {:?}: {text:?} is not an IP address", iface.name),
+        }
+    }
+    // A port held to its IPv6 addresses still needs a link-local one for
+    // neighbour discovery: the one its MAC gives, unless it is listed already.
+    if let (Some(mac), false) = (mac, v6.is_empty()) {
+        let derived = link_local_of(mac);
+        if !v6.contains(&derived) {
+            v6.push(derived);
         }
     }
     Ok(Some(PortIdentity { mac, v4, v6 }))
@@ -5088,7 +5562,117 @@ mod port_binding_tests {
             .unwrap();
         assert_eq!(both.mac, Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
         assert_eq!(both.v4.len(), 1);
-        assert_eq!(both.v6.len(), 1);
+        // The listed one, and what neighbour discovery needs.
+        assert_eq!(
+            both.v6,
+            ["fd00::5", "fe80::5054:ff:fe12:3456"]
+                .map(|a| a.parse::<std::net::Ipv6Addr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_derived_link_local_address_is_added_once_and_only_with_ipv6() {
+        let mac = Some("52:54:00:12:34:56");
+        let v6 = |addrs| resolve_binding(&iface(mac, addrs)).unwrap().unwrap().v6;
+        assert_eq!(v6(&["fe80::5054:ff:fe12:3456"]).len(), 1);
+        assert!(v6(&["10.0.0.5"]).is_empty());
+    }
+
+    /// Which interfaces count as a guest's, and what the data plane is told
+    /// about their policy. A router's zone is not one, whatever its policy says.
+    #[test]
+    fn a_guests_port_is_declared_or_closed_on_a_segment() {
+        use velstra_common::{
+            PORT_BLOCKLIST, PORT_GUEST, PORT_POLICED, PORT_ROUTER, PORT_STRICT_LINK_LOCAL,
+        };
+        let flags = |overlay: &str, policy: &str, port: &str| {
+            toml::from_str::<FileConfig>(&format!(
+                "{overlay}\n[[policy]]\nid = 5\n{policy}\n[[interface]]\nname = \"t\"\npolicy = 5\n{port}"
+            ))
+            .unwrap()
+            .resolve()
+            .unwrap()
+            .interfaces[0]
+                .guest
+        };
+        let overlay = "[overlay]\nlocal_vtep = \"10.0.0.1\"\nunderlay_iface = \"u\"";
+        let bound = "bind_mac = \"52:54:00:12:34:56\"";
+        let guest = "guest = true";
+        let closed = "egress_default_drop = true\nstateful = true";
+        assert_eq!(flags("", closed, ""), 0);
+        assert_eq!(
+            flags(overlay, closed, ""),
+            0,
+            "the VNI is only the policy id"
+        );
+        assert_eq!(flags(overlay, "default_action = \"drop\"", "vni = 7"), 0);
+        assert_eq!(flags(overlay, closed, "vni = 7"), PORT_GUEST | PORT_POLICED);
+        // A zone of a router, whose device is bound: not a guest.
+        assert_eq!(flags("", "default_action = \"drop\"", bound), 0);
+        assert_eq!(
+            flags(
+                overlay,
+                "default_action = \"drop\"",
+                &format!("{bound}\nvni = 7")
+            ),
+            0
+        );
+        assert_eq!(flags("", "", guest), PORT_GUEST);
+        assert_eq!(
+            flags("", "", "guest = true\nrouter = true"),
+            PORT_GUEST | PORT_ROUTER
+        );
+        assert_eq!(
+            flags("", "", "guest = true\nstrict_link_local = true"),
+            PORT_GUEST | PORT_STRICT_LINK_LOCAL
+        );
+        assert_eq!(flags("", "", "router = true\nstrict_link_local = true"), 0);
+        assert_eq!(
+            flags("", "drop_icmp = true", guest),
+            PORT_GUEST | PORT_POLICED
+        );
+        assert_eq!(
+            flags("", "blocklist = [\"10.0.0.0/8\"]", guest),
+            PORT_GUEST | PORT_POLICED | PORT_BLOCKLIST
+        );
+        let rule = |action| {
+            format!("[[policy.port_rule]]\nproto = \"tcp\"\nport = 22\naction = \"{action}\"")
+        };
+        assert_eq!(flags("", &rule("pass"), guest), PORT_GUEST);
+        assert_eq!(flags("", &rule("drop"), guest), PORT_GUEST | PORT_POLICED);
+    }
+
+    #[test]
+    fn a_policy_says_whether_it_can_refuse_what_leaves() {
+        let refuses = |policy: &str| {
+            toml::from_str::<FileConfig>(&format!("[[policy]]\nid = 5\n{policy}"))
+                .unwrap()
+                .resolve()
+                .unwrap()
+                .policies
+                .iter()
+                .find(|p| p.id == 5)
+                .unwrap()
+                .refuses_leaving()
+        };
+        let rule = |action: &str, direction: &str| {
+            format!(
+                "[[policy.port_rule]]\nproto = \"tcp\"\nport = 22\naction = \"{action}\"\n{direction}"
+            )
+        };
+        assert!(!refuses(""));
+        // The default action and an `in` rule are about what comes in from there.
+        assert!(!refuses("default_action = \"drop\"\nstateful = true"));
+        assert!(!refuses(&rule("drop", "direction = \"in\"")));
+        assert!(!refuses(&rule("pass", "")));
+        assert!(refuses(&rule("drop", "")));
+        assert!(refuses(&rule("drop", "direction = \"out\"")));
+        assert!(refuses("egress_default_drop = true"));
+        assert!(refuses("egress_drop_icmp = true"));
+        assert!(refuses("blocklist = [\"192.0.2.0/24\"]"));
+        assert!(refuses(
+            "blocklist = [\"2001:db8::/32\"]\nblocklist_ingress_only = true"
+        ));
     }
 
     /// A port may carry several addresses, because in practice it does.

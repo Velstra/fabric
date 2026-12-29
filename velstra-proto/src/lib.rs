@@ -18,3 +18,16 @@ pub mod v1 {
 }
 
 pub use v1::*;
+
+impl NodeConfig {
+    /// Whether this says nothing about what the node should do.
+    pub fn is_without_content(&self) -> bool {
+        let stamps_only = Self {
+            version: self.version,
+            mark: self.mark,
+            intentionally_empty: self.intentionally_empty,
+            ..Self::default()
+        };
+        *self == stamps_only
+    }
+}

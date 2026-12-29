@@ -147,10 +147,55 @@ pub struct Network {
     pub name: String,
     /// Tenant subnet that IPAM allocates port addresses from.
     pub subnet: Cidr4,
-    /// Default firewall action for the network's policy.
+    /// Default firewall action for the network's policy, in both directions
+    /// unless `inbound_default` states the second one.
     pub default_action: ActionName,
-    /// Whether the network's policy drops ICMP.
+    /// What a guest of the network gets that no rule matches; `None` follows
+    /// `default_action`.
+    pub inbound_default: Option<InboundDefault>,
+    /// Whether the network's policy drops ICMP, in both directions.
     pub drop_icmp: bool,
+    /// Hold the network's guests to the IPv6 link-local address their MAC gives.
+    pub strict_link_local: bool,
+}
+
+/// Whether a default action refuses what no rule matches.
+///
+/// The agent applies `default_action` to what an interface receives. On a
+/// tenant tap that is what the guest *sends*; what the guest receives leaves the
+/// tap and has its own default, `egress_default_drop`. A policy that belongs to
+/// guests must therefore state both, or "drop by default" leaves every port
+/// open to its neighbours and to other hosts.
+fn refuses(default_action: ActionName) -> bool {
+    matches!(default_action, ActionName::Drop | ActionName::Reject)
+}
+
+/// What happens to traffic into a guest that no rule matches, where a security
+/// group or a network states it apart from its `default_action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InboundDefault {
+    /// Let it in, also under a `default_action` that refuses.
+    Allow,
+    /// Refuse it, also under a `default_action` that passes.
+    Drop,
+}
+
+impl InboundDefault {
+    /// Whether unmatched traffic into the guest is refused.
+    fn closes(stated: Option<Self>, default_action: ActionName) -> bool {
+        match stated {
+            Some(stated) => stated == Self::Drop,
+            None => refuses(default_action),
+        }
+    }
+}
+
+impl Network {
+    /// Whether the network's own policy refuses unmatched traffic into a guest.
+    pub fn closes_inbound(&self) -> bool {
+        InboundDefault::closes(self.inbound_default, self.default_action)
+    }
 }
 
 /// A dual-stack CIDR: a subnet is either IPv4 or IPv6. Wraps the shared
@@ -324,6 +369,9 @@ pub struct Port {
     /// §8): a host or appliance bonded to several fabric hosts, each of which
     /// carries one port with the same ESI. `None` for a single-homed port.
     pub esi: Option<[u8; 10]>,
+    /// The guest routes or hands out addresses for its network, so its router
+    /// advertisements, redirects and DHCP answers reach its neighbours.
+    pub router: bool,
 }
 
 impl Port {
@@ -378,11 +426,16 @@ pub fn security_group_policy_id(name: &str) -> PolicyId {
 pub struct SecurityGroup {
     /// Unique group name; also the sole input to its `policy_id`.
     pub name: String,
-    /// Verdict for traffic matching no rule.
+    /// Verdict for traffic matching no rule. `drop` and `reject` refuse it in
+    /// both directions unless `inbound_default` states the second one.
     pub default_action: ActionName,
-    /// Deny unmatched packets entering a guest through the tap's TC egress.
+    /// What the guest gets that no rule matches; `None` follows
+    /// `default_action`.
+    pub inbound_default: Option<InboundDefault>,
+    /// The older way to state `inbound_default` `drop`. `false` states nothing:
+    /// clients that could not set it sent it all the same.
     pub egress_default_drop: bool,
-    /// Drop all ICMP under this group.
+    /// Drop all ICMP under this group, in both directions.
     pub drop_icmp: bool,
     /// Track connections and allow established flows (stateful firewall).
     pub stateful: bool,
@@ -398,6 +451,19 @@ impl SecurityGroup {
     #[inline]
     pub fn policy_id(&self) -> PolicyId {
         security_group_policy_id(&self.name)
+    }
+
+    /// Whether the group refuses unmatched traffic into a guest.
+    pub fn closes_inbound(&self) -> bool {
+        self.egress_default_drop
+            || InboundDefault::closes(self.inbound_default, self.default_action)
+    }
+
+    /// Whether connections are tracked. Always where the inbound side is closed:
+    /// without state the answers to the guest's own connections would be refused
+    /// with everything else.
+    pub fn tracks_connections(&self) -> bool {
+        self.stateful || self.closes_inbound()
     }
 }
 
@@ -786,6 +852,12 @@ impl Topology {
         if sg.name.is_empty() {
             bail!("security group name must not be empty");
         }
+        if sg.egress_default_drop && sg.inbound_default == Some(InboundDefault::Allow) {
+            bail!(
+                "security group {:?} states both inbound_default allow and egress_default_drop",
+                sg.name
+            );
+        }
         let pid = sg.policy_id();
         if let Some(existing) = self
             .security_groups
@@ -800,6 +872,27 @@ impl Topology {
         }
         self.security_groups.insert(sg.name.clone(), sg);
         Ok(())
+    }
+
+    /// The groups and networks that refuse unmatched traffic into a guest only
+    /// because their `default_action` does, each as `security group "name"` or
+    /// `network "name"`, sorted. Versions up to 0.6.0 left that direction open.
+    pub fn closed_by_default_action(&self) -> Vec<String> {
+        let groups = self
+            .security_groups
+            .values()
+            .filter(|g| {
+                g.inbound_default.is_none() && !g.egress_default_drop && refuses(g.default_action)
+            })
+            .map(|g| format!("security group {:?}", g.name));
+        let networks = self
+            .networks
+            .values()
+            .filter(|n| n.inbound_default.is_none() && refuses(n.default_action))
+            .map(|n| format!("network {:?}", n.name));
+        let mut names: Vec<String> = groups.chain(networks).collect();
+        names.sort_unstable();
+        names
     }
 
     /// All security groups, in no particular order.
@@ -1124,6 +1217,8 @@ impl Topology {
             rate_limit_mbit: None,
             // Set afterwards by `attach_port_to_segment`, for the same reason.
             esi: None,
+            // Set afterwards by `mark_router`.
+            router: false,
         };
         self.ports.push(port.clone());
         Ok(port)
@@ -1148,6 +1243,18 @@ impl Topology {
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
         port.rate_limit_mbit = mbit.filter(|m| *m > 0);
+        Ok(port.clone())
+    }
+
+    /// Let the guest of a port act as its network's router or DHCP server.
+    /// Returns the port as it now stands.
+    pub fn mark_router(&mut self, id: &str) -> Result<Port> {
+        let port = self
+            .ports
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("unknown port {id:?}"))?;
+        port.router = true;
         Ok(port.clone())
     }
 
@@ -1761,10 +1868,12 @@ impl Topology {
                 id: *vni,
                 name: Some(net.name.clone()),
                 default_action: net.default_action,
-                egress_default_drop: false,
+                egress_default_drop: net.closes_inbound(),
                 drop_icmp: net.drop_icmp,
+                egress_drop_icmp: net.drop_icmp,
                 log: false,
-                stateful: false,
+                // Answers to what the guest may open, as for a security group.
+                stateful: net.closes_inbound(),
                 // A tenant network's own uRPF is B12's per-port MAC/IP binding,
                 // not a routing-table question — the orchestrator has no FIB to
                 // validate against, so it leaves this off.
@@ -1828,10 +1937,11 @@ impl Topology {
                     id: pid,
                     name: Some(sg.name.clone()),
                     default_action: sg.default_action,
-                    egress_default_drop: sg.egress_default_drop,
+                    egress_default_drop: sg.closes_inbound(),
                     drop_icmp: sg.drop_icmp,
+                    egress_drop_icmp: sg.drop_icmp,
                     log: false,
-                    stateful: sg.stateful,
+                    stateful: sg.tracks_connections(),
                     source_validation: SourceValidationName::Disable,
                     blocklist: sg.blocklist.clone(),
                     // A security group's blocklist keeps both directions.
@@ -1899,6 +2009,14 @@ impl Topology {
                                 })
                                 .map(|fip| fip.addr.to_string()),
                         );
+                        // What its subnets gave it, in either family.
+                        addrs.extend(self.port_addrs(&port.id).iter().map(|a| a.addr.to_string()));
+                        // And the link-local address its MAC makes. Naming one
+                        // IPv6 address holds the port to its IPv6 addresses;
+                        // with none named, the guest could send from any.
+                        addrs.push(velstra_config::link_local_of(port.mac).to_string());
+                        let mut seen = std::collections::HashSet::new();
+                        addrs.retain(|a| seen.insert(a.clone()));
                         addrs
                     },
                     name: port.tap.clone(),
@@ -1919,6 +2037,13 @@ impl Topology {
                     // The segment itself, with its DF and split-horizon state,
                     // is added by whoever knows the EVPN state (the controller).
                     esi: port.esi.map(|e| velstra_config::fmt_esi(&e)),
+                    guest: true,
+                    router: port.router,
+                    strict_link_local: self
+                        .networks
+                        .get(&port.vni)
+                        .is_some_and(|n| n.strict_link_local),
+                    strict_source: false,
                 });
             } else if local_vnis.contains(&port.vni) {
                 // Skip a remote port whose host is absent (corrupted/partial
@@ -2238,7 +2363,11 @@ pub struct NetworkRec {
     pub subnet_octets: [u8; 4],
     pub subnet_prefix: u8,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     pub drop_icmp: bool,
+    #[serde(default)]
+    pub strict_link_local: bool,
 }
 
 /// Serializable mirror of a [`SecurityGroup`] (B5). The `policy_id` is *not*
@@ -2248,6 +2377,8 @@ pub struct NetworkRec {
 pub struct SecurityGroupRec {
     pub name: String,
     pub default_action: ActionName,
+    #[serde(default)]
+    pub inbound_default: Option<InboundDefault>,
     #[serde(default)]
     pub egress_default_drop: bool,
     pub drop_icmp: bool,
@@ -2348,6 +2479,8 @@ pub struct PortRec {
     /// restores every port single-homed, which is what it was.
     #[serde(default)]
     pub esi: Option<[u8; 10]>,
+    #[serde(default)]
+    pub router: bool,
 }
 
 impl Topology {
@@ -2377,7 +2510,9 @@ impl Topology {
                     subnet_octets: n.subnet.octets,
                     subnet_prefix: n.subnet.prefix,
                     default_action: n.default_action,
+                    inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
+                    strict_link_local: n.strict_link_local,
                 })
                 .collect(),
             ports: self
@@ -2393,6 +2528,7 @@ impl Topology {
                     tap: p.tap.clone(),
                     rate_limit_mbit: p.rate_limit_mbit,
                     esi: p.esi,
+                    router: p.router,
                 })
                 .collect(),
             security_groups: self
@@ -2401,6 +2537,7 @@ impl Topology {
                 .map(|g| SecurityGroupRec {
                     name: g.name.clone(),
                     default_action: g.default_action,
+                    inbound_default: g.inbound_default,
                     egress_default_drop: g.egress_default_drop,
                     drop_icmp: g.drop_icmp,
                     stateful: g.stateful,
@@ -2539,7 +2676,9 @@ impl Topology {
                         prefix: n.subnet_prefix,
                     },
                     default_action: n.default_action,
+                    inbound_default: n.inbound_default,
                     drop_icmp: n.drop_icmp,
+                    strict_link_local: n.strict_link_local,
                 },
             );
         }
@@ -2554,6 +2693,7 @@ impl Topology {
                 tap: p.tap.clone(),
                 rate_limit_mbit: p.rate_limit_mbit,
                 esi: p.esi,
+                router: p.router,
             });
         }
         for g in &snap.security_groups {
@@ -2562,6 +2702,7 @@ impl Topology {
                 SecurityGroup {
                     name: g.name.clone(),
                     default_action: g.default_action,
+                    inbound_default: g.inbound_default,
                     egress_default_drop: g.egress_default_drop,
                     drop_icmp: g.drop_icmp,
                     stateful: g.stateful,
@@ -2769,6 +2910,35 @@ mod tests {
         assert_eq!(t.networks.get(&100).unwrap().subnet.octets, [10, 1, 0, 0]);
     }
 
+    /// What only an operator can know about a guest reaches the interface and
+    /// survives a snapshot.
+    #[test]
+    fn a_router_and_strict_link_local_addresses_are_derived_and_survive_a_snapshot() {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.0.0.1", 1)).unwrap();
+        t.add_network(network(100, "blue", "192.168.50.0/24"))
+            .unwrap();
+        t.add_network(Network {
+            strict_link_local: true,
+            ..network(200, "red", "192.168.60.0/24")
+        })
+        .unwrap();
+        let gateway = t.create_port(100, "h1", "tap0", None, None, None).unwrap();
+        t.create_port(200, "h1", "tap1", None, None, None).unwrap();
+        assert!(t.mark_router(&gateway.id).unwrap().router);
+        assert!(t.mark_router("port-nope").is_err());
+
+        for t in [Topology::from_snapshot(&t.to_snapshot()), t] {
+            let derived: Vec<_> = t.derive("h1").unwrap().interfaces;
+            let of = |name: &str| {
+                let i = derived.iter().find(|i| i.name == name).unwrap();
+                (i.router, i.strict_link_local)
+            };
+            assert_eq!(of("tap0"), (true, false));
+            assert_eq!(of("tap1"), (false, true));
+        }
+    }
+
     /// A port on an Ethernet Segment carries its ESI into the derived
     /// interface and through a snapshot; an SRv6 host's port is refused one.
     #[test]
@@ -2818,10 +2988,12 @@ mod tests {
 
     fn network(vni: u32, name: &str, subnet: &str) -> Network {
         Network {
+            strict_link_local: false,
             vni,
             name: name.to_string(),
             subnet: parse_cidr_v4(subnet).unwrap(),
             default_action: ActionName::Pass,
+            inbound_default: None,
             drop_icmp: false,
         }
     }
@@ -2991,6 +3163,185 @@ mod tests {
             t.add_network(network(EVPN_RESERVED_VNI_BASE - 1, "ok", "10.3.0.0/24"))
                 .is_ok()
         );
+    }
+
+    /// The policy the port `tapA` of host `h1` is derived with.
+    fn port_policy(t: &Topology) -> PolicyFile {
+        let cfg = t.derive("h1").unwrap();
+        cfg.resolve().expect("derived config must be valid");
+        let port = cfg.interfaces.iter().find(|i| i.name == "tapA").unwrap();
+        let id = port.policy;
+        cfg.policies.into_iter().find(|p| p.id == id).unwrap()
+    }
+
+    fn one_port() -> (Topology, String) {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.10.0.1", 0x11)).unwrap();
+        t.add_network(network(5000, "blue", "192.168.100.0/24"))
+            .unwrap();
+        let port = t.create_port(5000, "h1", "tapA", None, None, None).unwrap();
+        (t, port.id)
+    }
+
+    #[test]
+    fn a_groups_default_drop_also_covers_traffic_into_the_guest() {
+        for (action, inbound_drop) in [
+            (ActionName::Pass, false),
+            (ActionName::Drop, true),
+            (ActionName::Reject, true),
+        ] {
+            let (mut t, port) = one_port();
+            t.add_security_group(SecurityGroup {
+                default_action: action,
+                ..sg("sg", vec![])
+            })
+            .unwrap();
+            t.set_port_security_group(&port, Some("sg")).unwrap();
+            let policy = port_policy(&t);
+            assert_eq!(policy.default_action, action);
+            assert_eq!(policy.egress_default_drop, inbound_drop, "{action:?}");
+            assert!(!policy.egress_drop_icmp);
+        }
+    }
+
+    #[test]
+    fn the_inbound_default_can_be_stated_apart_from_the_default_action() {
+        use InboundDefault::{Allow, Drop};
+        for (action, stated, older, closed) in [
+            (ActionName::Drop, Some(Allow), false, false),
+            (ActionName::Drop, Some(Drop), false, true),
+            (ActionName::Pass, Some(Drop), false, true),
+            (ActionName::Pass, Some(Allow), false, false),
+            (ActionName::Pass, None, true, true),
+        ] {
+            let (mut t, port) = one_port();
+            t.add_security_group(SecurityGroup {
+                default_action: action,
+                inbound_default: stated,
+                egress_default_drop: older,
+                stateful: false,
+                ..sg("sg", vec![])
+            })
+            .unwrap();
+            t.set_port_security_group(&port, Some("sg")).unwrap();
+            let policy = port_policy(&t);
+            assert_eq!(policy.default_action, action);
+            assert_eq!(policy.egress_default_drop, closed, "{action:?} {stated:?}");
+            // Closed without state would refuse the answers to the guest, too.
+            assert_eq!(policy.stateful, closed, "{action:?} {stated:?}");
+            // And what was stated survives a snapshot.
+            let restored = Topology::from_snapshot(&t.to_snapshot());
+            assert_eq!(restored.security_group("sg"), t.security_group("sg"));
+        }
+        let mut t = Topology::new();
+        assert!(
+            t.add_security_group(SecurityGroup {
+                inbound_default: Some(Allow),
+                egress_default_drop: true,
+                ..sg("sg", vec![])
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn names_what_is_closed_by_its_default_action_alone() {
+        let mut t = Topology::new();
+        for (name, default_action, inbound_default, egress_default_drop) in [
+            ("implied", ActionName::Drop, None, false),
+            (
+                "stated",
+                ActionName::Drop,
+                Some(InboundDefault::Drop),
+                false,
+            ),
+            ("older", ActionName::Drop, None, true),
+            ("open", ActionName::Pass, None, false),
+        ] {
+            t.add_security_group(SecurityGroup {
+                default_action,
+                inbound_default,
+                egress_default_drop,
+                ..sg(name, vec![])
+            })
+            .unwrap();
+        }
+        t.add_network(Network {
+            default_action: ActionName::Drop,
+            ..network(5000, "blue", "192.168.100.0/24")
+        })
+        .unwrap();
+        assert_eq!(
+            t.closed_by_default_action(),
+            [r#"network "blue""#, r#"security group "implied""#]
+        );
+    }
+
+    /// Every address the guest may answer from, and a link-local one, so that
+    /// its IPv6 side is never left unbound.
+    #[test]
+    fn a_port_is_bound_to_all_its_addresses_in_both_families() {
+        let (mut t, port) = one_port();
+        t.add_subnet(Subnet {
+            id: "v6".into(),
+            vni: 5000,
+            cidr: SubnetCidr::V6(velstra_common::parse_cidr_v6("fd00:1::/64").unwrap()),
+            gateway: None,
+            pool: None,
+            enable_dhcp: false,
+        })
+        .unwrap();
+        let bound = |t: &Topology| t.derive("h1").unwrap().interfaces[0].bind_addresses.clone();
+        let own = t.ports()[0].clone();
+        let link_local = velstra_config::link_local_of(own.mac).to_string();
+        assert_eq!(bound(&t), [own.ip.to_string(), link_local.clone()]);
+        let v6 = t.bind_port_subnet(&port, "v6", None).unwrap().addr;
+        assert_eq!(bound(&t), [own.ip.to_string(), v6.to_string(), link_local]);
+    }
+
+    #[test]
+    fn a_group_can_deny_inbound_and_leave_outbound_open() {
+        let (mut t, port) = one_port();
+        t.add_security_group(SecurityGroup {
+            default_action: ActionName::Pass,
+            egress_default_drop: true,
+            ..sg("sg", vec![])
+        })
+        .unwrap();
+        t.set_port_security_group(&port, Some("sg")).unwrap();
+        let policy = port_policy(&t);
+        assert_eq!(policy.default_action, ActionName::Pass);
+        assert!(policy.egress_default_drop);
+    }
+
+    #[test]
+    fn drop_icmp_covers_both_directions_of_a_guest() {
+        let (mut t, port) = one_port();
+        t.add_security_group(SecurityGroup {
+            default_action: ActionName::Pass,
+            drop_icmp: true,
+            ..sg("sg", vec![])
+        })
+        .unwrap();
+        t.set_port_security_group(&port, Some("sg")).unwrap();
+        let policy = port_policy(&t);
+        assert!(policy.drop_icmp && policy.egress_drop_icmp);
+        assert!(!policy.egress_default_drop);
+    }
+
+    #[test]
+    fn a_networks_own_policy_covers_both_directions() {
+        let mut t = Topology::new();
+        t.add_host(host("h1", "10.10.0.1", 0x11)).unwrap();
+        t.add_network(Network {
+            default_action: ActionName::Drop,
+            drop_icmp: true,
+            ..network(5000, "blue", "192.168.100.0/24")
+        })
+        .unwrap();
+        t.create_port(5000, "h1", "tapA", None, None, None).unwrap();
+        let policy = port_policy(&t);
+        assert!(policy.egress_default_drop && policy.egress_drop_icmp);
     }
 
     #[test]
@@ -3232,6 +3583,7 @@ mod tests {
         SecurityGroup {
             name: name.to_string(),
             default_action: ActionName::Drop,
+            inbound_default: None,
             egress_default_drop: false,
             drop_icmp: false,
             stateful: true,
@@ -4095,6 +4447,7 @@ mod tests {
         t.add_security_group(SecurityGroup {
             name: "web".into(),
             default_action: ActionName::Pass,
+            inbound_default: None,
             egress_default_drop: false,
             drop_icmp: false,
             stateful: true,
@@ -4659,6 +5012,7 @@ mod tests {
         let mut snap = t.to_snapshot();
         // A remote port on a host that is no longer in the fabric.
         snap.ports.push(PortRec {
+            router: false,
             id: "port-100-192.168.50.99".to_string(),
             vni: 100,
             policy: None,

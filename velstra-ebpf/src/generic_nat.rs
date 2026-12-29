@@ -121,7 +121,7 @@ fn claim(key: &FlowKey, origin: [u8; 4], bytes: u64) -> bool {
 #[inline(never)]
 pub(super) fn ingress(ctx: &XdpContext, src: u32, dst: u32, meta: u32) -> bool {
     let proto = meta as u8;
-    let ifindex = ctx.ingress_ifindex() as u32;
+    let ifindex = crate::ingress::ifindex();
     let policy = unsafe { IFACE_POLICY.get(&ifindex) }.copied().unwrap_or(0);
     let key = FlowKey::new(policy, src.to_ne_bytes(), dst.to_ne_bytes(), 0, 0, proto);
     let Some(state) = account_flow(&key, (ctx.data_end() - ctx.data()) as u64, 0) else {

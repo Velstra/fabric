@@ -60,6 +60,7 @@
 
 pub mod aliasing;
 pub mod mh;
+pub mod settled;
 
 use std::{
     collections::BTreeMap,
@@ -776,6 +777,9 @@ async fn monitor_once(
         };
         if changed {
             trigger_rederive(shared).await;
+        }
+        if ends_dump {
+            shared.readiness.dump_is_there();
         }
     }
     if sync.abandon_dump() {

@@ -27,7 +27,7 @@ service VelstraControl {
 service VelstraAdmin {
   // Set (or replace) a node's config. Takes precedence over its file until
   // deleted.
-  rpc SetConfig(SetConfigRequest) returns (Ack);
+  rpc SetConfig(SetConfigRequest) returns (SetConfigResponse);
 
   // Drop a runtime override, reverting the node to its file (or the default).
   rpc DeleteConfig(NodeRequest) returns (Ack);
@@ -91,6 +91,13 @@ service VelstraOrchestrator {
   // List all ports in the fabric.
   rpc ListPorts(ListPortsRequest) returns (ListPortsResponse);
   // Retire a host. Fails while any port is still bound to it.
+  // Declare the cluster's present state the valid one although it is older than
+  // what agents have applied: for a cluster restored from a backup or built
+  // anew. Agents otherwise keep what they have. Clusters only, on the leader.
+  rpc AdoptRestoredState(AdoptRestoredStateRequest) returns (Ack);
+  // Give the cluster a new random ID. Agents that follow the old one ignore it
+  // until AdoptRestoredState. Clusters only, on the leader.
+  rpc NewClusterId(NewClusterIdRequest) returns (Ack);
   rpc RemoveHost(RemoveHostRequest) returns (Ack);
   // Decommission a network. Fails while any port is still on it.
   rpc RemoveNetwork(RemoveNetworkRequest) returns (Ack);
@@ -190,6 +197,9 @@ message NetworkSpec {
   string subnet = 3;          // CIDR for IPAM
   Action default_action = 4;
   bool drop_icmp = 5;
+  InboundDefault inbound_default = 6;
+  // Hold the network's guests to the IPv6 link-local address their MAC gives.
+  bool strict_link_local = 7;
 }
 
 message CreatePortRequest {
@@ -212,6 +222,15 @@ message CreatePortRequest {
   // MAC, so a guest using one address while the data plane expects another has
   // every frame dropped, silently, and looks like a network that does not work.
   optional string mac = 6;
+  // The security group to create the port in, by name: the port then never
+  // exists without it, as it does between CreatePort and BindPortSecurityGroup.
+  // Refused together with a different `policy`, and for an existing port that is
+  // in another group. A controller up to 0.6.0 ignores this field.
+  optional string security_group = 7;
+  // The guest routes or hands out addresses for its network: it may send router
+  // advertisements, redirects and DHCP answers. Sent for an existing port it
+  // marks that one; false leaves the port as it is.
+  bool router = 8;
 }
 
 message PortInfo {
@@ -225,6 +244,7 @@ message PortInfo {
   // ceiling that cannot be read back is a ceiling nobody can check is on — and
   // it was set through an RPC that did not exist until it was needed here.
   optional uint32 rate_limit_mbit = 7;
+  bool router = 8;
 }
 
 message RemovePortRequest {
@@ -238,6 +258,14 @@ message LimitPortRequest {
   // silently stopped passing traffic because a field defaulted is the worst
   // reading of it.
   optional uint32 rate_limit_mbit = 2;
+}
+
+message AdoptRestoredStateRequest {}
+
+message NewClusterIdRequest {
+  // For a cluster that has no ID yet: the controllers that have not reported,
+  // and that it shall not wait for. All of them have to be named.
+  repeated uint64 without = 1;
 }
 
 message RemoveHostRequest {
@@ -270,9 +298,9 @@ message SecurityGroupSpec {
   bool stateful = 4;
   repeated string blocklist = 5;
   repeated PortRule rules = 6;
-  // Tenant taps may allow outbound guest traffic (XDP ingress) while denying
-  // unsolicited traffic entering the guest (TC egress).
+  // The older way to state INBOUND_DEFAULT_DROP. False states nothing.
   bool egress_default_drop = 7;
+  InboundDefault inbound_default = 8;
 }
 
 message RemoveSecurityGroupRequest {
@@ -356,10 +384,15 @@ message SecurityGroupInfo {
   uint32 policy_id = 2;
   Action default_action = 3;
   bool drop_icmp = 4;
+  // As enforced: also true where a closed inbound side requires it.
   bool stateful = 5;
   repeated string blocklist = 6;
   repeated PortRule rules = 7;
+  // As enforced: whether unmatched traffic into the guest is refused, whichever
+  // setting says so.
   bool egress_default_drop = 8;
+  // As stated.
+  InboundDefault inbound_default = 9;
 }
 
 message ListSecurityGroupsResponse {
@@ -484,10 +517,18 @@ message SetConfigRequest {
   NodeConfig config = 2;
 }
 
+message SetConfigResponse {
+  bool ok = 1;
+  // What the node loses by it, because the config replaces all it had. Empty if
+  // nothing.
+  string warning = 2;
+}
+
 message ListNodesRequest {}
 
 message ListNodesResponse {
   repeated NodeSummary nodes = 1;
+  string cluster = 2;  // the ID and state of the cluster; empty without one
 }
 
 message NodeSummary {
@@ -495,11 +536,15 @@ message NodeSummary {
   uint64 version = 2;
   bool from_admin = 3;  // true if a runtime override is active for this node
   string source = 4;    // which layer it came from: admin / derived / file / default
+  string problem = 5;   // why the node's file is not in force, or what the override
+                        // leaves out; empty if nothing is wrong
 }
 
 // Identifies the calling node.
 message NodeRequest {
   string node_id = 1;
+  // The agent has a configuration, and loses more by a worse one than by none.
+  bool has_config = 2;
 }
 
 message Ack {
@@ -507,6 +552,14 @@ message Ack {
 }
 
 // Firewall verdict.
+// What a guest gets that no rule matches, in a security group or a network. The
+// default_action alone covers what the guest sends, and this too unless stated.
+enum InboundDefault {
+  INBOUND_DEFAULT_UNSPECIFIED = 0; // follow default_action
+  INBOUND_DEFAULT_ALLOW = 1;
+  INBOUND_DEFAULT_DROP = 2;
+}
+
 enum Action {
   ACTION_PASS = 0;
   ACTION_DROP = 1;
@@ -596,6 +649,37 @@ message NodeConfig {
   // to. An interface names one by `InterfaceAssignment.esi`.
   repeated EthernetSegment ethernet_segments = 27;
   repeated MacAlias mac_aliases = 28; // EVPN aliasing: unicast load sharing
+
+  // How new this configuration is. Set by a controller of a cluster; absent
+  // from a single controller, which nothing could contradict.
+  FabricMark mark = 29;
+  // The configuration has no content because someone wanted that: the host was
+  // removed, or its policy is empty. Without it an agent that has a
+  // configuration does not give it up for an empty one.
+  bool intentionally_empty = 30;
+
+  // The interfaces on which tunnel packets are unwrapped. Absent: those the
+  // tunnels leave by, and every one that is not the port of a tenant.
+  UnderlayInterfaces underlay_ifaces = 31;
+}
+
+// A message, so that an empty list differs from none. The agent refuses it.
+message UnderlayInterfaces {
+  repeated string names = 1;
+}
+
+// The point in the cluster's history a configuration was derived from. Every
+// controller of a cluster counts alike. An agent never goes back: it takes a
+// configuration of a higher epoch, or one of the same cluster and epoch with an
+// index at least as high as the one it has.
+message FabricMark {
+  // Chosen at random when the cluster was formed. A cluster that was built anew
+  // counts from the start and may pass the index of the old one half built.
+  uint64 cluster = 3;
+  // Raised only by AdoptRestoredState.
+  uint64 epoch = 1;
+  // Index of the last applied entry of the replicated log.
+  uint64 index = 2;
 }
 
 // One EVPN Ethernet Segment this host attaches to, with the designated-forwarder
@@ -801,14 +885,17 @@ message Policy {
   bool stateful = 8;
   SourceValidation source_validation = 9;
   bool egress_default_drop = 10;
+  // Apply drop_icmp to traffic leaving the interface as well. On a tenant tap
+  // that is traffic entering the guest.
+  bool egress_drop_icmp = 11;
 }
 
 // Maps an interface to a policy id and (optionally) an overlay segment (VNI).
 message InterfaceAssignment {
   string name = 1;
   uint32 policy = 2;
-  // Overlay VNI. Absent ⇒ defaults to `policy`; present (incl. 0) is used
-  // verbatim (0 = local-only, never tunneled). `optional` so "unset" and
+  // Overlay VNI. Absent ⇒ defaults to `policy`, or to 0 on an interface that
+  // tunnel packets leave by; present (incl. 0) is used verbatim (0 = local-only, never tunneled). `optional` so "unset" and
   // "explicitly 0" stay distinct across the wire.
   optional uint32 vni = 3;
 
@@ -848,6 +935,17 @@ message InterfaceAssignment {
   // The EVPN Ethernet Segment this interface attaches to (an ESI naming one of
   // `NodeConfig.ethernet_segments`). Absent = single-homed.
   optional string esi = 13;
+  // A guest is behind this interface. An agent up to 0.6.0 ignores it, and the
+  // two below.
+  bool guest = 14;
+  // The guest may send router advertisements, redirects and DHCP answers.
+  bool router = 15;
+  // The guest may use no IPv6 link-local address but the one its MAC gives.
+  bool strict_link_local = 16;
+  // A packet passes only if the route back to its source leaves by this very
+  // interface, whatever the policy's source_validation is. An agent up to 0.6.0
+  // ignores it.
+  bool strict_source = 17;
 }
 
 message PortRule {

@@ -57,6 +57,17 @@ impl ConfigFlags {
     /// address starts — and every packet of a connection it started before it
     /// was listed — is refused as before.
     pub const BLOCKLIST_INGRESS_ONLY: u32 = 1 << 7;
+    /// [`Self::DROP_ICMP`] also holds for traffic leaving an interface. Used by
+    /// tenant taps, like [`Self::EGRESS_DEFAULT_DROP`] and for the same reason:
+    /// what leaves the interface enters the guest. Without it a policy that
+    /// only refuses ICMP refused what the guest sends and nothing it receives.
+    pub const EGRESS_DROP_ICMP: u32 = 1 << 8;
+
+    /// The policy can refuse something that **leaves** its interfaces. Not a
+    /// setting: the agent works it out when it writes the policy. A frame the
+    /// data plane delivers into a port itself, and cannot judge because the
+    /// packet is behind a VLAN tag, is refused where this is set.
+    pub const REFUSES_LEAVING: u32 = 1 << 9;
 
     /// Mask of all defined flags; used to reject unknown bits.
     pub const ALL: u32 = Self::DROP_ICMP
@@ -66,7 +77,9 @@ impl ConfigFlags {
         | Self::RPF_STRICT
         | Self::PORTAL
         | Self::EGRESS_DEFAULT_DROP
-        | Self::BLOCKLIST_INGRESS_ONLY;
+        | Self::BLOCKLIST_INGRESS_ONLY
+        | Self::EGRESS_DROP_ICMP
+        | Self::REFUSES_LEAVING;
 }
 
 /// Global firewall configuration shared kernel <-> user space.
@@ -139,6 +152,19 @@ pub enum SourceValidation {
     Strict,
 }
 
+impl SourceValidation {
+    /// What applies on a port whose policy asks for `self` and whose
+    /// [`crate::PortBinding::checks`] are `checks`: the stricter of the two.
+    #[inline(always)]
+    pub const fn on_port(self, checks: u8) -> Self {
+        if checks & crate::PORT_CHECK_STRICT_SOURCE != 0 {
+            Self::Strict
+        } else {
+            self
+        }
+    }
+}
+
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self::DEFAULT
@@ -154,6 +180,16 @@ unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_can_only_make_the_source_check_of_its_policy_stricter() {
+        use SourceValidation::*;
+        for policy in [Disabled, Loose, Strict] {
+            assert_eq!(policy.on_port(0), policy);
+            assert_eq!(policy.on_port(!crate::PORT_CHECK_STRICT_SOURCE), policy);
+            assert_eq!(policy.on_port(crate::PORT_CHECK_STRICT_SOURCE), Strict);
+        }
+    }
 
     #[test]
     fn default_is_fail_open() {

@@ -28,6 +28,9 @@ env:
   # is built against. Dated, so a rustc or LLVM change reaches the data plane
   # only as a reviewed change to this line.
   #
+  # The host crates are checked with the same one: with the latest nightly, a
+  # compiler change stops every pull request at some dependency.
+  #
   # LLVM 23's BPF backend passes the sixth and later arguments of a BPF-to-BPF
   # call on the stack through `r11`, a register the instruction set does not
   # have, and the kernel refuses the load with "R11 is invalid"
@@ -55,8 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc
@@ -123,8 +127,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           # `rust-src` is required to cross-compile std for the BPF target;
           # clippy lints the host control-plane crate.
           components: rust-src, clippy
@@ -195,11 +200,12 @@ jobs:
     # Match the explicit build/datapath baseline; do not migrate the tool
     # packaging and verifier kernel implicitly when ubuntu-latest moves.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           # `rust-src` cross-compiles std for the BPF target (via the app's
           # build.rs); no clippy needed here, the host lanes cover that.
           components: rust-src
@@ -207,7 +213,7 @@ jobs:
       - name: Install verifier and packet-probe tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler iproute2 python3 util-linux linux-tools-common linux-tools-generic
+          sudo apt-get install -y protobuf-compiler iproute2 ethtool python3 util-linux linux-tools-common linux-tools-generic
           # The distro wrapper selects by uname, which need not match the
           # installed generic tools on hosted kernels. Use the packaged binary
           # directly; map/program inspection does not need a matching kernel.
@@ -227,8 +233,8 @@ jobs:
         run: |
           uname -a
           grep -E "^BPF|BPF_SYSCALL|^CONFIG_XDP" /boot/config-"$(uname -r)" 2>/dev/null || true
-      - name: Build the agent (release, embeds the eBPF object via build.rs)
-        run: cargo build --release --locked -p velstra
+      - name: Build the agent and the controller (release, embeds the eBPF object via build.rs)
+        run: cargo build --release --locked -p velstra -p velstra-controller
       - name: Load-check (root) — the verifier must accept the datapath
         # `-E` keeps the invoking env (PATH, CARGO_*); the script finds the tree
         # from its own path, so it needs no VELSTRA_ROOT here.
@@ -237,6 +243,14 @@ jobs:
         run: sudo ./target/release/velstra verify-ebpf
       - name: IPv4 handoff faults and stateful packet regression (root)
         run: sudo env "PATH=$PATH" python3 -B tests/v4_state_handoff_probe.py --binary ./target/release/velstra
+      # Before a merge rather than nightly: a gap here opens guests to traffic
+      # their security group refuses, and no other check notices.
+      - name: A tenant port's policy on every path into it (root)
+        run: sudo ./tests/e2e/port-policy.sh
+      - name: Connection state counts for one port only (root)
+        run: sudo ./tests/e2e/port-state.sh
+      - name: Security groups from the controller over SRv6 (root)
+        run: sudo ./tests/e2e/srv6-controller.sh
 
   # The same verifier, over the object as Velstra Sentinel builds it. Sentinel
   # compiles this source with its own pinned toolchain (an older nightly
@@ -332,11 +346,12 @@ jobs:
     name: e2e datapath (nightly, needs root)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and iproute2
@@ -352,6 +367,20 @@ jobs:
         run: cargo build --release --locked
       - name: Run the end-to-end datapath suite
         run: sudo -E ./tests/e2e/run.sh
+      - name: Run the controller-driven port security suite
+        run: sudo -E ./tests/e2e/reconcile.sh
+      - name: Run the controller failover suite
+        run: sudo -E ./tests/e2e/controller-failover.sh
+      - name: Run the controller state suite
+        run: sudo -E ./tests/e2e/controller-state.sh
+      - name: Run the agent restart suite
+        run: sudo -E ./tests/e2e/agent-restart.sh
+      - name: Run the agent start suite
+        run: sudo -E ./tests/e2e/agent-start.sh
+      - name: Run the new port suite
+        run: sudo -E ./tests/e2e/new-port.sh
+      - name: Run the session link suite
+        run: sudo -E ./tests/e2e/session-links.sh
 
   # Keep GitHub release creation in the same dependency graph as container
   # publication. A separate tag workflow could publish before verification.

@@ -1,0 +1,226 @@
+# Every section of a configuration, once. session-links.sh adds the links of sessions to
+# it, in policy 3, and compares the maps they get with those of a full rewrite. The test
+# `every_section_is_in_the_file_of_the_comparison` (velstra-config/src/
+# config.rs) fails if a new section is missing here.
+#
+# lan0, wan0: as in session-links.sh. ten0: a tenant's port. cus0, nni0: a customer's port
+# and the backbone of Shortest Path Bridging.
+virtual_addresses = ["10.9.0.1"]
+default_action = "drop"
+drop_icmp = true
+log = true
+stateful = true
+source_validation = "loose"
+fail_closed = true
+blocklist = ["192.0.2.0/24"]
+blocklist_ingress_only = true
+underlay_ifaces = ["wan0"]
+
+[state]
+connections = 65536
+persist = false
+
+[conntrack]
+udp = 20
+
+[portal]
+address = "10.1.0.1"
+
+[[port_rule]]
+proto = "tcp"
+port = 22
+action = "pass"
+
+[[policy]]
+id = 1
+stateful = true
+
+[[policy]]
+id = 2
+default_action = "drop"
+stateful = true
+
+# The zone of the sessions.
+[[policy]]
+id = 3
+default_action = "drop"
+egress_default_drop = true
+drop_icmp = true
+egress_drop_icmp = true
+stateful = true
+source_validation = "loose"
+blocklist = ["198.51.100.0/24"]
+[[policy.port_rule]]
+proto = "udp"
+port = 7001
+action = "pass"
+dst-local = true
+[[policy.port_rule]]
+proto = "tcp"
+port = 443
+action = "pass"
+src = "10.9.1.0/24"
+limit = 50
+burst = 100
+[[policy.port_rule]]
+proto = "tcp"
+port = 80
+action = "pass"
+direction = "out"
+[[policy.port_rule]]
+proto = "tcp"
+port = 8443
+action = "pass"
+in-interface = "lan0"
+
+[[interface]]
+name = "lan0"
+policy = 1
+masquerade = true
+snat_address = "10.1.0.9"
+[[interface]]
+name = "wan0"
+policy = 2
+masquerade = true
+cgnat_base_port = 20000
+cgnat_block_size = 512
+
+[[route]]
+dest = "10.50.0.0/16"
+out_iface = "wan0"
+via_mac = "02:00:00:00:00:09"
+
+[[service]]
+policy = 3
+vip = "10.9.0.9"
+port = 80
+proto = "tcp"
+backends = [{ ip = "10.1.0.2", port = 80 }]
+
+[[port_forward]]
+policy = 3
+proto = "tcp"
+port = 8080
+dst_ip = "10.1.0.2"
+dst_port = 80
+
+[[synproxy]]
+port = 443
+policy = 3
+
+[[npt66]]
+interface = "wan0"
+internal = "fd00:1::/48"
+external = "2001:db8:1::/48"
+
+[conntrack_sync]
+listen = "127.0.0.1:5429"
+peer = ["127.0.0.2:5429"]
+secret = "not a secret, only long enough for the test"
+
+[flow_export]
+collector = "127.0.0.1:4739"
+
+[spb]
+nni = ["nni0"]
+wren_socket = "/nonexistent/wren.sock"
+[[spb.service]]
+isid = 10000
+bvid = 4051
+interface = "cus0"
+
+# overlay: a host has one format of tunnels, so either this
+[overlay]
+local_vtep = "10.2.0.1"
+underlay_iface = "wan0"
+[[tunnel]]
+vni = 100
+inner_dst = "10.100.0.6/32"
+remote_vtep = "10.2.0.2"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+[[mac_route]]
+vni = 100
+mac = "02:00:00:00:01:02"
+remote_vtep = "10.2.0.2"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+[[irb_route]]
+vni = 100
+inner_dst = "10.101.0.0/24"
+l3_vni = 900
+remote_vtep = "10.2.0.2"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+router_mac = "02:00:00:00:00:0a"
+gateway_mac = "02:00:00:00:00:0b"
+[[neighbor]]
+vni = 100
+ip = "10.100.0.6"
+mac = "02:00:00:00:01:02"
+[[nd_neighbor]]
+vni = 100
+ip = "fd00:100::6"
+mac = "02:00:00:00:01:02"
+[[flood_vtep]]
+vni = 100
+remote_vtep = "10.2.0.2"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+[[ethernet_segment]]
+esi = "03:02:00:5e:00:00:01:00:00:01"
+peers = ["10.2.0.3"]
+[[mac_alias]]
+vni = 100
+mac = "02:00:00:00:01:02"
+out_iface = "wan0"
+peers = [{ remote_vtep = "10.2.0.2", via_mac = "02:00:00:00:00:09" }, { remote_vtep = "10.2.0.3", via_mac = "02:00:00:00:00:0c" }]
+[[interface]]
+name = "ten0"
+policy = 1
+vni = 100
+strict_source = true
+mss = 1360
+rate-limit-mbit = 100
+bind_mac = "02:00:00:00:01:01"
+bind_addresses = ["10.100.0.5"]
+esi = "03:02:00:5e:00:00:01:00:00:01"
+# end of overlay
+
+# srv6: or this
+[srv6]
+local_src = "fc00:0:1::1"
+underlay_iface = "wan0"
+[[srv6_route]]
+vni = 100
+mac = "02:00:00:00:01:04"
+remote_sid = "fc00:0:2:64::"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+[[srv6_local_sid]]
+sid = "fc00:0:1:64::"
+vni = 100
+[[srv6_flood]]
+vni = 100
+remote_sid = "fc00:0:2:64::"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+[[srv6_irb_route]]
+vni = 100
+inner_dst = "10.102.0.0/24"
+l3_vni = 900
+remote_sid = "fc00:0:2:900::"
+via_mac = "02:00:00:00:00:09"
+out_iface = "wan0"
+router_mac = "02:00:00:00:00:0a"
+gateway_mac = "02:00:00:00:00:0b"
+[[interface]]
+name = "ten0"
+policy = 1
+vni = 100
+strict_source = true
+mss = 1360
+rate-limit-mbit = 100
+bind_mac = "02:00:00:00:01:01"
+bind_addresses = ["10.100.0.5"]
+# end of srv6

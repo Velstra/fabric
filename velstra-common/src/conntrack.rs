@@ -2,7 +2,7 @@
 //! Times are monotonic nanoseconds local to a node; replication carries age,
 //! never an absolute timestamp from another machine.
 
-use crate::{FlowKey, ip_proto, tcp_flags};
+use crate::{FlowKey, PortNumber, ip_proto, tcp_flags};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +175,21 @@ impl FirewallState {
     /// from the responder turns that into a new connection; any other answer
     /// (a challenge ACK from a live endpoint) cancels it.
     pub const TRACK_REOPEN: u32 = 16;
+    /// The connection was opened by a packet on its way out or NAT expects its
+    /// answers here, and no packet of the initiator has been judged on its way in
+    /// since. See
+    /// [`Self::initiator_unjudged`].
+    pub const TRACK_OPENED_LEAVING: u32 = 1 << 31;
+    /// The bits between the TCP ones and the top one hold the number of the port
+    /// the packet's receiver sits behind (see [`Self::wanted_by`]). Zero: no
+    /// packet the other way is known to have entered at a guest's port, which
+    /// includes entries an older data plane wrote, a peer's sync brought or NAT
+    /// seeded.
+    const RECEIVER_SHIFT: u32 = 5;
+    /// The TCP progress bits below the receiver's number.
+    const TRACK_TCP: u32 = (1 << Self::RECEIVER_SHIFT) - 1;
+    /// What both entries of a pair say alike; the receiver is each one's own.
+    const TRACK_PAIR: u32 = Self::TRACK_TCP | Self::TRACK_OPENED_LEAVING;
 
     /// Base value for struct-update syntax: no tracking evidence at all.
     pub const UNTRACKED: Self = Self {
@@ -356,12 +371,91 @@ impl FirewallState {
             && self.is_answer(proto, control, now, timeouts)
     }
 
+    /// Asked of the other direction's entry when a packet has none of its own:
+    /// whether that entry is the live record that the other end opened the
+    /// connection. Then the packet opens nothing. A lookup can miss an entry that
+    /// is just being replaced, and a full table can evict one of the two.
+    ///
+    /// Never for TCP, where only a SYN opens a connection.
+    #[inline(always)]
+    pub fn opened_against(&self, proto: u8, now: u64, timeouts: ConntrackTimeouts) -> bool {
+        proto != ip_proto::TCP && self.reply & 1 == 0 && !self.expired(proto, now, timeouts)
+    }
+
     /// The packet is valid live traffic in the **responder's** direction: the
     /// connection was opened by the other side, towards the packet's source.
     /// What an ingress-only blocklist lets a listed address send (DP-15).
     #[inline(always)]
     pub fn is_answer(&self, proto: u8, control: u8, now: u64, timeouts: ConntrackTimeouts) -> bool {
         self.reply == 1 && self.classify(proto, control, now, timeouts) == 1
+    }
+
+    /// Whether a live packet of this connection, travelling in this entry's
+    /// direction, may enter the guest at the port numbered `port` although
+    /// nothing else admits it: only if a packet the other way entered the host
+    /// at that port.
+    ///
+    /// The port is the one thing about a packet its sender cannot choose. The
+    /// key of an entry is made of addresses the sender wrote, and two ports can
+    /// share the policy in it, so neither says who takes part. The number is a
+    /// [`PortNumber`], so a later port with the same interface index, and one
+    /// with the same addresses in another network, are other ports.
+    #[inline(always)]
+    pub const fn wanted_by(&self, port: u32) -> bool {
+        port != 0 && self.receiver() == port
+    }
+
+    /// The number of the port the packet's receiver has sent from, or zero.
+    #[inline(always)]
+    pub const fn receiver(&self) -> u32 {
+        (self.track & !Self::TRACK_PAIR) >> Self::RECEIVER_SHIFT
+    }
+
+    /// The `track` bits for "the receiver sits behind `port`"; zero for "not
+    /// known to have sent anything", and for a number that does not fit, which
+    /// the agent never hands out.
+    #[inline(always)]
+    pub const fn receiver_track(port: u32) -> u32 {
+        ((port <= PortNumber::MAX) as u32 * port) << Self::RECEIVER_SHIFT
+    }
+
+    /// What `pair` says about the connection with `receiver`'s port.
+    #[inline(always)]
+    pub const fn join_track(pair: u32, receiver: u32) -> u32 {
+        (pair & Self::TRACK_PAIR) | (receiver & !Self::TRACK_PAIR)
+    }
+
+    /// Whether this entry says nothing for a packet that travels in its
+    /// direction and is about to come **in**: it is the initiator's, and all that
+    /// is known of the initiator is that a packet left through an interface of
+    /// this policy, or that a port forward or service of another policy sent it to
+    /// a target behind one.
+    ///
+    /// That is how a connection from another zone looks, and its packets never
+    /// come in here. The ones that do entered through an interface of this policy
+    /// that had no hook at the time, or whose tag the program below a VLAN did not
+    /// see. The rules have not seen them and have to now. The answers are not
+    /// concerned.
+    ///
+    /// False for an entry without the evidence: written by an older data plane or
+    /// brought by a peer's sync.
+    #[inline(always)]
+    pub const fn initiator_unjudged(&self) -> bool {
+        self.reply & 1 == 0 && self.track & Self::TRACK_OPENED_LEAVING != 0
+    }
+
+    /// `track` after an admitted packet of this entry's direction: `entering`
+    /// if it came in, where the rules have judged it, `opened` if it is the
+    /// connection's first.
+    #[inline(always)]
+    pub const fn judged_track(&self, entering: bool, opened: bool) -> u32 {
+        if entering && self.reply & 1 == 0 {
+            self.track & !Self::TRACK_OPENED_LEAVING
+        } else if opened {
+            self.track | Self::TRACK_OPENED_LEAVING
+        } else {
+            self.track
+        }
     }
 
     /// Validate a protocol transition without materializing a second full
@@ -491,7 +585,7 @@ impl FirewallState {
         let has_ack = control & tcp_flags::ACK != 0;
         if old_phase == Self::ESTABLISHED && self.phase == Self::SYN_RECV {
             // The responder accepted a reopening SYN: a new sequence space.
-            self.track = 0;
+            self.track &= !Self::TRACK_TCP;
         }
         let initiator = self.reply & 1 == 0;
         if initiator {
@@ -735,6 +829,106 @@ mod tests {
             assert!(state.expired(proto, end, custom));
             assert!(!state.expired(proto, 99, custom));
         }
+    }
+
+    #[test]
+    fn only_the_port_the_other_side_sent_from_is_named() {
+        let answered = |port| FirewallState {
+            track: FirewallState::receiver_track(port),
+            ..FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 1)
+        };
+        for port in [1, 7, 4096, PortNumber::MAX - 1, PortNumber::MAX] {
+            assert!(answered(port).wanted_by(port));
+            assert!(!answered(port).wanted_by(port - 1));
+            assert!(!answered(port).wanted_by(port + 1));
+            // Nobody has sent: neither direction nor phase vouches for it.
+            assert!(!answered(0).wanted_by(port));
+        }
+        // A port without a number is nobody's receiver, and a number that does
+        // not fit is not shortened to one that belongs to another port.
+        assert!(!answered(0).wanted_by(0));
+        assert_eq!(FirewallState::receiver_track(PortNumber::MAX + 1), 0);
+        assert_eq!(FirewallState::receiver_track(u32::MAX), 0);
+    }
+
+    #[test]
+    fn tcp_progress_and_the_port_do_not_touch_each_other() {
+        let track = FirewallState::receiver_track(9);
+        let mut state = FirewallState {
+            track,
+            ..FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 1)
+        };
+        state.track_segment(
+            FirewallState::ESTABLISHED,
+            tcp_flags::ACK | tcp_flags::FIN,
+            5,
+            5,
+        );
+        assert_ne!(state.track, track);
+        assert!(state.wanted_by(9));
+        // A reopened connection keeps the port and forgets the sequence space.
+        state.phase = FirewallState::SYN_RECV;
+        state.track_segment(FirewallState::ESTABLISHED, tcp_flags::SYN, 0, 5);
+        assert_eq!(state.track, track);
+        assert_eq!(
+            FirewallState::join_track(FirewallState::TRACK_FIN0 | track, 0),
+            FirewallState::TRACK_FIN0
+        );
+    }
+
+    #[test]
+    fn a_connection_opened_on_the_way_out_admits_only_its_answers() {
+        let track = |state: &FirewallState, entering, opened| FirewallState {
+            track: state.judged_track(entering, opened),
+            ..*state
+        };
+        let new = FirewallState::new(17, 0, 1).unwrap();
+        let left = track(&new, false, true);
+        assert!(left.initiator_unjudged());
+        assert!(!left.reverse().initiator_unjudged());
+        // More packets out, or an answer in, do not judge the initiator.
+        assert!(track(&left, false, false).initiator_unjudged());
+        let answered = track(&left.reverse(), true, false);
+        assert!(answered.reverse().initiator_unjudged());
+        // A packet of the initiator that the rules let in does, for good.
+        let judged = track(&left, true, false);
+        assert!(!judged.initiator_unjudged());
+        assert!(!track(&judged, false, false).initiator_unjudged());
+        // A connection that came in was judged from the start.
+        assert!(!track(&new, true, true).initiator_unjudged());
+    }
+
+    #[test]
+    fn a_packet_that_misses_its_entry_opens_nothing_while_the_other_end_is_the_opener() {
+        const T: ConntrackTimeouts = ConntrackTimeouts::DEFAULT;
+        let opener = FirewallState::new(ip_proto::UDP, 0, 1).unwrap();
+        assert!(opener.opened_against(ip_proto::UDP, 2, T));
+        // The entry of an answering end does not say otherwise: this packet is the
+        // opener's own.
+        assert!(!opener.reverse().opened_against(ip_proto::UDP, 2, T));
+        // A connection that has gone idle is over, and TCP opens with a SYN only.
+        let idle = opener.timeout_ns(ip_proto::UDP, T) + 1;
+        assert!(!opener.opened_against(ip_proto::UDP, idle, T));
+        assert!(!opener.opened_against(ip_proto::TCP, 2, T));
+    }
+
+    #[test]
+    fn who_was_judged_and_the_port_do_not_touch_each_other() {
+        let port = FirewallState::receiver_track(PortNumber::MAX);
+        assert_eq!(port & FirewallState::TRACK_OPENED_LEAVING, 0);
+        let joined = FirewallState::join_track(
+            FirewallState::TRACK_OPENED_LEAVING | FirewallState::receiver_track(3),
+            port,
+        );
+        assert_eq!(joined, FirewallState::TRACK_OPENED_LEAVING | port);
+        let state = FirewallState {
+            track: joined,
+            ..FirewallState::untracked(1, 0, FirewallState::ESTABLISHED, 0)
+        };
+        assert!(state.wanted_by(PortNumber::MAX));
+        assert!(state.initiator_unjudged());
+        // The other entry's mark is not taken over with its port.
+        assert_eq!(FirewallState::join_track(0, joined), port);
     }
 
     #[test]

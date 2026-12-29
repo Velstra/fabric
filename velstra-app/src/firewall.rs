@@ -4,8 +4,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-    sync::Arc,
+    os::fd::AsFd,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,17 +28,19 @@ use aya::{
 };
 use clap::ValueEnum;
 use log::warn;
+use recheck::{HostUnsettled, recheck};
 use tokio::sync::Mutex;
 use velstra_common::{
     Action, AliasSet, ArpEntry, ArpKey, Backend, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING,
     CgnatLayout, Cidr4, Cidr6, ConfigFlags, Counter, EsPort, FirewallKey, FirewallState, FloodSet,
     FlowKey, FlowState, GlobalConfig, IrbEndpoint, LocalMac, LocalMacKey, MAX_RULE_LIMITS,
-    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6,
-    PortBinding, PortFwd, PortalClientKey, PortalGate, PortalSeenKey, RateBucket, RouteEntry,
-    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey, ServiceValue, Srv6Config, Srv6Endpoint,
-    Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid, Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey,
-    TunnelEndpoint, TunnelKey, parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
+    MacFdbKey, NdKey, Npt66, OverlayConfig, PORT_CHECK_STRICT_SOURCE, PORT_GUEST, PORT_POLICED,
+    PORT_RULE_OUT_ONLY, PolicyId, PortAddr4, PortAddr6, PortBinding, PortFwd, PortalClientKey,
+    PortalGate, PortalSeenKey, RateBucket, RouteEntry, ScopedAddr, ScopedAddr6, ScopedDstPortKey,
+    ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, ServiceKey,
+    ServiceValue, Srv6Config, Srv6Endpoint, Srv6FloodSet, Srv6IrbEndpoint, Srv6LocalSid,
+    Srv6SidKey, SynFlow, SynProxyCfg, SynProxyKey, TunnelEndpoint, TunnelKey, UNDERLAYS_ARE_LISTED,
+    parse_cidr_v4, parse_cidr_v6, parse_mac, port_rule_value,
 };
 use velstra_config::{
     PolicyConfig, PortIdentity, ResolvedEsPin, ResolvedEsPort, ResolvedFloodVtep,
@@ -44,7 +50,24 @@ use velstra_config::{
     ResolvedSynProxy, ResolvedTunnel, RuntimeConfig,
 };
 
+use crate::{
+    link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
+    native_xdp::is_empty_bond,
+    port_numbers::{Identity, KernelPortNumbers},
+    redirect::Delivery,
+    xdp_devices::checksums::UnderlayChecksums,
+};
+
+mod closed;
+pub(crate) use closed::rename;
+mod recheck;
 mod segment;
+mod single_link;
+mod underlay;
+
+pub use closed::{Guard, GuestPorts, SharedGuard, close_new_ports, lock, prepare};
+pub use single_link::Rest;
+pub(crate) use single_link::remove_entry;
 
 /// Bounded diagnostics only: no timing sample participates in readiness,
 /// authority, admission or timeout decisions. Logging happens on another
@@ -624,6 +647,49 @@ impl AttachMode {
             AttachMode::Hw => &[XdpMode::Hardware],
         }
     }
+
+    /// The modes to try on `iface`: not the native one where that would not see
+    /// every frame.
+    pub(crate) fn candidates_on(self, iface: &str) -> Result<&'static [XdpMode]> {
+        match self {
+            AttachMode::Auto if is_empty_bond(iface) => Ok(AttachMode::Skb.candidates()),
+            AttachMode::Auto | AttachMode::Driver => {
+                self.without_native(iface, crate::native_xdp::unfit(iface))
+            }
+            AttachMode::Skb | AttachMode::Hw => Ok(self.candidates()),
+        }
+    }
+
+    fn without_native(self, iface: &str, unfit: Option<String>) -> Result<&'static [XdpMode]> {
+        match unfit {
+            None => Ok(self.candidates()),
+            Some(_) if self == AttachMode::Auto => Ok(AttachMode::Skb.candidates()),
+            Some(reason) => Err(anyhow!("no native XDP mode on {iface}: {reason}")),
+        }
+    }
+}
+
+/// The two hooks of the firewall. An interface without one it needs is not
+/// filtered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HookKind {
+    Ingress,
+    Egress,
+    /// Filters nothing.
+    Passive,
+}
+
+impl HookKind {
+    fn of(role: crate::persist::LinkRole) -> Self {
+        use crate::persist::LinkRole;
+        match role {
+            LinkRole::Xdp(_) => Self::Ingress,
+            LinkRole::Egress => Self::Egress,
+            LinkRole::Bum | LinkRole::SegmentMark | LinkRole::SegmentEgress | LinkRole::Card => {
+                Self::Passive
+            }
+        }
+    }
 }
 
 /// An attachment owns its kernel link instead of leaving it in Aya's program
@@ -631,12 +697,16 @@ impl AttachMode {
 ///
 /// A **pinned** attachment (`[state] persist`) outlives the process: closing
 /// the FD leaves it attached. Dropping one therefore also removes its pin —
-/// that is what retiring a hook means — unless the agent is shutting down for
-/// a restart, when [`Self::keep_pinned`] leaves the last policy enforcing.
-struct InterfaceLink<L> {
+/// that is what retiring a hook means — but only while the agent is settled
+/// (see [`crate::persist::Persist::settle`]): one that ends, or whose start
+/// fails, leaves the last policy enforcing.
+pub(crate) struct InterfaceLink<L> {
     ifindex: u32,
+    /// The kernel ID of the link; a netlink filter has none.
+    id: Option<u32>,
     pin: Option<LinkPin>,
-    _link: L,
+    /// Always there, except while [`Self::into_parts`] takes it away.
+    link: Option<L>,
 }
 
 /// A bpffs pin this agent owns, with the kernel id of the link behind it so a
@@ -644,10 +714,14 @@ struct InterfaceLink<L> {
 struct LinkPin {
     path: std::path::PathBuf,
     link_id: u32,
+    settled: Arc<AtomicBool>,
 }
 
 impl LinkPin {
     fn release(self) {
+        if !self.settled.load(Ordering::SeqCst) {
+            return;
+        }
         let current = aya::programs::links::PinnedLink::from_pin(&self.path)
             .ok()
             .map(aya::programs::links::FdLink::from)
@@ -664,6 +738,19 @@ impl LinkPin {
     }
 }
 
+/// Drop the links of `hooks` whose device is gone or has another name now. Nobody
+/// waits for the kernel to close them: it takes the lock of all network devices for
+/// that, which others may hold for long while many devices go.
+fn retain_current<L: Send + 'static>(hooks: &mut BTreeMap<String, InterfaceLink<L>>) {
+    let stale: Vec<String> = (hooks.iter())
+        .filter(|(name, link)| !link.is_current(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for link in stale.iter().filter_map(|name| hooks.remove(name)) {
+        link.retire();
+    }
+}
+
 impl<L> Drop for InterfaceLink<L> {
     fn drop(&mut self) {
         if let Some(pin) = self.pin.take() {
@@ -672,17 +759,40 @@ impl<L> Drop for InterfaceLink<L> {
     }
 }
 
-impl<L> InterfaceLink<L> {
-    fn new(iface: &str, ifindex: u32, link: L) -> Result<Self> {
-        Self::with_pin(iface, ifindex, link, None)
+impl<L: Send + 'static> InterfaceLink<L> {
+    fn retire(mut self) {
+        static CLOSER: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+        // One that is on a device filters it until it is closed.
+        if self.holds_its_device() {
+            return;
+        }
+        let closer = CLOSER.get_or_init(|| {
+            let (sender, links) = mpsc::channel::<Box<dyn Send>>();
+            let run = move || links.into_iter().for_each(drop);
+            let thread = std::thread::Builder::new().name("hook-closer".into());
+            thread.spawn(run).ok().map(|_| sender)
+        });
+        if let (Some(closer), Some(link)) = (closer, self.link.take()) {
+            // What cannot be sent is closed here.
+            let _ = closer.send(Box::new(link));
+        }
     }
+}
 
-    fn with_pin(iface: &str, ifindex: u32, link: L, pin: Option<LinkPin>) -> Result<Self> {
+impl<L> InterfaceLink<L> {
+    fn new(
+        iface: &str,
+        ifindex: u32,
+        link: L,
+        id: Option<u32>,
+        pin: Option<LinkPin>,
+    ) -> Result<Self> {
         // Constructed first, so a refusal below drops it and releases the pin.
         let this = Self {
             ifindex,
+            id,
             pin,
-            _link: link,
+            link: Some(link),
         };
         if if_nametoindex(iface)? != ifindex {
             bail!("interface {iface:?} changed while attaching its datapath");
@@ -690,18 +800,52 @@ impl<L> InterfaceLink<L> {
         Ok(this)
     }
 
-    /// Leave this attachment in the kernel when the agent exits.
-    fn keep_pinned(&mut self) {
-        self.pin = None;
+    /// The link itself, for another program to take it over. Its pin stays.
+    fn into_parts(mut self) -> (L, Option<u32>, Option<LinkPin>) {
+        let link = self.link.take().expect("a link is taken once");
+        (link, self.id, self.pin.take())
     }
 
     fn pin_path(&self) -> Option<&std::path::Path> {
         self.pin.as_ref().map(|pin| pin.path.as_path())
     }
 
-    fn is_current(&self, iface: &str) -> bool {
+    /// Whether the link still sits on its device. An index alone does not say
+    /// so: a device can be created again with the index of the one before.
+    fn holds_its_device(&self) -> bool {
+        let Some(id) = self.id else {
+            return true;
+        };
+        match crate::persist::link_facts(id) {
+            Ok(facts) => facts.ifindex == self.ifindex,
+            Err(error) => {
+                warn!("checking the hook of interface {}: {error}", self.ifindex);
+                true
+            }
+        }
+    }
+
+    /// The name its device has now, if that is not `iface`.
+    fn new_name(&self, iface: &str) -> Option<String> {
+        crate::persist::interface_name(self.ifindex)
+            .filter(|name| name != iface && self.holds_its_device())
+    }
+
+    /// Its device is called `name` now, and [`crate::persist::Persist`] has
+    /// renamed the pin.
+    fn follow(&mut self, name: &str) {
+        if let Some(pin) = &mut self.pin {
+            pin.path = crate::persist::renamed_pin(&pin.path, name);
+        }
+    }
+
+    pub(crate) fn ifindex(&self) -> u32 {
+        self.ifindex
+    }
+
+    pub(crate) fn is_current(&self, iface: &str) -> bool {
         match if_nametoindex(iface) {
-            Ok(index) => index == self.ifindex,
+            Ok(index) => index == self.ifindex && self.holds_its_device(),
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
@@ -719,6 +863,58 @@ impl<L> InterfaceLink<L> {
     }
 }
 
+/// Interfaces on which this agent's own hooks are not in place.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unfiltered {
+    /// Nothing filters them, or only one direction.
+    pub open: BTreeSet<String>,
+    /// They are closed, or a hook of the previous agent filters them.
+    pub held: BTreeSet<String>,
+    /// Guests' ports that this agent or the one before took down for that.
+    pub down: BTreeSet<String>,
+    /// The links of sessions that stay closed, because they could not get their rules.
+    pub failed: BTreeSet<String>,
+    /// Those that are closed and get their hooks with the next look at the host.
+    pub waiting: BTreeSet<String>,
+}
+
+impl Unfiltered {
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+            && self.held.is_empty()
+            && self.down.is_empty()
+            && self.waiting.is_empty()
+    }
+}
+
+/// What stands between an interface and its traffic, for whoever holds the link
+/// down until something does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortState {
+    /// Its rules are in force in both directions.
+    Filtered,
+    /// Nothing passes in either direction, because it has no policy.
+    Closed,
+    /// Neither is so yet, for this reason.
+    Waiting(&'static str),
+    /// The agent took it down, because it can neither filter nor close it.
+    Down,
+    /// There is no such interface.
+    Missing,
+}
+
+impl std::fmt::Display for PortState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Filtered => f.write_str("filtered"),
+            Self::Closed => f.write_str("closed"),
+            Self::Waiting(reason) => write!(f, "waiting: {reason}"),
+            Self::Down => f.write_str("down"),
+            Self::Missing => f.write_str("missing"),
+        }
+    }
+}
+
 /// A loaded-and-attached Velstra firewall.
 ///
 /// Owns the [`Ebpf`] object and its interface links; dropping the firewall
@@ -732,14 +928,51 @@ pub struct Firewall {
     /// bidirectional NAT work: requests ingress one NIC, replies another.
     pub attached: Vec<(String, XdpMode)>,
     xdp_links: BTreeMap<String, InterfaceLink<XdpLink>>,
+    /// Which device the program runs on for which interface.
+    xdp_devices: crate::xdp_devices::Shared,
+    hook_order: crate::hook_order::HookOrder,
     primary: Vec<String>,
     attach_mode: AttachMode,
+    guests: GuestPorts,
+    /// Closes the ports of new guests, also while this is busy.
+    guard: SharedGuard,
+    /// The hooks of ports without a policy (see [`closed`]). One that gets a
+    /// policy gives them to the firewall's own programs, egress first.
+    closed_ingress: BTreeMap<String, (XdpMode, InterfaceLink<XdpLink>)>,
+    closed_egress: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    /// Ports without a policy that could not be closed. A hook that one still has
+    /// is no reason to bring it up.
+    unclosed: BTreeSet<String>,
+    /// Those that a hook had filtered and that could not be taken down either.
+    /// Until one of the two works, no configuration without them is in force. The
+    /// hook may be gone by the next try, so it does not tell.
+    left_open: BTreeSet<String>,
+    /// Interfaces that need an egress hook and could not get one. They get no
+    /// ingress hook either, which would say that all their rules apply. One that
+    /// had it before, or that no closed hook protects, has it all the same; a
+    /// guest's port is down then.
+    unhooked: BTreeSet<String>,
+    /// The interfaces that nothing else in `applied` names (see [`single_link`]).
+    alone: BTreeSet<String>,
+    /// Those of them that have their entries, but not their hooks yet.
+    written: BTreeSet<String>,
+    /// Links that could not be opened with the gate open (see [`single_link`]).
+    /// They are tried again after all others.
+    failed_links: BTreeSet<String>,
+    /// Those that failed since they came, which the log has already.
+    reported_links: BTreeSet<String>,
+    /// Those of both that were taken down, for the guard to keep, with the index.
+    taken_down: BTreeMap<String, u32>,
+    /// A device with a hook has another name since the last reconcile.
+    renamed: bool,
     /// The currently-applied config, kept so a live [`reconfigure`] can remove
     /// the entries that are no longer present before writing the new set.
     ///
     /// [`reconfigure`]: Firewall::reconfigure
     applied: RuntimeConfig,
     applied_host: PreparedHostConfig,
+    /// When it last changed. What was read of the host before that is out of date.
+    host_written: Instant,
     applied_intent: AppliedIntent,
     last_apply_error: Option<String>,
     /// Exactly what the six policy tries hold, so a reconfigure writes only
@@ -751,6 +984,8 @@ pub struct Firewall {
     state_adopted: bool,
     /// The bpffs pin directory when `[state] persist` is on (DP-12, DP-27).
     persist: Option<crate::persist::Persist>,
+    /// Where the connection state is pinned, when persisting.
+    state_dir: Option<std::path::PathBuf>,
     /// Where this agent's tail-call program arrays are pinned, when persisting.
     program_arrays: Option<std::path::PathBuf>,
     /// Consecutive polls whose host inventory was torn by a concurrent change
@@ -759,6 +994,7 @@ pub struct Firewall {
     /// When the agent last warned that a primary interface is still missing
     /// (see [`Self::attach_waiting_primaries`]); `None` while none is.
     missing_primary_warned: Option<std::time::Instant>,
+    refused_tunnels: underlay::Refused,
     /// The configuration as it arrived, before the advertised rules were merged
     /// into it.
     ///
@@ -793,6 +1029,8 @@ pub struct Firewall {
     /// TC egress classifiers installed for current interfaces. Controller-driven
     /// tenant taps appear after startup, so their firewall hook is reconciled.
     egress_attached: BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    /// Whether [`load_egress`] has done its work.
+    is_egress_loaded: bool,
     /// Explicit --egress coverage survives interface disappearance/recreation.
     explicit_egress_ifaces: Vec<String>,
     /// Interfaces attached dynamically by auto-attach, tracked separately so they
@@ -802,6 +1040,8 @@ pub struct Firewall {
     /// controller declared). Tracked separately from auto-attach so each is
     /// forgotten when its netdev disappears.
     config_attached: BTreeMap<String, u32>,
+    /// Since when the packet gate is closed.
+    gate_closed: Option<Instant>,
     /// Route egress devices can appear without being declared as firewall ports.
     route_ifindices: BTreeMap<String, u32>,
     /// Where the HA guard is installed: link name → the ifindex it went on.
@@ -942,6 +1182,10 @@ impl Firewall {
     /// sees the full ruleset — there is no window where traffic is processed
     /// against empty maps.
     ///
+    /// Takes over what `guard` has closed, and the hooks of the previous agent
+    /// if `guard` knows where they are pinned. A start that fails detaches none
+    /// of those.
+    ///
     /// Requires `CAP_NET_ADMIN` / root and must run inside a Tokio runtime (it
     /// spawns the `aya-log` forwarding task).
     pub fn load_and_attach(
@@ -949,6 +1193,8 @@ impl Firewall {
         mode: AttachMode,
         cfg: &RuntimeConfig,
         egress: bool,
+        underlay: UnderlayChecksums,
+        guard: &SharedGuard,
     ) -> Result<Self> {
         ensure_reader_barrier_supported()?;
         bump_memlock_rlimit();
@@ -960,25 +1206,17 @@ impl Firewall {
         let total_ram = crate::state_tables::host_memory().unwrap_or(0);
         let sizing = crate::state_tables::resolve(&cfg.state, total_ram);
         let state_maps = crate::persist::state_maps(&sizing);
-        let root = std::path::Path::new(crate::persist::ROOT);
-        let (persist, state_dir) = if cfg.state.persist {
-            let persist = crate::persist::Persist::open(root)?;
-            let identity: Vec<(String, u32)> = cfg
-                .interfaces
-                .iter()
-                .map(|i| (i.name.clone(), i.policy))
-                .collect();
-            let tag = crate::persist::layout_tag(&state_maps, &identity);
-            let dir = persist.prepare_state(&tag, &state_maps)?;
-            (Some(persist), Some(dir))
+        // Without persistence the hooks of a previous agent are taken over all
+        // the same, and lose their pins once this one has all of its own.
+        let persist = lock(guard).persist().cloned();
+        let state_dir = if cfg.state.persist {
+            let persist = persist
+                .as_ref()
+                .ok_or_else(|| anyhow!("no directory to pin the datapath in"))?;
+            let tag = crate::persist::layout_tag(&state_maps, &interface_policies(cfg));
+            Some(persist.prepare_state(&tag, &state_maps)?)
         } else {
-            // Persistence was switched off: what an earlier agent pinned would
-            // keep enforcing (and refuse this agent's XDP attach) forever.
-            if root.exists() {
-                log::info!("releasing the datapath pinned by a previous agent");
-                crate::persist::Persist::release(root)?;
-            }
-            (None, None)
+            None
         };
         log::info!(
             "state tables sized for {} connections ({} firewall, {} NAT, {} SYN-proxy entries; \
@@ -1001,6 +1239,11 @@ impl Firewall {
         crate::spb::size_maps(&mut loader, cfg.spb.as_ref());
         if let Some(dir) = &state_dir {
             crate::persist::Persist::apply(&mut loader, &dir.path, &state_maps);
+            crate::persist::Persist::apply(
+                &mut loader,
+                &dir.path,
+                &[crate::persist::port_numbers()],
+            );
         }
         if cfg.ha.is_some() {
             loader.map_pin_path("HA_DEADLINE", std::path::Path::new(crate::ha::DEADLINE_PIN));
@@ -1009,6 +1252,14 @@ impl Firewall {
         let mut ebpf = loader
             .load(&object)
             .context("loading embedded eBPF object")?;
+        // Before the first port is numbered, and before anything is attached.
+        let mut numbers = KernelPortNumbers::open(&ebpf)?;
+        // Whether or not the numbers came with the state: the two are pinned one
+        // after the other, and only what the state holds is what must not be
+        // given out again.
+        if state_dir.as_ref().is_some_and(|dir| dir.adopted) {
+            numbers.skip_used(&ebpf)?;
+        }
         // The guard goes on before anything is attached; the held links among
         // its links stay down until the firewall's own hooks are in place too.
         let mut ha_guarded = BTreeMap::new();
@@ -1028,8 +1279,9 @@ impl Firewall {
                 .set(0, CONFIG_UPDATING, 0)
                 .context("closing the initial datapath gate")?;
         }
-        let prepared = prepare_host_config(cfg)?;
-        let plan = PolicyPlan::new(&ebpf, cfg, &prepared)?;
+        // The hooks of an agent before stay in force meanwhile.
+        let prepared = prepare_host_config_from(cfg, crate::host_inventory::read_at_start)?;
+        let plan = PolicyPlan::new(&ebpf, cfg, &prepared, false)?;
         let mut tries = crate::policy_tries::PolicyTries::default();
         // This object's ordinary packet programs have not been attached yet;
         // unlike a live rewrite, initialization has no readers to drain.
@@ -1044,6 +1296,8 @@ impl Firewall {
             &mut tries,
             &egress_interfaces(cfg, ifaces, egress),
         )?;
+        let guests = lock(guard).guests().clone();
+        program_underlays(&mut ebpf, cfg, &guests, ifaces, &HashSet::new())?;
 
         // Verify every program this start loads before any of them is used, on
         // several threads: verification is most of the start's time, and the
@@ -1179,7 +1433,7 @@ impl Firewall {
         let present = present_interfaces(ifaces, if_nametoindex)?;
         // Link-layer framing before the first packet can reach the program.
         for name in &present {
-            program_link_layer(&mut ebpf, name)?;
+            program_link_layer(&mut ebpf, name, if_nametoindex(name)?)?;
         }
         // The policy is programmed and every ingress tail call registered, so
         // open the gate before attaching. A fresh attach sees no packet before
@@ -1193,32 +1447,81 @@ impl Firewall {
         )?
         .set(0, CONFIG_READY, 0)
         .context("opening the datapath gate before attaching")?;
+        let inherited = match &persist {
+            Some(persist) => inherited_interfaces(&ebpf, cfg, persist)?,
+            None => Vec::new(),
+        };
+        let xdp_devices = crate::xdp_devices::XdpDevices::open(&ebpf, underlay)?;
+        crate::xdp_devices::follow(&xdp_devices)?;
         let program: &mut Xdp = ebpf
             .program_mut("velstra")
             .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
             .try_into()?;
         loaded(program.load()).context("loading XDP program into the kernel")?;
 
+        // From here until this agent's hooks are known, nothing else gets one.
+        let mut held_guard = lock(guard);
+        let (mut closed_ingress, mut closed_egress) = held_guard.take_closed();
         let mut attached = Vec::with_capacity(present.len());
         let mut xdp_links = BTreeMap::new();
-        for iface in &present {
-            if xdp_links.contains_key(iface) {
+        let mut hook_order = crate::hook_order::HookOrder::default();
+        // What is pinned is taken over in place, in any order.
+        let mut in_order = present.clone();
+        crate::hook_order::sort(&mut in_order, |name| name);
+        in_order.sort_by_key(|name| {
+            !persist
+                .as_ref()
+                .is_some_and(|p| p.xdp_pins(name).is_ok_and(|pins| !pins.is_empty()))
+        });
+        let mut hooks = crate::hook_order::Hooks {
+            ebpf: &mut ebpf,
+            links: &mut xdp_links,
+            attached: &mut attached,
+            closed: &mut closed_ingress,
+            order: &mut hook_order,
+            devices: &xdp_devices,
+            numbers: &mut numbers,
+            persist: persist.as_ref(),
+            mode,
+            configured: configured_interfaces(cfg, ifaces),
+            tunnels: cfg.underlays(),
+            guests: guest_interfaces(cfg),
+        };
+        for iface in &in_order {
+            if !hooks.links.contains_key(iface) {
+                hooks.attach(iface)?;
+            }
+        }
+        // The same for the guests of the previous agent. `reconcile_links` would
+        // close the gate for them, as for an interface that is new.
+        for iface in inherited {
+            if hooks.links.contains_key(&iface) {
                 continue;
             }
-            let (chosen, link) = attach_with_fallback(program, iface, mode, persist.as_ref())?;
-            xdp_links.insert(iface.clone(), link);
-            attached.push((iface.clone(), chosen));
+            if let Err(error) = hooks.attach(&iface) {
+                warn!("taking over {iface} failed: {error:#}");
+            }
         }
 
         // Which interfaces need the TC egress hook, and why — see
         // [`egress_interfaces`]. Kept out of here so the rule can be read and
         // tested without loading an eBPF object.
         let egress_ifaces = present_egress_interfaces(cfg, ifaces, egress);
-        let egress_attached = if egress_ifaces.is_empty() {
-            BTreeMap::new()
-        } else {
-            attach_egress(&mut ebpf, &egress_ifaces, persist.as_ref())?
-        };
+        let mut egress_attached = BTreeMap::new();
+        let mut unhooked = BTreeSet::new();
+        if !egress_ifaces.is_empty() {
+            let failed = attach_egress(
+                &mut ebpf,
+                &egress_ifaces,
+                persist.as_ref(),
+                &mut closed_egress,
+                &mut egress_attached,
+            )?;
+            // `reconcile_links` tries again and decides what follows.
+            unhooked.extend(failed.into_iter().map(|(name, _)| name));
+            let hooked: Vec<String> = egress_attached.keys().cloned().collect();
+            crate::egress_vlans::write(&mut ebpf, &hooked, &xdp_devices)?;
+        }
 
         let config_attached = cfg
             .interfaces
@@ -1236,10 +1539,26 @@ impl Firewall {
             ebpf,
             attached,
             xdp_links,
+            xdp_devices,
+            hook_order,
             primary: ifaces.to_vec(),
             attach_mode: mode,
+            guests: held_guard.guests().clone(),
+            guard: guard.clone(),
+            closed_ingress,
+            closed_egress,
+            unclosed: BTreeSet::new(),
+            left_open: BTreeSet::new(),
+            unhooked,
+            alone: single_link::alone(cfg),
+            written: BTreeSet::new(),
+            failed_links: BTreeSet::new(),
+            reported_links: BTreeSet::new(),
+            taken_down: BTreeMap::new(),
+            renamed: false,
             applied: cfg.clone(),
             applied_host: prepared.clone(),
+            host_written: Instant::now(),
             applied_intent: AppliedIntent { current: true },
             last_apply_error: None,
             base: cfg.clone(),
@@ -1255,51 +1574,110 @@ impl Firewall {
             ),
             auto_attached: HashSet::new(),
             config_attached,
+            gate_closed: None,
             route_ifindices: prepared.route_ifindices,
             bum_attached: BTreeMap::new(),
             es_hooks: segment::EsHooks::default(),
             egress_attached,
+            is_egress_loaded: false,
             explicit_egress_ifaces: if egress { ifaces.to_vec() } else { Vec::new() },
             conntrack: None,
             torn_inventory_polls: 0,
             missing_primary_warned: None,
+            refused_tunnels: Default::default(),
             tries,
             sizing,
             state_adopted: state_dir.as_ref().is_some_and(|dir| dir.adopted),
             persist,
+            state_dir: state_dir.map(|dir| dir.path),
             program_arrays,
             runtime_blocks: BTreeMap::new(),
             portal_sessions: BTreeMap::new(),
             runtime_mappings: BTreeMap::new(),
         };
+        fw.tell(&mut held_guard);
+        held_guard.release_maps();
+        drop(held_guard);
         fw.sync_bum_attachments(cfg);
-        fw.es_hooks.sync(&mut fw.ebpf, cfg);
+        fw.es_hooks.sync(&mut fw.ebpf, cfg, fw.persist.as_ref());
         fw.reopen_configuration()?;
         fw.reconcile_links()?;
-        fw.sweep_unheld_pins();
+        fw.follow_cards();
+        fw.reconcile_auto_attach(&kernel_interfaces()?);
+        fw.remember_guests();
+        fw.with_hooks(|fw| {
+            let all_replaced = fw.sweep_unheld_pins();
+            if let Some(persist) = &fw.persist {
+                persist.settle();
+            }
+            if !cfg.state.persist && all_replaced {
+                fw.stop_persisting()?;
+            }
+            anyhow::Ok(())
+        })?;
+        let unhooked = configured_interfaces(&fw.applied, &fw.primary)
+            .into_iter()
+            .filter(|name| !fw.xdp_links.contains_key(name))
+            .collect();
+        fw.hook_order.open_after_start(&unhooked)?;
         Ok(fw)
     }
 
-    /// Remove every link pin no current attachment holds: hooks the previous
-    /// agent had on interfaces this configuration no longer filters.
-    fn sweep_unheld_pins(&self) {
-        let Some(persist) = &self.persist else {
-            return;
+    /// Keep every hook for as long as this process lives, and no longer.
+    fn stop_persisting(&mut self) -> Result<()> {
+        let Some(persist) = self.persist.take() else {
+            return Ok(());
         };
-        let held: HashSet<&std::path::Path> = self
-            .xdp_links
-            .values()
+        let ingress = (self.xdp_links.values_mut())
+            .chain(self.closed_ingress.values_mut().map(|(_, link)| link))
+            .chain(self.hook_order.cards.links_mut());
+        for link in ingress {
+            link.pin = None;
+        }
+        let tc = (self.egress_attached.values_mut())
+            .chain(self.closed_egress.values_mut())
+            .chain(self.bum_attached.values_mut())
+            .chain(self.es_hooks.links_mut());
+        for link in tc {
+            link.pin = None;
+        }
+        self.program_arrays = None;
+        persist.discard()?;
+        log::info!("removed the pins of the previous agent");
+        Ok(())
+    }
+
+    /// Remove every link pin no current attachment holds: hooks the previous
+    /// agent had on interfaces this configuration no longer filters. A hook that
+    /// this agent needs and could not take over stays, because the old policy is
+    /// better than none; the result says whether there is none of those.
+    fn sweep_unheld_pins(&self) -> bool {
+        let Some(persist) = &self.persist else {
+            return true;
+        };
+        let held: HashSet<&std::path::Path> = (self.xdp_links.values())
+            .chain(self.closed_ingress.values().map(|(_, link)| link))
+            .chain(self.hook_order.cards.links())
             .filter_map(InterfaceLink::pin_path)
             .chain(
-                self.egress_attached
-                    .values()
+                (self.egress_attached.values())
+                    .chain(self.closed_egress.values())
+                    .chain(self.bum_attached.values())
+                    .chain(self.es_hooks.links())
                     .filter_map(InterfaceLink::pin_path),
             )
             .collect();
+        let missing = self.missing_hooks();
+        let mut kept = false;
         match persist.link_pins() {
             Ok(pins) => {
-                for (_, iface, path) in pins {
+                for (role, iface, path) in pins {
                     if held.contains(path.as_path()) {
+                        continue;
+                    }
+                    if missing.contains(&(HookKind::of(role), iface.clone())) {
+                        warn!("{iface}: the previous agent's hook stays until it can be replaced");
+                        kept = true;
                         continue;
                     }
                     log::info!(
@@ -1310,31 +1688,160 @@ impl Firewall {
                     }
                 }
             }
-            Err(error) => warn!("listing pinned hooks: {error:#}"),
+            Err(error) => {
+                warn!("listing pinned hooks: {error:#}");
+                kept = true;
+            }
         }
-        if let Some(keep) = &self.program_arrays
+        // A hook that stays still needs the programs it calls.
+        if !kept
+            && let Some(keep) = &self.program_arrays
             && let Err(error) = persist.sweep_program_arrays(keep)
         {
             warn!("removing the previous agent's program arrays: {error:#}");
+        }
+        !kept
+    }
+
+    /// The firewall hooks that present interfaces need and do not have.
+    fn missing_hooks(&self) -> HashSet<(HookKind, String)> {
+        let present = |name: &String| !is_gone(name);
+        let interfaces = kernel_interfaces().unwrap_or_else(|error| {
+            warn!("{error:#}");
+            Vec::new()
+        });
+        let automatic = (interfaces.iter())
+            .filter(|name| self.guests.attaches(name) && !self.closed_ingress.contains_key(*name));
+        let named = (self.applied.interfaces.iter().map(|i| &i.name))
+            .chain(&self.primary)
+            .chain(automatic)
+            .filter(|name| !self.xdp_links.contains_key(*name) && present(name))
+            .map(|name| (HookKind::Ingress, name.clone()));
+        let egress = egress_interfaces(&self.applied, &self.egress_candidates(&self.applied), true)
+            .into_iter()
+            .filter(|name| !self.egress_attached.contains_key(name) && present(name))
+            .map(|name| (HookKind::Egress, name));
+        let unclosed = self.ports_to_close(&self.applied, &interfaces);
+        (named.chain(egress))
+            .chain(unclosed.into_iter().flat_map(|name| {
+                [HookKind::Ingress, HookKind::Egress].map(|kind| (kind, name.clone()))
+            }))
+            .collect()
+    }
+
+    /// The present interfaces that lack a hook of this agent. It is ready once
+    /// there are none.
+    pub fn unfiltered_interfaces(&mut self) -> Unfiltered {
+        self.with_hooks(|_| ());
+        let down = lock(&self.guard).taken_down();
+        let mut missing = self.missing_hooks();
+        let coming = self.coming_links();
+        let (mut failed, mut waiting) = (self.single_links())
+            .into_iter()
+            .filter(|name| self.closed_ingress.contains_key(name) && !coming.contains(name))
+            .partition::<BTreeSet<_>, _>(|name| self.reported_links.contains(name));
+        failed.retain(|name| !down.contains(name));
+        waiting.retain(|name| !down.contains(name));
+        missing.retain(|(_, name)| {
+            !(down.contains(name)
+                || coming.contains(name)
+                || failed.contains(name)
+                || waiting.contains(name))
+        });
+        let pinned: HashSet<(HookKind, String)> = (self.persist.iter())
+            .filter_map(|persist| persist.link_pins().ok())
+            .flatten()
+            .map(|(role, name, _)| (HookKind::of(role), name))
+            .chain((self.xdp_links.keys()).map(|name| (HookKind::Ingress, name.clone())))
+            .chain((self.egress_attached.keys()).map(|name| (HookKind::Egress, name.clone())))
+            .chain((self.closed_ingress.keys()).map(|name| (HookKind::Ingress, name.clone())))
+            .chain((self.closed_egress.keys()).map(|name| (HookKind::Egress, name.clone())))
+            .collect();
+        let (held, open): (Vec<_>, Vec<_>) =
+            missing.into_iter().partition(|hook| pinned.contains(hook));
+        let names = |hooks: Vec<(HookKind, String)>| hooks.into_iter().map(|(_, name)| name);
+        Unfiltered {
+            open: names(open).collect(),
+            held: names(held).collect(),
+            down,
+            failed,
+            waiting,
+        }
+    }
+
+    /// The state of the interface that has the name `name` now. A hook on an
+    /// earlier one with this name does not count.
+    pub fn port_state(&mut self, name: &str) -> Result<PortState> {
+        self.with_hooks(|_| ());
+        if is_gone(name) {
+            return Ok(PortState::Missing);
+        }
+        if lock(&self.guard).taken_down().contains(name) {
+            return Ok(PortState::Down);
+        }
+        let closed = (self.closed_ingress.get(name)).is_some_and(|(_, link)| link.is_current(name))
+            && (self.closed_egress.get(name)).is_some_and(|link| link.is_current(name));
+        if closed {
+            return Ok(PortState::Closed);
+        }
+        let is_hooked = (self.xdp_links.get(name)).is_some_and(|link| link.is_current(name))
+            && (self.egress_attached.get(name)).is_none_or(|link| link.is_current(name))
+            && !self.missing_hooks().iter().any(|(_, port)| port == name);
+        if !is_hooked {
+            let has_failed = self.unhooked.contains(name) || self.unclosed.contains(name);
+            return Ok(PortState::Waiting(match has_failed {
+                true => "it can be neither filtered nor closed, see the log of the agent",
+                false => "its filter is not in place",
+            }));
+        }
+        // After an update that failed, the maps may hold half of it.
+        if self.configuration_state()? != CONFIG_READY {
+            return Ok(PortState::Waiting("the last update failed"));
+        }
+        let in_force = self.policy_in_force(self.xdp_links[name].ifindex)?;
+        Ok(match self.policy_of(name) == Some(in_force) {
+            true => PortState::Filtered,
+            false => PortState::Waiting("its policy is not in force"),
+        })
+    }
+
+    /// The policy that `name` has to have, if it is to be filtered at all.
+    fn policy_of(&self, name: &str) -> Option<PolicyId> {
+        let named = (self.applied.interfaces.iter()).find(|port| port.name == name);
+        let automatic = || {
+            (self.guests.policy_of_unnamed(&self.applied)).filter(|_| self.guests.attaches(name))
+        };
+        let is_primary = || self.primary.iter().any(|primary| primary == name);
+        (named.map(|port| port.policy))
+            .or_else(automatic)
+            .or_else(|| is_primary().then_some(0))
+    }
+
+    /// The policy that the datapath applies to what this device receives.
+    fn policy_in_force(&self, ifindex: u32) -> Result<PolicyId> {
+        let policies: HashMap<_, u32, PolicyId> = HashMap::try_from(
+            self.ebpf
+                .map("IFACE_POLICY")
+                .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+        )?;
+        match policies.get(&ifindex, 0) {
+            Err(aya::maps::MapError::KeyNotFound) => Ok(0),
+            policy => policy.context("reading IFACE_POLICY"),
         }
     }
 
     /// Leave every pinned hook attached and enforcing when this process exits,
     /// so the next agent adopts them instead of a link forwarding unfiltered
     /// in between (DP-12). A no-op unless persisting.
-    pub fn keep_attached_for_restart(&mut self) {
-        if self.persist.is_none() {
+    pub fn keep_attached_for_restart(&self) {
+        let Some(persist) = &self.persist else {
             return;
-        }
-        let mut kept = 0;
-        for link in self.xdp_links.values_mut() {
-            kept += usize::from(link.pin.is_some());
-            link.keep_pinned();
-        }
-        for link in self.egress_attached.values_mut() {
-            kept += usize::from(link.pin.is_some());
-            link.keep_pinned();
-        }
+        };
+        persist.unsettle();
+        let kept = (self.xdp_links.values())
+            .filter_map(InterfaceLink::pin_path)
+            .chain((self.egress_attached.values()).filter_map(InterfaceLink::pin_path))
+            .count();
         log::info!("leaving {kept} pinned hook(s) enforcing for the next agent");
     }
 
@@ -1384,28 +1891,97 @@ impl Firewall {
     /// happens matters: an HA takeover calls this before it opens forwarding
     /// (see `ha::monitor`). An unchanged inventory writes nothing.
     pub fn refresh_host_inventory(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        // The links of sessions can wait for the poll.
+        let _ = self.reconcile_config_interfaces(Observed::now()?, self.attach_mode);
         Ok(())
     }
 
+    /// Hook every interface that exists and should have a hook. The egress hook of
+    /// an interface may be there before the ingress hooks of others in its zone: a
+    /// connection it tracks on its way out admits the answers only.
     pub fn reconcile_links(&mut self) -> Result<()> {
-        let present = kernel_interfaces()?;
-        self.reconcile_config_interfaces(&present, self.attach_mode);
+        for _ in 0..LOOKS {
+            if self.reconcile_config_interfaces(Observed::now()?, self.attach_mode) == Rest::None {
+                break;
+            }
+        }
         let desired = self.applied.clone();
-        self.sync_egress_attachments(&desired)?;
-        self.retire_egress_attachments(&desired);
+        self.prepare_egress(&desired)?;
+        self.with_hooks(|fw| {
+            fw.sync_egress_attachments(&desired)?;
+            fw.retire_egress_attachments(&desired);
+            anyhow::Ok(())
+        })?;
+        // A held link may have waited for its egress hook only.
+        self.activate_held_links(false);
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "{}",
             self.configuration_status()?
         );
-        for iface in self.primary.clone() {
-            if if_nametoindex(&iface).is_ok() && !self.xdp_links.contains_key(&iface) {
-                self.attach_iface(&iface, self.attach_mode, 0)?;
+        self.with_hooks(Self::hook_primaries)
+    }
+
+    /// Hook each `--iface` that exists and has no hook. One that the
+    /// configuration names gets it with its policy, in the reconcile. One that
+    /// fails does not keep the others from theirs.
+    fn hook_primaries(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for name in self.waiting_primaries() {
+            if if_nametoindex(&name).is_err() {
+                continue;
+            }
+            if self.applied.interfaces.iter().any(|i| i.name == name) {
+                result = Err(anyhow!("{name} has no ingress hook"));
+            } else if let Err(error) = self.attach_iface(&name, self.attach_mode, 0) {
+                result = Err(error);
             }
         }
-        Ok(())
+        self.sync_vlan_tags();
+        result
+    }
+
+    /// How the program is attached to each interface of the configuration and
+    /// each `--iface` that exists, or why it is not. Served as `hooks`.
+    pub fn hooks(&self) -> serde_json::Value {
+        let devices = crate::xdp_devices::lock(&self.xdp_devices);
+        let configured = self.applied.interfaces.iter().map(|i| &i.name);
+        let mut hooks = serde_json::Map::new();
+        for name in configured.chain(&self.primary) {
+            if if_nametoindex(name).is_err() {
+                continue;
+            }
+            let hooked = self.xdp_links.get(name).is_some_and(|l| l.is_current(name));
+            let mode = self.attached.iter().find(|(attached, _)| attached == name);
+            let mut hook = serde_json::Map::new();
+            match mode.filter(|_| hooked) {
+                Some((_, mode)) => {
+                    let mode = if matches!(mode, XdpMode::Skb) {
+                        "generic"
+                    } else {
+                        "native"
+                    };
+                    hook.insert("xdp".into(), mode.into());
+                    let tunnel = self.hook_order.cards.warning(name).map(str::to_owned);
+                    let warnings: Vec<_> =
+                        devices.warning(name).into_iter().chain(tunnel).collect();
+                    if !warnings.is_empty() {
+                        hook.insert("warning".into(), warnings.join("; ").into());
+                    }
+                }
+                None => {
+                    hook.insert("xdp".into(), "none".into());
+                    if let Some(error) = devices.error(name) {
+                        hook.insert("error".into(), error.into());
+                    }
+                    if self.hook_order.is_closed(name) || self.closed_ingress.contains_key(name) {
+                        hook.insert("closed".into(), true.into());
+                    }
+                }
+            }
+            hooks.insert(name.clone(), hook.into());
+        }
+        hooks.into()
     }
 
     /// The primary (`--iface`) interfaces that carry no XDP hook: absent when
@@ -1426,6 +2002,16 @@ impl Firewall {
     /// [`Self::reconcile_config_interfaces`], which owns (and attaches, with
     /// their policy) the primaries the configuration also names.
     pub fn attach_waiting_primaries(&mut self) {
+        if !self.waiting_primaries().is_empty() {
+            let applied = self.applied.clone();
+            if let Err(error) = self.prepare_egress(&applied) {
+                warn!("loading the egress hook: {error:#}");
+            }
+        }
+        self.with_hooks(Self::attach_primaries);
+    }
+
+    fn attach_primaries(&mut self) {
         let mut missing = Vec::new();
         for name in self.waiting_primaries() {
             let configured = self.applied.interfaces.iter().any(|i| i.name == name);
@@ -1466,13 +2052,17 @@ impl Firewall {
     }
 
     fn prune_stale_links(&mut self) {
-        self.xdp_links.retain(|name, link| link.is_current(name));
+        self.follow_renamed_devices();
+        closed::retain_current_ingress(&mut self.closed_ingress);
+        retain_current(&mut self.closed_egress);
+        retain_current(&mut self.xdp_links);
         self.bum_attached.retain(|name, link| link.is_current(name));
         self.es_hooks.prune();
-        self.egress_attached
-            .retain(|name, link| link.is_current(name));
+        retain_current(&mut self.egress_attached);
         self.attached
             .retain(|(name, _)| self.xdp_links.contains_key(name));
+        crate::xdp_devices::lock(&self.xdp_devices)
+            .retain(|name| self.xdp_links.contains_key(name));
     }
 
     /// Attach the BUM head-end replication classifier to every tenant tap the
@@ -1513,12 +2103,7 @@ impl Firewall {
             .interfaces
             .iter()
             .filter(|i| i.vni != 0 && !self.bum_attached.contains_key(&i.name))
-            .filter(|i| {
-                std::fs::read_to_string(format!("/sys/class/net/{}/type", i.name))
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .is_some_and(|kind| !raw_ip_link(kind))
-            })
+            .filter(|i| matches!(link_kind(&i.name), Ok(Some(kind)) if !raw_ip_link(kind)))
             .filter_map(|i| {
                 if_nametoindex(&i.name)
                     .ok()
@@ -1534,6 +2119,7 @@ impl Firewall {
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect::<Vec<_>>(),
+            self.persist.as_ref(),
         ) {
             Ok(links) => self.bum_attached.extend(links),
             Err(e) => warn!("BUM replication attach failed: {e:#}"),
@@ -1545,12 +2131,22 @@ impl Firewall {
     /// rules exist in maps but no hook ever evaluates packets bound for it.
     fn egress_candidates(&self, cfg: &RuntimeConfig) -> Vec<String> {
         let mut names = self.explicit_egress_ifaces.clone();
+        // A port that only its prefix names is not in the configuration, where
+        // `egress_interfaces` looks for the policies that need this hook.
+        if (self.guests.policy_of_unnamed(cfg))
+            .and_then(|id| cfg.policies.iter().find(|policy| policy.id == id))
+            .is_some_and(policy_needs_egress)
+        {
+            names.extend(self.auto_attached.iter().cloned());
+        }
         if cfg
             .policies
             .iter()
             .any(|p| p.global.has_flag(ConfigFlags::STATEFUL))
         {
-            for (name, _) in &self.attached {
+            // New ones get their XDP hook in the same step.
+            let new = (cfg.interfaces.iter().map(|i| &i.name)).chain(&self.auto_attached);
+            for name in self.attached.iter().map(|(name, _)| name).chain(new) {
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
@@ -1559,6 +2155,22 @@ impl Firewall {
         names
     }
 
+    /// Load what the egress hooks of `cfg` need. The verifier takes a second or
+    /// two, and nobody should have to wait for it behind a closed gate or for the
+    /// guard.
+    fn prepare_egress(&mut self, cfg: &RuntimeConfig) -> Result<()> {
+        let candidates = self.egress_candidates(cfg);
+        if !self.is_egress_loaded && !present_egress_interfaces(cfg, &candidates, true).is_empty() {
+            load_egress(&mut self.ebpf)?;
+            self.is_egress_loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Attach the egress hooks that `cfg` needs, each on its own. A guest's port
+    /// that cannot get its hook is taken down, so that it does not keep the others
+    /// from theirs. Fails if another interface, or a port that cannot be taken
+    /// down either, stays without one.
     fn sync_egress_attachments(&mut self, cfg: &RuntimeConfig) -> Result<()> {
         // A tap can disappear and return under the same name between two
         // config updates. Its old classifier vanished with the old ifindex.
@@ -1568,30 +2180,179 @@ impl Firewall {
         // hook here bypasses its closed gate during a failed update.
         self.egress_attached
             .retain(|name, link| link.is_current(name));
-        let wanted: Vec<(String, u32)> = desired
+        let attached = self.attach_missing_egress(cfg, &desired);
+        // Also if a hook is missing, to forget a VLAN that has gone.
+        let hooked: Vec<String> = desired
             .into_iter()
-            .filter(|name| !self.egress_attached.contains_key(name))
-            .filter_map(|name| if_nametoindex(&name).ok().map(|index| (name, index)))
+            .filter(|name| self.egress_attached.contains_key(name))
             .collect();
-        if !wanted.is_empty() {
-            let links = attach_egress(
-                &mut self.ebpf,
-                &wanted
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>(),
-                self.persist.as_ref(),
-            )?;
-            self.egress_attached.extend(links);
+        let written = crate::egress_vlans::write(&mut self.ebpf, &hooked, &self.xdp_devices);
+        attached.and(written)
+    }
+
+    fn attach_missing_egress(&mut self, cfg: &RuntimeConfig, desired: &[String]) -> Result<()> {
+        // One whose lookup fails for another reason fails below as well, and is
+        // reported there.
+        let wanted: Vec<String> = desired
+            .iter()
+            .filter(|name| !self.egress_attached.contains_key(*name) && !is_gone(name))
+            .cloned()
+            .collect();
+        let known = std::mem::take(&mut self.unhooked);
+        if wanted.is_empty() {
+            return Ok(());
         }
+        self.unhooked.extend(wanted.iter().cloned());
+        let failed = attach_egress(
+            &mut self.ebpf,
+            &wanted,
+            self.persist.as_ref(),
+            &mut self.closed_egress,
+            &mut self.egress_attached,
+        )?;
+        self.unhooked.clear();
+        let mut open = Vec::new();
+        for (name, error) in failed {
+            if is_gone(&name) {
+                continue;
+            }
+            self.unhooked.insert(name.clone());
+            if !self.is_a_guests_port(cfg, &name) {
+                open.push(format!("{error:#}"));
+                continue;
+            }
+            match closed::take_down(&name, self.persist.as_ref()) {
+                Ok(index) => {
+                    if !known.contains(&name) {
+                        warn!("{name} gets no rules yet: {error:#}");
+                    }
+                    self.taken_down.extend(index.map(|index| (name, index)));
+                }
+                Err(down) => open.push(format!("{error:#}; {down:#}")),
+            }
+        }
+        anyhow::ensure!(open.is_empty(), "{}", open.join("; "));
         Ok(())
+    }
+
+    /// A device can start or stop taking the VLAN tags out of what it receives, and
+    /// so can the peer of a veth.
+    pub fn follow_vlan_tags(&mut self) {
+        if let Err(error) = crate::xdp_devices::lock(&self.xdp_devices).look_for_tags() {
+            warn!("{error:#}");
+        }
+        self.with_hooks(Self::sync_vlan_tags);
+    }
+
+    fn sync_vlan_tags(&mut self) {
+        if !crate::xdp_devices::tags_changed(&self.xdp_devices) {
+            return;
+        }
+        let desired = self.applied.clone();
+        if let Err(error) = self.sync_egress_attachments(&desired) {
+            warn!("egress hooks after a change of the VLAN tags failed: {error:#}");
+        }
     }
 
     /// Retire obsolete hooks only after map application or rollback succeeds.
     fn retire_egress_attachments(&mut self, cfg: &RuntimeConfig) {
         let desired = egress_interfaces(cfg, &self.egress_candidates(cfg), true);
-        self.egress_attached
-            .retain(|name, link| desired.contains(name) && link.is_current(name));
+        // One of a port that could not be closed yet stays until it is.
+        let unclosed = match kernel_interfaces() {
+            Ok(present) => self.ports_to_close(cfg, &present),
+            Err(error) => {
+                warn!("keeping obsolete egress hooks: {error:#}");
+                return;
+            }
+        };
+        self.egress_attached.retain(|name, link| {
+            (desired.contains(name) || unclosed.contains(name)) && link.is_current(name)
+        });
+        // The ingress of a single link may have no place for a program. Once it has one
+        // that applies the rules, they may need none at the egress.
+        let single = self.single_links();
+        self.closed_egress.retain(|name, _| {
+            self.closed_ingress.contains_key(name)
+                || (single.contains(name) && !self.xdp_links.contains_key(name))
+        });
+    }
+
+    fn attach_xdp(&mut self, iface: &str, mode: AttachMode) -> Result<XdpMode> {
+        self.with_hook_order(mode, |hooks| hooks.attach(iface))
+    }
+
+    fn with_hook_order<T>(
+        &mut self,
+        mode: AttachMode,
+        change: impl FnOnce(&mut crate::hook_order::Hooks<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
+        change(&mut self.ordered_hooks(mode, &mut numbers))
+    }
+
+    /// A device can join a bond whose program is in native mode, and the kernel puts the
+    /// program on it without asking the agent. If the device is unfit for that, the bond
+    /// goes to generic mode. It goes there too when its last member has left, so that
+    /// any card can join it, and to native mode with the first member.
+    fn follow_members(&mut self, mode: AttachMode) {
+        let attached: Vec<(String, XdpMode)> = (self.attached.iter())
+            .filter(|(name, _)| self.xdp_links.contains_key(name))
+            .cloned()
+            .collect();
+        for (name, chosen) in attached {
+            let unfit = crate::native_xdp::unfit(&name);
+            let is_native = matches!(chosen, XdpMode::Driver);
+            if let Some(reason) = unfit.as_ref().filter(|_| is_native) {
+                warn!("{name} has to leave native XDP mode: {reason}");
+            } else if is_native && mode == AttachMode::Auto && is_empty_bond(&name) {
+                log::info!("{name} leaves native XDP mode: it has no member any more");
+            } else if self.hook_order.has_first_member(&name) && unfit.is_none() {
+                log::info!("{name} has a member and tries native XDP mode");
+            } else {
+                continue;
+            }
+            let attached = KernelPortNumbers::open(&self.ebpf)
+                .and_then(|mut numbers| self.ordered_hooks(mode, &mut numbers).attach_anew(&name));
+            if let Err(error) = attached {
+                warn!("attaching to {name} anew failed: {error:#}");
+            }
+        }
+    }
+
+    fn ordered_hooks<'a>(
+        &'a mut self,
+        mode: AttachMode,
+        numbers: &'a mut KernelPortNumbers,
+    ) -> crate::hook_order::Hooks<'a> {
+        crate::hook_order::Hooks {
+            ebpf: &mut self.ebpf,
+            links: &mut self.xdp_links,
+            attached: &mut self.attached,
+            closed: &mut self.closed_ingress,
+            order: &mut self.hook_order,
+            devices: &self.xdp_devices,
+            numbers,
+            persist: self.persist.as_ref(),
+            mode,
+            configured: configured_interfaces(&self.applied, &self.primary),
+            tunnels: self.applied.underlays(),
+            guests: guest_interfaces(&self.applied),
+        }
+    }
+
+    /// Have a program on every card that needs one for the tunnels, and on no
+    /// other. Cards come and go, below a bond for example.
+    pub fn follow_cards(&mut self) {
+        let mode = self.attach_mode;
+        let result = self.with_hooks(|fw| {
+            fw.with_hook_order(mode, |hooks| {
+                hooks.cover_cards();
+                Ok(())
+            })
+        });
+        if let Err(error) = result {
+            warn!("the cards below tunnels: {error:#}");
+        }
     }
 
     /// Attach the (already-loaded) program to one more interface and assign it a
@@ -1602,67 +2363,95 @@ impl Firewall {
         mode: AttachMode,
         policy_id: PolicyId,
     ) -> Result<XdpMode> {
-        program_link_layer(&mut self.ebpf, iface)?;
-        {
-            let ifindex = if_nametoindex(iface)?;
-            let mut iface_policy: HashMap<_, u32, PolicyId> = HashMap::try_from(
-                self.ebpf
-                    .map_mut("IFACE_POLICY")
-                    .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
-            )?;
-            iface_policy
-                .insert(ifindex, policy_id, 0)
-                .with_context(|| format!("assigning {iface} to policy {policy_id}"))?;
-        }
-        let program: &mut Xdp = self
-            .ebpf
-            .program_mut("velstra")
-            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
-            .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
-        self.xdp_links.insert(iface.to_owned(), link);
-        self.attached.push((iface.to_string(), chosen));
-        Ok(chosen)
+        self.assign_policy(iface, policy_id)?;
+        self.attach_xdp(iface, mode)
+    }
+
+    fn assign_policy(&mut self, iface: &str, policy_id: PolicyId) -> Result<()> {
+        let ifindex = if_nametoindex(iface)?;
+        program_link_layer(&mut self.ebpf, iface, ifindex)?;
+        self.mark_underlay(iface, ifindex)?;
+        let mut iface_policy: HashMap<_, u32, PolicyId> = HashMap::try_from(
+            self.ebpf
+                .map_mut("IFACE_POLICY")
+                .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+        )?;
+        iface_policy
+            .insert(ifindex, policy_id, 0)
+            .with_context(|| format!("assigning {iface} to policy {policy_id}"))
+    }
+
+    /// Where frames can go, and in which mode they are taken there.
+    pub fn delivery(&self) -> Delivery {
+        let of = |wanted: XdpMode| {
+            (self.attached.iter())
+                .filter(|(name, mode)| *mode == wanted && self.xdp_links.contains_key(name))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Delivery::new(&self.applied, of(XdpMode::Driver), of(XdpMode::Skb))
     }
 
     /// Reconcile auto-attach against the current set of `present` interfaces:
-    /// attach any new interface whose name starts with `prefix`, and drop any
+    /// attach any new interface with the prefix of [`GuestPorts`], and drop any
     /// previously auto-attached interface that has since disappeared.
     ///
-    /// A newly-attached interface gets the policy from the config's interface
-    /// assignments if listed, else `default_policy`.
-    pub fn reconcile_auto_attach(
-        &mut self,
-        present: &[String],
-        prefix: &str,
-        mode: AttachMode,
-        default_policy: PolicyId,
-    ) {
+    /// It gets the policy for all that the configuration does not name. Without
+    /// one it is closed.
+    pub fn reconcile_auto_attach(&mut self, present: &[String]) {
+        if self.guests.prefix.is_none() {
+            return;
+        }
+        let applied = self.applied.clone();
+        if let Err(error) = self.prepare_egress(&applied) {
+            warn!("loading the egress hook: {error:#}");
+        }
+        self.with_hooks(|fw| fw.auto_attach(present));
+    }
+
+    fn auto_attach(&mut self, present: &[String]) {
         self.prune_stale_links();
+        let applied = self.applied.clone();
+        if let Err(error) = self.close_ports_without_policy(&applied) {
+            warn!("{error:#}");
+        }
         // Collect new candidates first (ends the immutable borrow before we mutate).
+        // The ports of the configuration have more than a policy, and
+        // `reconcile_config_interfaces` attaches them once all of it is there.
         let candidates: Vec<(String, PolicyId)> = present
             .iter()
-            .filter(|name| name.starts_with(prefix))
+            .filter(|name| self.guests.attaches(name))
+            .filter(|name| !applied.interfaces.iter().any(|i| i.name == **name))
             .filter(|name| !self.attached.iter().any(|(n, _)| n == *name))
-            .map(|name| {
-                let policy = self
-                    .applied
-                    .interfaces
-                    .iter()
-                    .find(|i| i.name == *name)
-                    .map(|i| i.policy)
-                    .unwrap_or(default_policy);
-                (name.clone(), policy)
-            })
+            .filter_map(|name| Some((name.clone(), self.guests.policy_of_unnamed(&applied)?)))
             .collect();
+        // The XDP hook is the last one, here as well.
+        (self.auto_attached).extend(candidates.iter().map(|(name, _)| name.clone()));
+        let mut without_policy = BTreeSet::new();
+        for (name, policy) in &candidates {
+            if let Err(error) = self.assign_policy(name, *policy) {
+                warn!("{error:#}");
+                without_policy.insert(name.clone());
+            }
+        }
+        let is_synced = self.sync_egress_attachments(&applied);
+        if let Err(error) = &is_synced {
+            warn!("egress hooks of new interfaces failed: {error:#}");
+        }
+        let found = !candidates.is_empty();
         for (name, policy) in candidates {
-            match self.attach_iface(&name, mode, policy) {
-                Ok(chosen) => {
-                    self.auto_attached.insert(name.clone());
-                    log::info!("auto-attached {name} -> policy {policy} ({chosen:?})");
-                }
+            // Closed is better than half a policy, and that better than none.
+            let is_ready = !without_policy.contains(&name) && !self.unhooked.contains(&name);
+            if !is_ready && self.closed_ingress.contains_key(&name) {
+                continue;
+            }
+            match self.attach_iface(&name, self.attach_mode, policy) {
+                Ok(chosen) => log::info!("auto-attached {name} -> policy {policy} ({chosen:?})"),
                 Err(e) => warn!("auto-attach {name} failed: {e:#}"),
             }
+        }
+        if found && is_synced.is_ok() {
+            self.retire_egress_attachments(&applied);
         }
 
         // Drop auto-attached interfaces that have gone away (the XDP link
@@ -1677,97 +2466,114 @@ impl Firewall {
         for name in gone {
             self.auto_attached.remove(&name);
             self.attached.retain(|(n, _)| n != &name);
-            log::info!("auto-detached {name} (interface gone)");
+            if is_gone(&name) {
+                log::info!("auto-detached {name} (interface gone)");
+            }
         }
     }
 
-    /// Attach the (already-loaded) program to one **config-named** interface,
-    /// programming its policy AND overlay VNI before attaching so the first
-    /// packet already sees both.
-    fn attach_config_iface(
-        &mut self,
-        iface: &str,
-        mode: AttachMode,
-        policy_id: PolicyId,
-        vni: u32,
-    ) -> Result<XdpMode> {
-        let raw_ip = program_link_layer(&mut self.ebpf, iface)?;
-        let vni = if raw_ip { 0 } else { vni };
-        {
-            let ifindex = if_nametoindex(iface)?;
-            {
-                let mut iface_policy: HashMap<_, u32, PolicyId> = HashMap::try_from(
-                    self.ebpf
-                        .map_mut("IFACE_POLICY")
-                        .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
-                )?;
-                iface_policy
-                    .insert(ifindex, policy_id, 0)
-                    .with_context(|| format!("assigning {iface} to policy {policy_id}"))?;
-            }
-            {
-                let mut iface_vni: HashMap<_, u32, u32> = HashMap::try_from(
-                    self.ebpf
-                        .map_mut("IFACE_VNI")
-                        .ok_or_else(|| anyhow!("IFACE_VNI map missing"))?,
-                )?;
-                iface_vni
-                    .insert(ifindex, vni, 0)
-                    .with_context(|| format!("assigning {iface} to vni {vni}"))?;
-            }
-            if vni != 0 {
-                let mut local_vnis: HashMap<_, u32, u32> = HashMap::try_from(
-                    self.ebpf
-                        .map_mut("LOCAL_VNIS")
-                        .ok_or_else(|| anyhow!("LOCAL_VNIS map missing"))?,
-                )?;
-                local_vnis
-                    .insert(vni, 0, 0)
-                    .with_context(|| format!("registering local vni {vni}"))?;
-            }
-            {
-                let mut tx_ports: DevMapHash<_> = DevMapHash::try_from(
-                    self.ebpf
-                        .map_mut("TX_PORTS")
-                        .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
-                )?;
-                tx_ports
-                    .insert(ifindex, ifindex, None, 0)
-                    .with_context(|| format!("registering local redirect device {iface}"))?;
-            }
-        }
-        let program: &mut Xdp = self
-            .ebpf
-            .program_mut("velstra")
-            .ok_or_else(|| anyhow!("eBPF object has no `velstra` program"))?
-            .try_into()?;
-        let (chosen, link) = attach_with_fallback(program, iface, mode, self.persist.as_ref())?;
-        self.xdp_links.insert(iface.to_owned(), link);
-        self.attached.push((iface.to_string(), chosen));
-        Ok(chosen)
+    /// The hooks that have to change before the maps do: those of ports that `cfg`
+    /// closes, and those at the egress.
+    fn prepare_hooks(&mut self, cfg: &RuntimeConfig) -> Result<()> {
+        self.close_ports_without_policy(cfg)?;
+        self.auto_attached = (self.xdp_links.keys())
+            .filter(|name| self.guests.attaches(name))
+            .filter(|name| !cfg.interfaces.iter().any(|i| i.name == **name))
+            .cloned()
+            .collect();
+        self.sync_egress_attachments(cfg)
     }
 
-    /// Reconcile the **config-named** interfaces against `present`: attach (and
-    /// program the policy + VNI for) any that have appeared, and forget any whose
+    /// Give the ports that `cfg` does not name their policy. One that had been
+    /// named has just lost that of the configuration.
+    fn assign_automatic(&mut self, cfg: &RuntimeConfig) -> Result<()> {
+        let Some(policy) = self.guests.policy_of_unnamed(cfg) else {
+            return Ok(());
+        };
+        for name in self.auto_attached.clone() {
+            if !is_gone(&name) {
+                self.assign_policy(&name, policy)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach the ports of the configuration that have no XDP hook yet. Only
+    /// those whose device was there when the maps were written: their rules are
+    /// complete, so the first packet meets all of them. The egress hook is on
+    /// already, and a port with an XDP hook is therefore ready.
+    fn attach_configured_ports(&mut self, mode: AttachMode) {
+        let mut missing: Vec<ResolvedInterface> = (self.applied.interfaces.iter())
+            .filter(|i| !self.xdp_links.contains_key(&i.name) && self.has_rules(&i.name))
+            .filter(|i| !self.unhooked.contains(&i.name))
+            .cloned()
+            .collect();
+        // So that none has to be attached below another.
+        crate::hook_order::sort(&mut missing, |port| &port.name);
+        for port in missing {
+            let ResolvedInterface {
+                name, policy, vni, ..
+            } = port;
+            match self.attach_xdp(&name, mode) {
+                Ok(chosen) => {
+                    self.reported_links.remove(&name);
+                    self.config_attached
+                        .insert(name.clone(), self.xdp_links[&name].ifindex);
+                    log::info!(
+                        "attached config interface {name} -> policy {policy} vni {vni} ({chosen:?})"
+                    );
+                }
+                Err(error) => warn!("attaching config interface {name} failed: {error:#}"),
+            }
+        }
+        // Only a hook tells whether the program sees the tags of the VLANs above.
+        self.sync_vlan_tags();
+    }
+
+    /// Whether the maps have the rules of `name` for the device it has now.
+    fn has_rules(&self, name: &str) -> bool {
+        (self.applied_host.ipv4.get(name))
+            .is_some_and(|port| if_nametoindex(name).ok() == Some(port.ifindex))
+    }
+
+    /// Reconcile the **config-named** interfaces against `present`: put the rules
+    /// of any that have appeared in force and attach them, and forget any whose
     /// netdev has since gone (its XDP link detached with it).
     ///
     /// This is what attaches the XDP firewall/LB to a pod veth the controller
     /// declared — possibly *before* the CNI created it — without relying on an
     /// `--auto-attach` prefix. `program_interfaces` defers a not-yet-present
     /// interface's maps; this loop completes the job when it appears.
-    pub fn reconcile_config_interfaces(&mut self, present: &[String], mode: AttachMode) {
+    ///
+    /// Links that only came or went are followed with the packet gate open, a few in
+    /// one call: call it again while there is [`Rest::More`].
+    pub fn reconcile_config_interfaces(&mut self, host: Observed, mode: AttachMode) -> Rest {
+        if host.began < self.host_written {
+            return Rest::More;
+        }
+        let present = &host.present;
         let hook_counts = (
             self.xdp_links.len(),
             self.bum_attached.len(),
             self.egress_attached.len(),
         );
-        self.prune_stale_links();
-        let hooks_unchanged = hook_counts
-            == (
-                self.xdp_links.len(),
-                self.bum_attached.len(),
-                self.egress_attached.len(),
-            );
+        let applied = self.applied.clone();
+        let (hooks_unchanged, only_links_changed) = self.with_hooks(|fw| {
+            fw.prune_stale_links();
+            fw.follow_members(mode);
+            let only_links_changed = !fw.renamed && hook_counts.1 == fw.bum_attached.len();
+            let is_unchanged = hook_counts
+                == (
+                    fw.xdp_links.len(),
+                    fw.bum_attached.len(),
+                    fw.egress_attached.len(),
+                )
+                && !std::mem::take(&mut fw.renamed);
+            if let Err(error) = fw.close_ports_without_policy(&applied) {
+                warn!("{error:#}");
+            }
+            (is_unchanged, only_links_changed)
+        });
         let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
 
         // A guest can recreate a TAP under the same name between two polls.
@@ -1786,7 +2592,7 @@ impl Firewall {
         // can leave `applied` ahead of the source inputs restored by the caller;
         // applied_intent excludes that state from the additive path below.
         let merged = self.merged_config();
-        let prepared = match prepare_host_config(&merged) {
+        let prepared = match prepare_host_config_from(&merged, || host.links) {
             Ok(prepared) => {
                 self.torn_inventory_polls = 0;
                 prepared
@@ -1804,10 +2610,10 @@ impl Firewall {
                          keeping the last good inventory: {error:#}",
                         self.torn_inventory_polls
                     );
-                    return;
+                    return Rest::None;
                 }
                 self.block_host_refresh(&error);
-                return;
+                return Rest::None;
             }
         };
         let host_changed = prepared != self.applied_host;
@@ -1817,6 +2623,17 @@ impl Firewall {
         if recovery_required {
             log::info!("retrying configuration recovery while traffic remains blocked");
         }
+        if only_links_changed
+            && (self.applied_intent).allows_address_refresh(configuration_state, true)
+            && let Some(followed) = self.follow_single_links(&merged, &prepared, mode)
+        {
+            let rest = followed.unwrap_or_else(|error| {
+                self.rewrite_after(&error, merged);
+                Rest::None
+            });
+            self.activate_held_links(false);
+            return rest;
+        }
         let mut attachments_unchanged = hooks_unchanged && stale.is_empty();
         let mut changed = !attachments_unchanged || host_changed || recovery_required;
         for name in stale {
@@ -1825,30 +2642,19 @@ impl Firewall {
             log::info!("config interface {name} disappeared or changed ifindex");
         }
 
-        // Attach config interfaces that are present but not yet attached.
-        let todo: Vec<(String, PolicyId, u32)> = self
-            .applied
-            .interfaces
-            .iter()
+        // A port that is new needs its rules before its hook, so the transaction
+        // attaches it. One that is only not attached yet has them.
+        let mut missing = (self.applied.interfaces.iter())
             .filter(|i| present_set.contains(i.name.as_str()))
-            .filter(|i| !self.attached.iter().any(|(n, _)| n == &i.name))
-            .map(|i| (i.name.clone(), i.policy, i.vni))
-            .collect();
-        attachments_unchanged &= todo.is_empty();
-        for (name, policy, vni) in todo {
-            match self.attach_config_iface(&name, mode, policy, vni) {
-                Ok(chosen) => {
-                    if let Ok(index) = if_nametoindex(&name) {
-                        self.config_attached.insert(name.clone(), index);
-                    }
-                    changed = true;
-                    log::info!(
-                        "attached config interface {name} -> policy {policy} vni {vni} ({chosen:?})"
-                    );
-                }
-                Err(e) => warn!("attaching config interface {name} failed: {e:#}"),
-            }
-        }
+            .filter(|i| !self.xdp_links.contains_key(&i.name))
+            .peekable();
+        attachments_unchanged &= missing.peek().is_none() && self.unhooked.is_empty();
+        changed |= missing.any(|i| !self.has_rules(&i.name));
+
+        self.hook_order.open_settled(
+            &configured_interfaces(&self.applied, &self.primary),
+            &|name| self.xdp_links.contains_key(name),
+        );
 
         if changed {
             if self
@@ -1860,17 +2666,16 @@ impl Firewall {
                 // became valid. Each atomic insertion is a conservative subset
                 // of the observed target, so existing readers need no drain.
                 // Do not touch epochs, NAT/flow state, or temporary grant timers.
-                let result = self.add_observed_local_addresses(&merged, &prepared, &additions);
-                if let Err(error) = result {
+                match self.add_observed_local_addresses(&merged, prepared, additions) {
+                    Ok(observed) => self.host_is(observed),
                     // An insertion may have partly succeeded. Retain the old
-                    // snapshot and close the gate: the next closed full refresh
-                    // removes any partial keys before reopening traffic.
-                    self.block_host_refresh(&error);
-                    return;
+                    // snapshot and close the gate: a closed full refresh removes
+                    // any partial keys before reopening traffic. It comes at once,
+                    // because until then the whole node is stopped.
+                    Err(error) => self.rewrite_after(&error, merged),
                 }
-                self.applied_host = prepared;
                 self.activate_held_links(false);
-                return;
+                return Rest::None;
             }
             // This also covers DHCP/secondary-address changes without a link
             // event. Quiesce once, refresh all derived permissions atomically,
@@ -1879,39 +2684,75 @@ impl Firewall {
             if let Err(error) = self.reprogram_prepared(merged, prepared, false, true) {
                 warn!("refreshing live interface inventory failed: {error:#}");
             }
+        } else if !attachments_unchanged {
+            if let Err(error) = self.prepare_egress(&applied) {
+                warn!("loading the egress hook: {error:#}");
+            }
+            self.with_hooks(|fw| {
+                if let Err(error) = fw.sync_egress_attachments(&applied) {
+                    warn!("egress hooks of new interfaces failed: {error:#}");
+                }
+                fw.attach_configured_ports(mode);
+                fw.retire_egress_attachments(&applied);
+            });
         }
         self.activate_held_links(false);
+        Rest::None
     }
 
+    /// The maps are for `host` now.
+    fn host_is(&mut self, host: PreparedHostConfig) {
+        self.applied_host = host;
+        self.host_written = Instant::now();
+        self.written.clear();
+    }
+
+    /// The maps may be half of what they should be, because of `error`: write them
+    /// all, behind the closed gate.
+    fn rewrite_after(&mut self, error: &anyhow::Error, merged: RuntimeConfig) {
+        self.block_host_refresh(error);
+        let refreshed = prepare_host_config(&merged)
+            .and_then(|host| self.reprogram_prepared(merged, host, false, true));
+        if let Err(error) = refreshed {
+            warn!("refreshing live interface inventory failed: {error:#}");
+        }
+    }
+
+    /// Add `additions`, which `prepared` has over the snapshot in force, while
+    /// traffic flows. Returns the snapshot that the maps match then: addresses
+    /// often come in groups, and more of them may have come meanwhile.
     fn add_observed_local_addresses(
         &mut self,
         cfg: &RuntimeConfig,
-        prepared: &PreparedHostConfig,
-        additions: &BTreeSet<[u8; 8]>,
-    ) -> Result<()> {
+        prepared: PreparedHostConfig,
+        additions: BTreeSet<[u8; 8]>,
+    ) -> Result<PreparedHostConfig> {
         anyhow::ensure!(
             self.configuration_state()? == CONFIG_READY,
             "additive address refresh requires a ready configuration"
         );
-        {
-            let _timing = timing::Span::start(timing::Phase::LocalAddressInsert);
-            let mut map: HashMap<_, [u8; 8], u8> = HashMap::try_from(
-                self.ebpf
-                    .map_mut("LOCAL_EGRESS_ADDRS")
-                    .ok_or_else(|| anyhow!("LOCAL_EGRESS_ADDRS map missing"))?,
-            )?;
-            for key in additions {
-                map.insert(key, 1, 0)
-                    .context("adding observed local IPv4 address")?;
-            }
+        add_until_settled(
+            prepared,
+            additions,
+            |additions| self.insert_local_addresses(additions),
+            || {
+                let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
+                prepare_host_config(cfg)
+            },
+        )
+    }
+
+    fn insert_local_addresses(&mut self, additions: &BTreeSet<[u8; 8]>) -> Result<()> {
+        let _timing = timing::Span::start(timing::Phase::LocalAddressInsert);
+        let mut map: HashMap<_, [u8; 8], u8> = HashMap::try_from(
+            self.ebpf
+                .map_mut("LOCAL_EGRESS_ADDRS")
+                .ok_or_else(|| anyhow!("LOCAL_EGRESS_ADDRS map missing"))?,
+        )?;
+        for key in additions {
+            map.insert(key, 1, 0)
+                .context("adding observed local IPv4 address")?;
         }
-        // Check every prepared host field, including observed overlay MACs,
-        // before acknowledging the snapshot. Never accept stale observations.
-        let _timing = timing::Span::start(timing::Phase::LocalAddressRevalidate);
-        anyhow::ensure!(
-            prepare_host_config(cfg)? == *prepared,
-            "host inventory changed during additive local-address refresh"
-        );
         Ok(())
     }
 
@@ -2317,7 +3158,10 @@ impl Firewall {
         }
         // Resolved and checked against every trie's capacity while traffic
         // still flows: a configuration that cannot fit costs no blip (DP-17).
-        let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared)?;
+        let blocks = !reset && !self.runtime_blocks.is_empty();
+        let plan = PolicyPlan::new(&self.ebpf, &merged, &prepared, blocks)?;
+        let alone = single_link::alone(&merged);
+        self.prepare_egress(&merged)?;
         self.applied_intent.begin();
         let previous = self.applied.clone();
         // What the connections tracked so far were admitted by, for the walk
@@ -2335,6 +3179,7 @@ impl Firewall {
         // current again. Never reopen that stale inventory after a failed
         // refresh, even when rewriting the old maps happened to succeed.
         let reopen_rollback = !host_refresh && prepared.ipv4 == previous_host.ipv4;
+        self.close_new_guests(&merged);
         // Every closure is visible: while the gate is closed every attached
         // link drops everything, the node's own control traffic included.
         log::info!(
@@ -2369,36 +3214,56 @@ impl Firewall {
                     .context("configuration snapshot failed; firewall remains closed");
             }
         };
-        let mut host_still_current = true;
-        let update = (|| -> Result<HashSet<MappingKey>> {
-            self.sync_egress_attachments(&merged)?;
-            let egress_hooked = egress_interfaces(&merged, &self.egress_candidates(&merged), true);
-            apply_config_quiesced(
-                &mut self.ebpf,
-                &merged,
-                Some((&previous, &previous_host)),
-                &prepared,
-                reset,
-                &quiesced,
-                &plan,
-                &mut self.tries,
-                &egress_hooked,
-            )?;
-            let retained = self.reapply_runtime_mappings(&merged, &prepared.ipv4)?;
-            // Other map writers also resolve Linux names. If a link/address
-            // changed during the transaction, none of those mixed identities
-            // may become active. Retry a new coherent snapshot next poll.
-            let observed = revalidate_host_config(&merged, &prepared);
-            host_still_current = observed.is_ok();
-            observed.context("host inventory changed or became unreadable during policy update")?;
-            Ok(retained)
-        })();
+        // Links come and go during a rewrite. If the maps do not fit the host any
+        // more, they are written again at once, still behind the closed gate.
+        let (started, mut tries) = (Instant::now(), 1);
+        let (mut prepared, mut plan) = (prepared, plan);
+        let mut replaced: Option<PreparedHostConfig> = None;
+        let update = loop {
+            let old = match &replaced {
+                Some(host) => (&merged, host),
+                None => (&previous, &previous_host),
+            };
+            let error = match self.write_rules(&merged, old, &prepared, reset, &quiesced, &plan) {
+                Err(error) if error.downcast_ref::<HostUnsettled>().is_some() => error,
+                other => break other,
+            };
+            if tries == REWRITE_TRIES || started.elapsed() >= REWRITE_LIMIT {
+                break Err(error);
+            }
+            log::info!("the host changed during the rewrite, which starts again: {error:#}");
+            let next = prepare_host_config(&merged).and_then(|host| {
+                let plan = PolicyPlan::new(&self.ebpf, &merged, &host, blocks)?;
+                Ok((host, plan))
+            });
+            match next {
+                Ok((host, next_plan)) => {
+                    replaced = Some(std::mem::replace(&mut prepared, host));
+                    plan = next_plan;
+                    tries += 1;
+                }
+                Err(error) => break Err(error.context(HostUnsettled)),
+            }
+        };
         let retained_mappings = match update {
             Ok(retained) => retained,
             Err(error) => {
+                let host_still_current =
+                    tries == 1 && error.downcast_ref::<HostUnsettled>().is_none();
+                // The same for the maps, but with the links that only the rules name.
+                let previous_host = prepare_host_config(&previous)
+                    .ok()
+                    .filter(|now| *now == previous_host)
+                    .unwrap_or(previous_host);
                 let rollback = (|| -> Result<()> {
-                    self.sync_egress_attachments(&previous)?;
-                    let previous_plan = PolicyPlan::new(&self.ebpf, &previous, &previous_host)?;
+                    // The last try may have failed before it removed what the one
+                    // before had written, with other numbers.
+                    if let Some(host) = &replaced {
+                        remove_stale(&mut self.ebpf, &merged, &host.links)?;
+                    }
+                    self.with_hooks(|fw| fw.prepare_hooks(&previous))?;
+                    let previous_plan =
+                        PolicyPlan::new(&self.ebpf, &previous, &previous_host, blocks)?;
                     let egress_hooked =
                         egress_interfaces(&previous, &self.egress_candidates(&previous), true);
                     apply_config_quiesced(
@@ -2412,6 +3277,8 @@ impl Firewall {
                         &mut self.tries,
                         &egress_hooked,
                     )?;
+                    self.assign_automatic(&previous)?;
+                    self.write_underlays(&previous)?;
                     self.restore_port_forward_snapshot(&forwards)?;
                     let blocks: Vec<String> = self
                         .runtime_blocks
@@ -2423,12 +3290,14 @@ impl Firewall {
                         self.write_block(&cidr, true)?;
                     }
                     self.sync_bum_attachments(&previous);
-                    self.es_hooks.sync(&mut self.ebpf, &previous);
-                    self.retire_egress_attachments(&previous);
+                    self.es_hooks
+                        .sync(&mut self.ebpf, &previous, self.persist.as_ref());
+                    self.with_hooks(|fw| fw.retire_egress_attachments(&previous));
                     Ok(())
                 })();
                 match rollback {
                     Ok(()) => {
+                        self.host_is(previous_host.clone());
                         self.last_apply_error = Some(format!("{error:#}"));
                         if reopen_rollback && host_still_current {
                             // Early map failures never reach the candidate's
@@ -2436,7 +3305,7 @@ impl Firewall {
                             // Linux network changes. Only a fresh observation
                             // of the previous intent can authorize reopening.
                             if let Err(observation_error) =
-                                revalidate_host_config(&previous, &previous_host)
+                                recheck(&previous, &previous_host, &self.filtered())
                             {
                                 self.last_apply_error = Some(format!(
                                     "{error:#}; rollback host observation: {observation_error:#}"
@@ -2470,14 +3339,24 @@ impl Firewall {
         self.runtime_mappings
             .retain(|key, _| retained_mappings.contains(key));
         self.sync_bum_attachments(&merged);
-        self.es_hooks.sync(&mut self.ebpf, &merged);
-        self.retire_egress_attachments(&merged);
+        self.es_hooks
+            .sync(&mut self.ebpf, &merged, self.persist.as_ref());
+        self.retag_state(&merged);
+        self.alone = alone;
         self.applied = merged;
+        self.remember_guests();
         self.route_ifindices = prepared.route_ifindices.clone();
-        self.applied_host = prepared;
+        self.host_is(prepared);
+        // Still behind the closed gate.
+        self.with_hooks(|fw| {
+            fw.attach_configured_ports(fw.attach_mode);
+            let applied = fw.applied.clone();
+            fw.retire_egress_attachments(&applied);
+        });
         let reopened = self.reopen_configuration();
         self.applied_intent.finish(reopened)?;
         self.last_apply_error = None;
+        self.follow_cards();
         // After the gate reopened: a packet that races a deletion meets the
         // new policy. Best effort, like the FlowSpec purge — the policy is in
         // force either way, and a connection the walk misses keeps running
@@ -2488,6 +3367,63 @@ impl Firewall {
             log::warn!("could not end the connections the new policy refuses ({error:#})");
         }
         Ok(())
+    }
+
+    /// Write every map for `merged` on `prepared`, in place of what was written for
+    /// `old`. Fails with [`HostUnsettled`] if the host has changed meanwhile.
+    fn write_rules(
+        &mut self,
+        merged: &RuntimeConfig,
+        old: (&RuntimeConfig, &PreparedHostConfig),
+        prepared: &PreparedHostConfig,
+        reset: bool,
+        quiesced: &ReaderQuiescence,
+        plan: &PolicyPlan,
+    ) -> Result<HashSet<MappingKey>> {
+        self.with_hooks(|fw| fw.prepare_hooks(merged))?;
+        let egress_hooked = egress_interfaces(merged, &self.egress_candidates(merged), true);
+        // For an interface that becomes a guest's port only now.
+        let mut numbers = KernelPortNumbers::open(&self.ebpf)?;
+        for link in self.xdp_links.values() {
+            if let Some(pin) = &link.pin {
+                numbers.attached(link.ifindex, pin.link_id);
+            }
+        }
+        apply_config_quiesced(
+            &mut self.ebpf,
+            merged,
+            Some(old),
+            prepared,
+            reset,
+            quiesced,
+            plan,
+            &mut self.tries,
+            &egress_hooked,
+        )?;
+        self.assign_automatic(merged)?;
+        // After that, which goes by the configuration before.
+        self.write_underlays(merged)?;
+        let retained = self.reapply_runtime_mappings(merged, &prepared.ipv4)?;
+        recheck(merged, prepared, &self.filtered())?;
+        Ok(retained)
+    }
+
+    /// The interfaces with an XDP hook.
+    fn filtered(&self) -> BTreeSet<u32> {
+        self.xdp_links.values().map(|link| link.ifindex).collect()
+    }
+
+    /// The pinned connection state now belongs to `cfg`. If the next agent could
+    /// not tell, it would end every connection.
+    fn retag_state(&mut self, cfg: &RuntimeConfig) {
+        let (Some(persist), Some(dir)) = (&self.persist, &mut self.state_dir) else {
+            return;
+        };
+        let maps = crate::persist::state_maps(&self.sizing);
+        let tag = crate::persist::layout_tag(&maps, &interface_policies(cfg));
+        if let Err(error) = persist.retag_state(dir, &tag) {
+            warn!("a restart will not keep connections: {error:#}");
+        }
     }
 
     /// Whether `merged` on `prepared` is exactly what the datapath already
@@ -2524,7 +3460,17 @@ impl Firewall {
                 .map_mut("APPLY_STATE")
                 .ok_or_else(|| anyhow!("APPLY_STATE map missing"))?,
         )?;
-        map.set(0, state, 0).context("writing configuration state")
+        map.set(0, state, 0)
+            .context("writing configuration state")?;
+        if state != CONFIG_READY {
+            self.gate_closed.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.gate_closed.take() {
+            log::info!(
+                "configuration gate open again after {} ms",
+                since.elapsed().as_millis()
+            );
+        }
+        Ok(())
     }
 
     fn reopen_configuration(&mut self) -> Result<()> {
@@ -3036,6 +3982,35 @@ impl Firewall {
     /// Accepts a bare address as well as a CIDR — a detector reports the host it
     /// saw, not a prefix — and picks the v4 or v6 trie from what parses.
     fn write_block(&mut self, cidr: &str, insert: bool) -> Result<()> {
+        if !insert {
+            self.write_block_entries(cidr, false)?;
+            return self.program_block_flag(!self.runtime_blocks.is_empty());
+        }
+        // The flag first: an entry is never there without it.
+        self.program_block_flag(true)?;
+        let Err(error) = self.write_block_entries(cidr, true) else {
+            return Ok(());
+        };
+        // Nothing would lift what a failed block left behind. One that is in
+        // force already, and was only to be renewed, keeps its entries.
+        if !same_block_in_force(self.runtime_blocks.keys(), cidr)
+            && let Err(undo) = self.write_block_entries(cidr, false)
+        {
+            warn!("undoing the failed block on {cidr}: {undo:#}");
+        }
+        if let Err(undo) = self.program_block_flag(!self.runtime_blocks.is_empty()) {
+            warn!("undoing the failed block on {cidr}: {undo:#}");
+        }
+        Err(error)
+    }
+
+    /// Tell every policy whether sources are blocked at run time.
+    fn program_block_flag(&mut self, blocks: bool) -> Result<()> {
+        let policies = crate::local_destination::concrete(&self.applied, &self.applied_host.local);
+        program_globals(&mut self.ebpf, &policies.policies, blocks)
+    }
+
+    fn write_block_entries(&mut self, cidr: &str, insert: bool) -> Result<()> {
         let policies: Vec<PolicyId> = self.applied.policies.iter().map(|p| p.id).collect();
         if let Ok(v4) = parse_cidr_v4(cidr) {
             let (prefix, addr) = v4.lpm_key();
@@ -3589,7 +4564,7 @@ pub fn render_mac(mac: [u8; 6]) -> String {
 
 /// Remove every map entry that `old` installed, so a reconfigure doesn't leave
 /// stale rules behind. Missing keys are ignored (the entry may already be gone).
-fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
+fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig, links: &LinkNumbers) -> Result<()> {
     {
         let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
             ebpf.map_mut("CONFIG")
@@ -3616,7 +4591,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_policy.remove(&ifindex);
             }
         }
@@ -3627,7 +4602,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_L3 map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_policy.remove(&ifindex);
             }
         }
@@ -3638,7 +4613,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("IFACE_VNI map missing"))?,
         )?;
         for iface in &old.interfaces {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = iface_vni.remove(&ifindex);
             }
         }
@@ -3649,7 +4624,7 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
                 .ok_or_else(|| anyhow!("MASQUERADE map missing"))?,
         )?;
         for iface in old.interfaces.iter().filter(|i| i.masquerade) {
-            if let Ok(ifindex) = if_nametoindex(&iface.name) {
+            if let Ok(ifindex) = links.number(&iface.name) {
                 let _ = masq.remove(&ifindex);
             }
         }
@@ -3832,8 +4807,11 @@ fn remove_stale(ebpf: &mut Ebpf, old: &RuntimeConfig) -> Result<()> {
 }
 
 /// Host-dependent values must be observed before a candidate changes policy.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct PreparedHostConfig {
+    /// What each interface name meant. Every map of a rewrite is written with these
+    /// numbers: a link that appears meanwhile is in none of them.
+    links: LinkNumbers,
     overlay: OverlayConfig,
     srv6: Srv6Config,
     route_ifindices: BTreeMap<String, u32>,
@@ -3843,6 +4821,25 @@ struct PreparedHostConfig {
     /// resolve with it; empty otherwise, so a configuration without one keeps
     /// its old refresh behaviour exactly.
     local: BTreeSet<std::net::IpAddr>,
+}
+
+impl PartialEq for PreparedHostConfig {
+    /// Whether the maps would be the same. Not every link of the host is in them.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            links: _,
+            overlay,
+            srv6,
+            route_ifindices,
+            ipv4,
+            local,
+        } = self;
+        *overlay == other.overlay
+            && *srv6 == other.srv6
+            && *route_ifindices == other.route_ifindices
+            && *ipv4 == other.ipv4
+            && *local == other.local
+    }
 }
 
 /// The merged source intent and the applied maps are known to agree only after
@@ -3874,6 +4871,44 @@ fn kernel_interfaces() -> Result<Vec<String>> {
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<std::io::Result<Vec<String>>>()
         .context("listing host interfaces")
+}
+
+/// Insert `additions`, look at the host again, and go on with what came meanwhile.
+/// Returns the snapshot that the maps match then.
+fn add_until_settled(
+    mut prepared: PreparedHostConfig,
+    mut additions: BTreeSet<[u8; 8]>,
+    mut insert: impl FnMut(&BTreeSet<[u8; 8]>) -> Result<()>,
+    mut observe: impl FnMut() -> Result<PreparedHostConfig>,
+) -> Result<PreparedHostConfig> {
+    let mut tries = 1;
+    loop {
+        insert(&additions)?;
+        // Check every prepared host field, including observed overlay MACs,
+        // before acknowledging the snapshot. Never accept stale observations.
+        let observed = match observe() {
+            // It was read well a moment ago, so this is the last good snapshot,
+            // which a poll keeps as well (see `keep_last_inventory`).
+            Err(error) if crate::host_inventory::is_raced(&error) => {
+                log::info!("the host keeps changing while its addresses are added: {error:#}");
+                return Ok(prepared);
+            }
+            other => other?,
+        };
+        if observed == prepared {
+            return Ok(prepared);
+        }
+        additions = local_address_additions(&prepared, &observed)
+            .context("host inventory changed during additive local-address refresh")?;
+        log::info!("the host got more addresses while its addresses were added");
+        // The maps grant less than the host has, never more, so the rest can
+        // wait for the next look at the host.
+        if tries == REWRITE_TRIES {
+            return Ok(prepared);
+        }
+        tries += 1;
+        prepared = observed;
+    }
 }
 
 /// Plan a host-only refresh for the *same applied intent*. Every exclusion must
@@ -3926,7 +4961,32 @@ fn local_address_additions(
     Some(additions)
 }
 
+/// The interfaces of the host. Reading them takes a while when many change, so it is
+/// done before the firewall is locked.
+pub struct Observed {
+    began: Instant,
+    present: Vec<String>,
+    links: Result<Vec<crate::host_inventory::Interface>>,
+}
+
+impl Observed {
+    pub fn now() -> Result<Self> {
+        Ok(Self {
+            began: Instant::now(),
+            present: kernel_interfaces()?,
+            links: crate::host_inventory::read(),
+        })
+    }
+}
+
 fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
+    prepare_host_config_from(cfg, crate::host_inventory::read)
+}
+
+fn prepare_host_config_from(
+    cfg: &RuntimeConfig,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
+) -> Result<PreparedHostConfig> {
     let _timing = timing::Span::start(timing::Phase::HostPrepare);
     let overlay = match cfg.overlay.as_ref() {
         Some(o) => {
@@ -3956,71 +5016,48 @@ fn prepare_host_config(cfg: &RuntimeConfig) -> Result<PreparedHostConfig> {
         }
         None => Srv6Config::DISABLED,
     };
-    let (ipv4, local) = observe_host(cfg)?;
+    let (ipv4, local, links) = observe_host(cfg, read)?;
     Ok(PreparedHostConfig {
         overlay,
         srv6,
-        route_ifindices: route_interface_indices(&cfg.routes)?,
+        route_ifindices: route_interface_indices(&cfg.routes, &links),
+        links,
         ipv4,
         local,
     })
 }
 
-/// One rtnetlink observation, as the two host facts derived from it: the
-/// configured interfaces' IPv4 inventory, and — only when a rule needs it —
-/// every address the host holds.
-fn observe_host(cfg: &RuntimeConfig) -> Result<(Ipv4Inventory, BTreeSet<std::net::IpAddr>)> {
+type HostView = (Ipv4Inventory, BTreeSet<std::net::IpAddr>, LinkNumbers);
+
+fn observe_host(
+    cfg: &RuntimeConfig,
+    read: impl FnOnce() -> Result<Vec<crate::host_inventory::Interface>>,
+) -> Result<HostView> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
-    host_view(cfg, crate::host_inventory::read()?)
+    host_view(cfg, read()?)
 }
 
-/// What one host observation means for `cfg`: the IPv4 inventory and the
-/// local-destination set (observed addresses plus configured virtual ones).
+/// What one host observation means for `cfg`: the configured interfaces' IPv4
+/// inventory, the local-destination set (observed addresses plus configured
+/// virtual ones, and only when a rule needs it), and the numbers of all links.
 fn host_view(
     cfg: &RuntimeConfig,
     links: Vec<crate::host_inventory::Interface>,
-) -> Result<(Ipv4Inventory, BTreeSet<std::net::IpAddr>)> {
+) -> Result<HostView> {
     let local = crate::local_destination::local_set(cfg, &links);
-    Ok((ipv4_inventory_from(links, &cfg.interfaces)?, local))
+    let numbers = LinkNumbers::of(&links);
+    Ok((ipv4_inventory_from(links, &cfg.interfaces)?, local, numbers))
 }
 
-fn revalidate_host_config(cfg: &RuntimeConfig, prepared: &PreparedHostConfig) -> Result<()> {
-    let _timing = timing::Span::start(timing::Phase::HostRevalidate);
-    let (ipv4, local) = observe_host(cfg)?;
-    anyhow::ensure!(
-        ipv4 == prepared.ipv4,
-        "interface IPv4 inventory no longer matches the prepared policy"
-    );
-    anyhow::ensure!(
-        local == prepared.local,
-        "host addresses no longer match the prepared local-destination rules"
-    );
-    anyhow::ensure!(
-        route_interface_indices(&cfg.routes)? == prepared.route_ifindices,
-        "route interface identities no longer match the prepared policy"
-    );
-    Ok(())
-}
-
-fn route_interface_indices(routes: &[ResolvedRoute]) -> Result<BTreeMap<String, u32>> {
-    let mut indices = BTreeMap::new();
-    for name in routes
-        .iter()
-        .map(|route| &route.out_iface)
-        .collect::<BTreeSet<_>>()
-    {
-        match if_nametoindex(name) {
-            Ok(index) => {
-                indices.insert(name.clone(), index);
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(interface_missing) => {}
-            Err(error) => return Err(error).context("checking route interface dependencies"),
-        }
-    }
-    Ok(indices)
+fn route_interface_indices(routes: &[ResolvedRoute], links: &LinkNumbers) -> BTreeMap<String, u32> {
+    (routes.iter())
+        .filter_map(|route| {
+            Some((
+                route.out_iface.clone(),
+                links.number(&route.out_iface).ok()?,
+            ))
+        })
+        .collect()
 }
 
 /// Evidence for one continuously closed policy transaction, never a request to
@@ -4080,8 +5117,11 @@ fn apply_config_quiesced(
     // The writers below see only concrete rules; the symbolic configuration
     // stays what the caller keeps (and fingerprints).
     let cfg = &*crate::local_destination::concrete(cfg, &prepared.local);
-    let old_concrete = old.map(|(o, host)| crate::local_destination::concrete(o, &host.local));
-    let old = old_concrete.as_deref();
+    let links = &prepared.links;
+    let old = old.map(|(old, host)| {
+        let concrete = crate::local_destination::concrete(old, &host.local);
+        (concrete, &host.links)
+    });
     let gate = Array::<_, u32>::try_from(
         ebpf.map("APPLY_STATE")
             .ok_or_else(|| anyhow!("APPLY_STATE map missing"))?,
@@ -4104,11 +5144,11 @@ fn apply_config_quiesced(
         epoch.set(0, writing, 0)?;
         writing
     };
-    if let Some(old) = old {
+    if let Some((old, old_links)) = &old {
         if reset {
             reset_runtime_namespace(ebpf)?;
         }
-        remove_stale(ebpf, old)?;
+        remove_stale(ebpf, old, old_links)?;
     }
 
     if old.is_some() {
@@ -4155,8 +5195,8 @@ fn apply_config_quiesced(
         .context("programming conntrack timeouts")?;
 
     program_policies(ebpf, &cfg.policies, plan, written)?;
-    program_interfaces(ebpf, &cfg.interfaces)?;
-    program_routes(ebpf, &cfg.routes, egress_hooked)?;
+    program_interfaces(ebpf, &cfg.interfaces, links)?;
+    program_routes(ebpf, &cfg.routes, egress_hooked, links)?;
     program_services(ebpf, &cfg.services, &cfg.interfaces, &prepared.ipv4)?;
     program_port_forwards(ebpf, &cfg.port_forwards, &cfg.interfaces, &prepared.ipv4)?;
     let policy_ids: Vec<PolicyId> = cfg.policies.iter().map(|p| p.id).collect();
@@ -4165,13 +5205,13 @@ fn apply_config_quiesced(
         &synproxy_entries(&cfg.synproxy, &cfg.port_forwards, &policy_ids),
     )?;
     program_masquerade(ebpf, &cfg.interfaces, &prepared.ipv4)?;
-    program_mss_clamp(ebpf, &cfg.interfaces)?;
-    program_port_bindings(ebpf, &cfg.interfaces, &cfg.es_pins)?;
-    program_port_limits(ebpf, &cfg.interfaces)?;
-    program_es_ports(ebpf, &cfg.es_ports)?;
+    program_mss_clamp(ebpf, &cfg.interfaces, links)?;
+    program_port_bindings(ebpf, &cfg.interfaces, &cfg.es_pins, links)?;
+    program_port_limits(ebpf, &cfg.interfaces, links)?;
+    program_es_ports(ebpf, &cfg.es_ports, links)?;
     program_mac_rules(ebpf, &cfg.policies)?;
-    program_cgnat(ebpf, &cfg.interfaces)?;
-    program_npt66(ebpf, &cfg.npt66)?;
+    program_cgnat(ebpf, &cfg.interfaces, links)?;
+    program_npt66(ebpf, &cfg.npt66, links)?;
     program_overlay(
         ebpf,
         prepared.overlay,
@@ -4182,6 +5222,7 @@ fn apply_config_quiesced(
         &cfg.neighbors,
         &cfg.nd_neighbors,
         &cfg.flood_vteps,
+        links,
     )?;
     program_srv6(
         ebpf,
@@ -4191,6 +5232,7 @@ fn apply_config_quiesced(
         &cfg.srv6_local_sids,
         &cfg.srv6_floods,
         &cfg.srv6_irb_routes,
+        links,
     )?;
 
     Array::<_, u64>::try_from(
@@ -4304,6 +5346,8 @@ pub(crate) struct RateLimitPlan {
 pub(crate) struct PolicyPlan {
     limits: RateLimitPlan,
     tries: crate::policy_tries::PolicyTries,
+    /// Sources are blocked at run time, in every policy.
+    runtime_blocks: bool,
 }
 
 impl PolicyPlan {
@@ -4312,13 +5356,24 @@ impl PolicyPlan {
     /// rule expanded into the host routes `host` observed (DP-16) — exactly
     /// as `apply_config_quiesced` writes it, so rate-limit slot indices and
     /// trie entries describe the same rule list.
-    fn new(ebpf: &Ebpf, cfg: &RuntimeConfig, host: &PreparedHostConfig) -> Result<Self> {
+    fn new(
+        ebpf: &Ebpf,
+        cfg: &RuntimeConfig,
+        host: &PreparedHostConfig,
+        runtime_blocks: bool,
+    ) -> Result<Self> {
         let concrete = crate::local_destination::concrete(cfg, &host.local);
         let policies = &concrete.policies;
         let limits = rate_limit_plan(policies)?;
-        let tries = crate::policy_tries::desired(policies, &limits.slots, rule_ifindex)?;
+        let tries = crate::policy_tries::desired(policies, &limits.slots, |name| {
+            rule_ifindex(name, &host.links)
+        })?;
         crate::policy_tries::check_capacity(ebpf, &tries)?;
-        Ok(Self { limits, tries })
+        Ok(Self {
+            limits,
+            tries,
+            runtime_blocks,
+        })
     }
 }
 
@@ -4337,6 +5392,44 @@ fn program_rate_limits(ebpf: &mut Ebpf, plan: &RateLimitPlan) -> Result<()> {
     Ok(())
 }
 
+/// Whether one of the blocks in force has the map entries of `cidr`, however
+/// either is spelled: `192.0.2.1` and `192.0.2.1/32` are one entry.
+fn same_block_in_force<'a>(in_force: impl Iterator<Item = &'a String>, cidr: &str) -> bool {
+    let entry = |cidr: &str| {
+        let v4 = parse_cidr_v4(cidr).ok().map(|c| c.lpm_key());
+        let v6 = parse_cidr_v6(cidr).ok().map(|c| c.lpm_key());
+        (v4, v6)
+    };
+    let wanted = entry(cidr);
+    wanted != (None, None)
+        && in_force
+            .map(|cidr| entry(cidr))
+            .any(|other| other == wanted)
+}
+
+/// `policy`'s `CONFIG` entry. `blocks`: sources are blocked at run time.
+fn global_entry(policy: &PolicyConfig, blocks: bool) -> GlobalConfig {
+    let mut global = policy.global;
+    if blocks || policy.refuses_leaving() {
+        global.flags |= ConfigFlags::REFUSES_LEAVING;
+    }
+    global
+}
+
+/// Write every policy's `CONFIG` entry.
+fn program_globals(ebpf: &mut Ebpf, policies: &[PolicyConfig], blocks: bool) -> Result<()> {
+    let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
+        ebpf.map_mut("CONFIG")
+            .ok_or_else(|| anyhow!("CONFIG map missing"))?,
+    )?;
+    for policy in policies {
+        config
+            .insert(policy.id, global_entry(policy, blocks), 0)
+            .with_context(|| format!("writing CONFIG for policy {}", policy.id))?;
+    }
+    Ok(())
+}
+
 /// Write every policy's `CONFIG` and `PORTAL_GATES` entry, then bring the six
 /// policy tries from what was `written` to the plan by difference.
 fn program_policies(
@@ -4346,17 +5439,7 @@ fn program_policies(
     written: &mut crate::policy_tries::PolicyTries,
 ) -> Result<()> {
     program_rate_limits(ebpf, &plan.limits)?;
-    {
-        let mut config: HashMap<_, PolicyId, GlobalConfig> = HashMap::try_from(
-            ebpf.map_mut("CONFIG")
-                .ok_or_else(|| anyhow!("CONFIG map missing"))?,
-        )?;
-        for policy in policies {
-            config
-                .insert(policy.id, policy.global, 0)
-                .with_context(|| format!("writing CONFIG for policy {}", policy.id))?;
-        }
-    }
+    program_globals(ebpf, policies, plan.runtime_blocks)?;
     {
         // C20: the gate entry and the policy's portal flag are written by the
         // same apply, in this order, so the flag is never set while the gate it
@@ -4478,14 +5561,36 @@ fn raw_ip_link(kind: u32) -> bool {
     RAW_IP_LINK_TYPES.contains(&kind)
 }
 
-fn program_link_layer(ebpf: &mut Ebpf, name: &str) -> Result<bool> {
-    let index = if_nametoindex(name)?;
-    let kind: u32 = std::fs::read_to_string(format!("/sys/class/net/{name}/type"))
-        .with_context(|| format!("reading link type of {name}"))?
-        .trim()
-        .parse()
-        .context("invalid kernel link type")?;
-    let raw = raw_ip_link(kind);
+/// `None` if the link is gone. The number of one can be older than that.
+fn link_kind(name: &str) -> Result<Option<u32>> {
+    let text = match std::fs::read_to_string(format!("/sys/class/net/{name}/type")) {
+        Ok(text) => text,
+        // The kernel refuses the read with EINVAL or ENODEV while it removes the link.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENODEV | libc::EINVAL)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading link type of {name}")),
+    };
+    let kind = text.trim().parse().context("invalid kernel link type")?;
+    Ok(Some(kind))
+}
+
+/// Let XDP redirect to the link with this number. The kernel takes no number of a
+/// link that is gone.
+fn register_redirect(tx_ports: &mut DevMapHash<&mut MapData>, ifindex: u32) -> Result<()> {
+    match tx_ports.insert(ifindex, ifindex, None, 0) {
+        Err(_) if crate::link_index::is_index_gone(ifindex) => Ok(()),
+        result => result.with_context(|| format!("registering redirect device {ifindex}")),
+    }
+}
+
+fn program_link_layer(ebpf: &mut Ebpf, name: &str, index: u32) -> Result<bool> {
+    let raw = link_kind(name)?.is_some_and(raw_ip_link);
     let mut map: HashMap<_, u32, u32> = HashMap::try_from(
         ebpf.map_mut("IFACE_L3")
             .ok_or_else(|| anyhow!("IFACE_L3 map missing"))?,
@@ -4501,10 +5606,16 @@ fn program_link_layer(ebpf: &mut Ebpf, name: &str) -> Result<bool> {
 /// Map each configured interface to its policy id (`IFACE_POLICY`) and overlay
 /// segment (`IFACE_VNI`). The two are independent: a port's firewall ruleset and
 /// its virtual network are separate concerns.
-fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_interfaces(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let mut raw_links = HashSet::new();
     for iface in interfaces {
-        if if_nametoindex(&iface.name).is_ok() && program_link_layer(ebpf, &iface.name)? {
+        if let Ok(index) = links.number(&iface.name)
+            && program_link_layer(ebpf, &iface.name, index)?
+        {
             raw_links.insert(iface.name.as_str());
         }
     }
@@ -4517,7 +5628,7 @@ fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Resu
     // not-yet-present interface must not fail the whole reconfigure.
     let prepared: Vec<(u32, PolicyId, u32)> = interfaces
         .iter()
-        .filter_map(|i| match if_nametoindex(&i.name) {
+        .filter_map(|i| match links.number(&i.name) {
             Ok(ifindex) => Some((
                 ifindex,
                 i.policy,
@@ -4567,9 +5678,7 @@ fn program_interfaces(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Resu
                 .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
         )?;
         for (ifindex, _, _) in &prepared {
-            tx_ports
-                .insert(*ifindex, *ifindex, None, 0)
-                .with_context(|| format!("registering local redirect device {ifindex}"))?;
+            register_redirect(&mut tx_ports, *ifindex)?;
         }
     }
 
@@ -4890,6 +5999,16 @@ fn local_egress_addresses(
 /// changing under every observation for longer than that still closes the gate.
 const MAX_TORN_INVENTORY_POLLS: u32 = 3;
 
+/// How often the interfaces are looked at in a row while there is [`Rest::More`].
+pub const LOOKS: usize = 64;
+
+/// How often the maps are written while the gate is closed, if the host keeps
+/// changing, and after what time no further try begins. The next one comes with the
+/// poll, and the gate stays closed until then. A list of the addresses that the
+/// kernel interrupted counts as a change here.
+const REWRITE_TRIES: u32 = 3;
+const REWRITE_LIMIT: Duration = Duration::from_secs(1);
+
 /// Whether a failed inventory poll keeps the last good snapshot (`true`) or
 /// blocks the datapath (`false`). Only a raced observation is tolerated, and
 /// only [`MAX_TORN_INVENTORY_POLLS`] times in a row; any other failure blocks
@@ -4945,17 +6064,21 @@ fn link_is_down(name: &str) -> bool {
         .is_some_and(|flags| flags & libc::IFF_UP as u32 == 0)
 }
 
-/// `ip link set dev <name> up`, through the pinned iproute2 the appliance hands
-/// the agent.
 fn set_link_up(name: &str) -> Result<()> {
+    set_link(name, "up")
+}
+
+/// `ip link set dev <name> <state>`, through the pinned iproute2 the appliance
+/// hands the agent.
+fn set_link(name: &str, state: &str) -> Result<()> {
     let ip = std::env::var("VELSTRA_IP_BIN").unwrap_or_else(|_| "ip".into());
     let output = std::process::Command::new(ip)
-        .args(["link", "set", "dev", name, "up"])
+        .args(["link", "set", "dev", name, state])
         .output()
-        .context("running ip link set up")?;
+        .context("running ip link set")?;
     anyhow::ensure!(
         output.status.success(),
-        "ip link set dev {name} up: {}",
+        "ip link set dev {name} {state}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
@@ -5053,11 +6176,11 @@ fn program_masquerade(
 /// be expressed in the map at all, so the honest answer is to refuse the apply
 /// and leave the previous configuration in force — the fail-closed direction for
 /// a firewall, and the one the operator will notice.
-pub(crate) fn rule_ifindex(name: &str) -> Result<u32> {
+fn rule_ifindex(name: &str, links: &LinkNumbers) -> Result<u32> {
     if name.is_empty() {
         return Ok(0);
     }
-    if_nametoindex(name).map_err(|e| {
+    links.number(name).map_err(|e| {
         anyhow!(
             "a firewall rule is scoped to interface `{name}`, which does not exist on this \
              host ({e}); refusing the configuration rather than applying the rule to every \
@@ -5102,11 +6225,15 @@ fn program_mac_rules(ebpf: &mut Ebpf, policies: &[PolicyConfig]) -> Result<()> {
 /// Write the `MSS_CLAMP` map: egress ifindex → the largest MSS a departing SYN
 /// may advertise. Only interfaces that configure one get an entry, so a box with
 /// no tunnels pays nothing and the datapath's lookup misses immediately.
-fn program_mss_clamp(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_mss_clamp(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let prepared: Vec<(u32, u16)> = interfaces
         .iter()
         .filter(|i| i.mss != 0)
-        .filter_map(|i| if_nametoindex(&i.name).ok().map(|idx| (idx, i.mss)))
+        .filter_map(|i| links.number(&i.name).ok().map(|idx| (idx, i.mss)))
         .collect();
     // No early return: removing the last entry must empty the map, not skip it.
     let keep: HashSet<u32> = prepared.iter().map(|(idx, _)| *idx).collect();
@@ -5156,6 +6283,49 @@ where
     Ok(())
 }
 
+/// Write on which interfaces tunnel packets are unwrapped, as far as the segments
+/// and the guests of the configuration do not say it. `others` have a hook though
+/// the configuration does not name them.
+fn program_underlays(
+    ebpf: &mut Ebpf,
+    cfg: &RuntimeConfig,
+    guests: &GuestPorts,
+    primary: &[String],
+    others: &HashSet<String>,
+) -> Result<()> {
+    let named = cfg.interfaces.iter().map(|port| &port.name);
+    let names: BTreeSet<&String> = named
+        .chain(cfg.underlay_ifaces.iter().flatten())
+        .chain(primary)
+        .chain(others)
+        .collect();
+    let mut entries = BTreeMap::new();
+    if cfg.underlay_ifaces.is_some() {
+        entries.insert(UNDERLAYS_ARE_LISTED, 1);
+    }
+    for name in names {
+        let Some(mark) = underlay::mark(name, cfg, guests, primary) else {
+            continue;
+        };
+        match if_nametoindex(name) {
+            Ok(index) => entries.insert(index, mark),
+            // It gets its mark with its hook.
+            Err(_) if is_gone(name) => continue,
+            Err(error) => return Err(error),
+        };
+    }
+    let mut map: HashMap<_, u32, u8> = HashMap::try_from(
+        ebpf.map_mut("UNDERLAYS")
+            .ok_or_else(|| anyhow!("UNDERLAYS map missing"))?,
+    )?;
+    drop_unlisted(&mut map, &entries.keys().copied().collect())?;
+    for (index, mark) in entries {
+        (map.insert(index, mark, 0))
+            .with_context(|| format!("writing whether interface {index} is an underlay"))?;
+    }
+    Ok(())
+}
+
 /// Write the port-security maps (B12): which identity each tenant port is bound
 /// to, and which addresses it may send from.
 ///
@@ -5180,10 +6350,37 @@ fn merge_local_destinations(
     local
 }
 
+/// What `PORT_BINDINGS` says about this port, if anything. A guest's port without a
+/// binding has an entry as well, because the entry is what says that a guest is there.
+fn port_binding(port: &ResolvedInterface) -> Option<PortBinding> {
+    let (mac, enforced) =
+        (port.binding.as_ref()).map_or(([0; 6], 0), |own| (own.mac.unwrap_or([0; 6]), own.flags()));
+    let checks = if port.strict_source {
+        PORT_CHECK_STRICT_SOURCE
+    } else {
+        0
+    };
+    if port.binding.is_none() && port.guest == 0 && checks == 0 {
+        return None;
+    }
+    Some(PortBinding::new(mac, enforced | port.guest).with_checks(checks))
+}
+
+/// How loud to say that this port does not exist. The link of a session comes and goes,
+/// and `strict_source` alone does not make it a guest's.
+fn absent_port_level(port: &ResolvedInterface) -> log::Level {
+    if port.binding.is_none() && port.guest == 0 {
+        log::Level::Debug
+    } else {
+        log::Level::Warn
+    }
+}
+
 fn program_port_bindings(
     ebpf: &mut Ebpf,
     interfaces: &[ResolvedInterface],
     es_pins: &[ResolvedEsPin],
+    links: &LinkNumbers,
 ) -> Result<()> {
     // Program known local destinations independently of traffic learning. An
     // idle guest must remain reachable after this agent replaces its maps.
@@ -5194,7 +6391,7 @@ fn program_port_bindings(
             if interface.vni == 0 {
                 return None;
             }
-            let index = if_nametoindex(&interface.name).ok()?;
+            let index = links.number(&interface.name).ok()?;
             Some((LocalMacKey::new(interface.vni, mac), index))
         })
         .collect();
@@ -5205,7 +6402,7 @@ fn program_port_bindings(
     // for it are lost, which is why it is a warning.
     let pins: Vec<(LocalMacKey, u32)> = es_pins
         .iter()
-        .filter_map(|pin| match if_nametoindex(&pin.iface) {
+        .filter_map(|pin| match links.number(&pin.iface) {
             Ok(index) => Some((LocalMacKey::new(pin.vni, pin.mac), index)),
             Err(_) => {
                 warn!(
@@ -5231,26 +6428,53 @@ fn program_port_bindings(
         }
     }
 
-    let bound: Vec<(u32, &PortIdentity)> = interfaces
+    let unbound = PortIdentity {
+        mac: None,
+        v4: Vec::new(),
+        v6: Vec::new(),
+    };
+    let bound: Vec<(u32, PortBinding, &PortIdentity)> = interfaces
         .iter()
         .filter_map(|i| {
-            let identity = i.binding.as_ref()?;
-            match if_nametoindex(&i.name) {
-                Ok(idx) => Some((idx, identity)),
+            let binding = port_binding(i)?;
+            let identity = i.binding.as_ref().unwrap_or(&unbound);
+            match links.number(&i.name) {
+                Ok(idx) => Some((idx, binding, identity)),
                 Err(_) => {
-                    warn!("port binding skipped: no interface named {}", i.name);
+                    let level = absent_port_level(i);
+                    log::log!(level, "port binding skipped: no interface named {}", i.name);
                     None
                 }
             }
         })
         .collect();
 
+    // Numbered before the binding says that a guest is there.
+    let vnis: BTreeMap<u32, u32> = interfaces
+        .iter()
+        .filter(|i| i.guest & PORT_GUEST != 0)
+        .filter_map(|i| Some((links.number(&i.name).ok()?, i.vni)))
+        .collect();
+    let guests = bound
+        .iter()
+        .filter_map(|(index, _, identity)| {
+            Some((
+                *index,
+                Identity {
+                    vni: *vnis.get(index)?,
+                    mac: identity.mac.unwrap_or([0; 6]),
+                },
+            ))
+        })
+        .collect();
+    KernelPortNumbers::open(ebpf)?.sync(&guests)?;
+
     // No early return on an empty set. Unbinding the last port is exactly when
     // the map must be emptied, and returning here left every binding in force.
-    let keep_ports: HashSet<u32> = bound.iter().map(|(idx, _)| *idx).collect();
+    let keep_ports: HashSet<u32> = bound.iter().map(|(idx, ..)| *idx).collect();
     let keep_v4: HashSet<PortAddr4> = bound
         .iter()
-        .flat_map(|(idx, id)| {
+        .flat_map(|(idx, _, id)| {
             id.v4
                 .iter()
                 .map(move |a| PortAddr4::new(*idx, u32::from_ne_bytes(a.octets())))
@@ -5258,7 +6482,7 @@ fn program_port_bindings(
         .collect();
     let keep_v6: HashSet<PortAddr6> = bound
         .iter()
-        .flat_map(|(idx, id)| id.v6.iter().map(move |a| PortAddr6::new(*idx, a.octets())))
+        .flat_map(|(idx, _, id)| id.v6.iter().map(move |a| PortAddr6::new(*idx, a.octets())))
         .collect();
 
     {
@@ -5267,13 +6491,9 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_BINDINGS map missing"))?,
         )?;
         drop_unlisted(&mut bindings, &keep_ports)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, binding, _) in &bound {
             bindings
-                .insert(
-                    ifindex,
-                    PortBinding::new(identity.mac.unwrap_or([0; 6]), identity.flags()),
-                    0,
-                )
+                .insert(ifindex, binding, 0)
                 .with_context(|| format!("binding port {ifindex}"))?;
         }
         // The handle borrows `ebpf` mutably, and the next one cannot be taken until
@@ -5287,7 +6507,7 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_ADDRS_V4 map missing"))?,
         )?;
         drop_unlisted(&mut v4, &keep_v4)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, _, identity) in &bound {
             for addr in &identity.v4 {
                 // Network order, exactly as it sits in the header the data plane
                 // reads: converting on one side only is how a binding silently
@@ -5308,7 +6528,7 @@ fn program_port_bindings(
                 .ok_or_else(|| anyhow!("PORT_ADDRS_V6 map missing"))?,
         )?;
         drop_unlisted(&mut v6, &keep_v6)?;
-        for (ifindex, identity) in &bound {
+        for (ifindex, _, identity) in &bound {
             for addr in &identity.v6 {
                 v6.insert(PortAddr6::new(*ifindex, addr.octets()), 1, 0)
                     .with_context(|| format!("binding {addr} to port {ifindex}"))?;
@@ -5325,11 +6545,15 @@ fn program_port_bindings(
 /// Write the C16 `CGNAT` map: egress ifindex → its deterministic port-block
 /// layout, for every masquerade interface that configures one. No entry means the
 /// plain hash-spread NAPT, so a box that is not a carrier NAT is untouched.
-fn program_cgnat(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_cgnat(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     let prepared: Vec<(u32, CgnatLayout)> = interfaces
         .iter()
         .filter(|i| i.masquerade && i.cgnat.is_enabled())
-        .filter_map(|i| match if_nametoindex(&i.name) {
+        .filter_map(|i| match links.number(&i.name) {
             Ok(ifindex) => Some((ifindex, i.cgnat)),
             Err(_) => {
                 warn!(
@@ -5354,10 +6578,10 @@ fn program_cgnat(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()
     Ok(())
 }
 
-fn program_npt66(ebpf: &mut Ebpf, rules: &[ResolvedNpt66]) -> Result<()> {
+fn program_npt66(ebpf: &mut Ebpf, rules: &[ResolvedNpt66], links: &LinkNumbers) -> Result<()> {
     let prepared: Vec<(u32, Npt66)> = rules
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.interface) {
+        .filter_map(|r| match links.number(&r.interface) {
             Ok(ifindex) => Some((ifindex, r.npt)),
             Err(_) => {
                 warn!(
@@ -5476,7 +6700,7 @@ fn read_ipv4_inventory_ip(interfaces: &[ResolvedInterface]) -> Result<Ipv4Invent
 #[cfg(test)]
 fn read_inventory_output(mut command: std::process::Command) -> Result<Vec<u8>> {
     let _timing = timing::Span::start(timing::Phase::HostObserver);
-    use std::{io::Read, process::Stdio};
+    use std::{io::Read, os::fd::AsRawFd, process::Stdio};
     const LIMIT: usize = 8 * 1024 * 1024;
     let mut child = command
         .stdin(Stdio::null())
@@ -5667,11 +6891,14 @@ fn pool_reply_policy(
 /// The `MAC_ALIAS` entries for `aliases`: one [`AliasSet`] per aliased MAC,
 /// its PEs in configured order. An alias whose egress interface is not present
 /// yet is deferred, like a MAC route's; traffic then goes to the MAC route.
-fn prepare_mac_aliases(aliases: &[ResolvedMacAlias]) -> Vec<(MacFdbKey, AliasSet)> {
+fn prepare_mac_aliases(
+    aliases: &[ResolvedMacAlias],
+    links: &LinkNumbers,
+) -> Vec<(MacFdbKey, AliasSet)> {
     aliases
         .iter()
         .filter_map(|a| {
-            let Ok(ifindex) = if_nametoindex(&a.out_iface) else {
+            let Ok(ifindex) = links.number(&a.out_iface) else {
                 log::debug!(
                     "mac_alias egress {} not present yet; deferring its alias set",
                     a.out_iface
@@ -5717,6 +6944,7 @@ fn program_overlay(
     neighbors: &[ResolvedNeighbor],
     nd_neighbors: &[ResolvedNd6],
     flood_vteps: &[ResolvedFloodVtep],
+    links: &LinkNumbers,
 ) -> Result<()> {
     {
         let mut cfg_map: Array<_, OverlayConfig> = Array::try_from(
@@ -5758,7 +6986,7 @@ fn program_overlay(
     // a set whole, so the data plane sees the old set or the new one, and a
     // miss falls back to the MAC_FDB entry. Dropped even when nothing else is
     // left to program, so the last alias of a reconfigure does not linger.
-    let prepared_alias = prepare_mac_aliases(mac_aliases);
+    let prepared_alias = prepare_mac_aliases(mac_aliases, links);
     {
         let mut alias_map: HashMap<_, MacFdbKey, AliasSet> = HashMap::try_from(
             ebpf.map_mut("MAC_ALIAS")
@@ -5786,7 +7014,7 @@ fn program_overlay(
     // overlay traffic after remove_stale already ran.
     let prepared: Vec<(Key<TunnelKey>, TunnelEndpoint)> = tunnels
         .iter()
-        .filter_map(|t| match if_nametoindex(&t.out_iface) {
+        .filter_map(|t| match links.number(&t.out_iface) {
             Ok(ifindex) => {
                 let (_, addr) = t.inner_dst.lpm_key();
                 let key = Key::new(
@@ -5812,7 +7040,7 @@ fn program_overlay(
     // exact-match MAC-FDB key `(vni, inner dst MAC)` → endpoint.
     let prepared_mac: Vec<(MacFdbKey, TunnelEndpoint)> = mac_routes
         .iter()
-        .filter_map(|m| match if_nametoindex(&m.out_iface) {
+        .filter_map(|m| match links.number(&m.out_iface) {
             Ok(ifindex) => Some((
                 MacFdbKey::new(m.vni, m.mac),
                 TunnelEndpoint::new(ifindex, m.remote_vtep_ip, m.outer_dst_mac),
@@ -5833,7 +7061,7 @@ fn program_overlay(
     // the routed VNI travels in the value.
     let prepared_irb: Vec<(Key<TunnelKey>, IrbEndpoint)> = irb_routes
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.out_iface) {
+        .filter_map(|r| match links.number(&r.out_iface) {
             Ok(ifindex) => {
                 let (_, addr) = r.inner_dst.lpm_key();
                 let key = Key::new(
@@ -5870,7 +7098,7 @@ fn program_overlay(
     // scope here.
     let mut flood_groups: Vec<(u32, Vec<TunnelEndpoint>)> = Vec::new();
     for fv in flood_vteps {
-        let ifindex = match if_nametoindex(&fv.out_iface) {
+        let ifindex = match links.number(&fv.out_iface) {
             Ok(i) => i,
             Err(_) => {
                 log::debug!(
@@ -6009,34 +7237,24 @@ fn program_overlay(
             .ok_or_else(|| anyhow!("TX_PORTS map missing"))?,
     )?;
     for (_, endpoint) in &prepared {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     for (_, endpoint) in &prepared_mac {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device (mac route)")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     for (_, set) in &prepared_alias {
         for endpoint in &set.eps[..set.count as usize] {
-            tx_ports
-                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-                .context("registering overlay redirect device (mac alias)")?;
+            register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
         }
     }
     for (_, endpoint) in &prepared_irb {
-        tx_ports
-            .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-            .context("registering overlay redirect device (irb route)")?;
+        register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
     }
     // B2: the TC `velstra_bum` classifier `clone_redirect`s each BUM copy onto a
     // flood VTEP's underlay ifindex, so those ifindexes must be in the devmap too.
     for (_, eps) in &flood_groups {
         for endpoint in eps {
-            tx_ports
-                .insert(endpoint.out_ifindex, endpoint.out_ifindex, None, 0)
-                .context("registering overlay redirect device (flood vtep)")?;
+            register_redirect(&mut tx_ports, endpoint.out_ifindex)?;
         }
     }
 
@@ -6061,6 +7279,7 @@ fn program_overlay(
 /// the `TX_PORTS` devmap so the datapath can redirect encapsulated frames. The
 /// SRv6 analogue of the [`program_overlay`] unicast path; SRv6 and VXLAN are
 /// mutually exclusive per host, so exactly one of the two configs is enabled.
+#[allow(clippy::too_many_arguments)]
 fn program_srv6(
     ebpf: &mut Ebpf,
     srv6: Option<&ResolvedSrv6>,
@@ -6069,6 +7288,7 @@ fn program_srv6(
     local_sids: &[ResolvedSrv6LocalSid],
     floods: &[ResolvedSrv6Flood],
     irb_routes: &[ResolvedSrv6IrbRoute],
+    links: &LinkNumbers,
 ) -> Result<()> {
     {
         let mut cfg_map: Array<_, Srv6Config> = Array::try_from(
@@ -6128,7 +7348,7 @@ fn program_srv6(
     // the whole reconfigure — consistent with program_overlay/program_routes.
     let prepared: Vec<(MacFdbKey, Srv6Endpoint)> = routes
         .iter()
-        .filter_map(|r| match if_nametoindex(&r.out_iface) {
+        .filter_map(|r| match links.number(&r.out_iface) {
             Ok(ifindex) => Some((
                 MacFdbKey::new(r.vni, r.mac),
                 Srv6Endpoint::new(ifindex, r.remote_sid, r.outer_dst_mac),
@@ -6162,7 +7382,7 @@ fn program_srv6(
     // later is picked up on the next reconcile rather than aborting this one.
     let mut flood_groups: Vec<(u32, Vec<Srv6Endpoint>)> = Vec::new();
     for f in floods {
-        let ifindex = match if_nametoindex(&f.out_iface) {
+        let ifindex = match links.number(&f.out_iface) {
             Ok(i) => i,
             Err(_) => {
                 log::debug!(
@@ -6201,7 +7421,7 @@ fn program_srv6(
     let prepared_irb: Vec<(Key<TunnelKey>, Srv6IrbEndpoint)> = irb_routes
         .iter()
         .filter_map(|r| {
-            let ifindex = match if_nametoindex(&r.out_iface) {
+            let ifindex = match links.number(&r.out_iface) {
                 Ok(i) => i,
                 Err(_) => {
                     log::debug!(
@@ -6257,9 +7477,7 @@ fn program_srv6(
         )
         .chain(prepared_irb.iter().map(|(_, e)| e.out_ifindex))
     {
-        tx_ports
-            .insert(ifindex, ifindex, None, 0)
-            .context("registering SRv6 redirect device")?;
+        register_redirect(&mut tx_ports, ifindex)?;
     }
 
     Ok(())
@@ -6282,6 +7500,7 @@ fn program_routes(
     ebpf: &mut Ebpf,
     routes: &[ResolvedRoute],
     egress_hooked: &[String],
+    links: &LinkNumbers,
 ) -> Result<()> {
     if routes.is_empty() {
         return Ok(());
@@ -6296,7 +7515,7 @@ fn program_routes(
     // reconcile re-runs once the interface appears.
     let prepared: Vec<PreparedRoute> = routes
         .iter()
-        .filter_map(|r| match prepare_route(r, egress_hooked) {
+        .filter_map(|r| match prepare_route(r, egress_hooked, links) {
             Ok(p) => Some(p),
             Err(e) => {
                 log::debug!(
@@ -6351,9 +7570,7 @@ fn program_routes(
     for route in prepared.iter().filter(|r| !r.entry.left_to_kernel()) {
         // Index the devmap by ifindex so the data plane can redirect with the
         // ifindex it already has from the route entry.
-        tx_ports
-            .insert(route.entry.out_ifindex, route.entry.out_ifindex, None, 0)
-            .context("registering redirect device")?;
+        register_redirect(&mut tx_ports, route.entry.out_ifindex)?;
     }
 
     Ok(())
@@ -6378,8 +7595,12 @@ fn route_flags(route: &ResolvedRoute, egress_hooked: &[String]) -> u16 {
 
 /// Resolve a [`ResolvedRoute`]'s egress interface to an ifindex (and, if needed,
 /// its MAC) and build the kernel [`RouteEntry`].
-fn prepare_route(route: &ResolvedRoute, egress_hooked: &[String]) -> Result<PreparedRoute> {
-    let ifindex = if_nametoindex(&route.out_iface)?;
+fn prepare_route(
+    route: &ResolvedRoute,
+    egress_hooked: &[String],
+    links: &LinkNumbers,
+) -> Result<PreparedRoute> {
+    let ifindex = links.number(&route.out_iface)?;
     let src_mac = match route.src_mac {
         Some(mac) => mac,
         None => read_iface_mac(&route.out_iface)?,
@@ -6433,56 +7654,6 @@ fn synchronize_packet_readers() -> Result<()> {
     }
 }
 
-/// Query the kernel directly so an unavailable observation cannot be mistaken
-/// for a removed interface. Some libc `if_nametoindex` implementations replace
-/// socket creation failures (including EMFILE) with ENOENT.
-fn if_nametoindex(iface: &str) -> Result<u32> {
-    if iface.is_empty() || iface.len() >= libc::IFNAMSIZ || iface.as_bytes().contains(&0) {
-        bail!("invalid interface name {iface:?}");
-    }
-    let socket = loop {
-        // SAFETY: socket has no pointer arguments; a successful descriptor is
-        // owned below and closed on every return path.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if fd >= 0 {
-            // SAFETY: fd is a newly created, exclusively owned descriptor.
-            break unsafe { OwnedFd::from_raw_fd(fd) };
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error).context("opening interface lookup socket");
-        }
-    };
-    // SAFETY: an all-zero ifreq is valid; its name is filled and terminated
-    // below before the kernel receives it.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (destination, source) in request.ifr_name.iter_mut().zip(iface.bytes()) {
-        *destination = source as libc::c_char;
-    }
-    loop {
-        // SAFETY: request is a valid writable ifreq and socket stays open.
-        let result = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFINDEX, &mut request) };
-        if result == 0 {
-            // SAFETY: SIOCGIFINDEX initialized this union member on success.
-            return Ok(unsafe { request.ifr_ifru.ifru_ifindex } as u32);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        let context = if interface_missing(&error) {
-            format!("interface {iface:?} not found")
-        } else {
-            format!("looking up interface {iface:?}")
-        };
-        return Err(error).context(context);
-    }
-}
-
-fn interface_missing(error: &std::io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO))
-}
-
 /// Read an interface's MAC address from `/sys/class/net/<iface>/address`.
 fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
     let path = format!("/sys/class/net/{iface}/address");
@@ -6490,11 +7661,31 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
     parse_mac(text.trim()).map_err(|e| anyhow!("MAC of {iface}: {e}"))
 }
 
+/// Whether a policy states what may enter the guest behind its interfaces.
+fn restricts_guest_inbound(policy: &GlobalConfig) -> bool {
+    policy.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+        || policy.has_flag(ConfigFlags::EGRESS_DROP_ICMP)
+}
+
+/// The interfaces that belong to a tenant or have a guest behind them.
+fn guest_interfaces(cfg: &RuntimeConfig) -> BTreeSet<String> {
+    (cfg.interfaces.iter())
+        .filter(|port| port.vni != 0 || port.guest & PORT_GUEST != 0)
+        .map(|port| port.name.clone())
+        .collect()
+}
+
+/// The interfaces the XDP hook belongs on.
+fn configured_interfaces(cfg: &RuntimeConfig, primary: &[String]) -> BTreeSet<String> {
+    let named = cfg.interfaces.iter().map(|interface| &interface.name);
+    named.chain(primary).cloned().collect()
+}
+
 /// The interfaces the TC **egress** hook has to be attached to.
 ///
 /// The XDP ingress hook is attached to every configured interface; this one is
 /// attached only where something needs it, because it is a second verdict stage
-/// in the path of traffic nobody asked us to filter. Five things need it:
+/// in the path of traffic nobody asked us to filter. Six things need it:
 ///
 /// * `--egress`, the opt-in egress firewall, over the `--iface` set;
 /// * an interface that **masquerades** (the SNAT happens here) or **clamps MSS**
@@ -6502,9 +7693,11 @@ fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
 /// * a policy carrying a rule scoped to the way **out** — otherwise the rule
 ///   loads, matches nothing and says nothing, and the operator who wrote
 ///   `direction out` gets silence;
-/// * a policy with **egress default drop**. On a guest tap this hook sees
-///   packets entering the guest, so omitting it makes a cloud security group
-///   look active while every inbound packet passes;
+/// * a policy with **egress default drop** or **egress ICMP drop**. On a guest
+///   tap this hook sees packets entering the guest, so omitting it makes a cloud
+///   security group look active while every inbound packet passes;
+/// * a **guest's port** whose policy can refuse anything else: a rule without a
+///   direction and a blocklist hold for what the guest receives as well;
 /// * a **stateful** policy that does not pass by default. The ingress hook
 ///   records a flow when it admits one, so a reply to something that *arrived*
 ///   is covered — but a connection the box itself starts never crosses that hook
@@ -6548,7 +7741,8 @@ fn egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Ve
         let drops_egress = cfg
             .policies
             .iter()
-            .any(|p| p.id == i.policy && p.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP));
+            .any(|p| p.id == i.policy && restricts_guest_inbound(&p.global))
+            || i.guest & PORT_POLICED != 0;
         if out_scoped.contains(&i.policy) || needs_reply_state.contains(&i.policy) || drops_egress {
             push(&i.name, &mut out);
         }
@@ -6572,12 +7766,14 @@ fn egress_interfaces(cfg: &RuntimeConfig, ifaces: &[String], egress: bool) -> Ve
 /// `VELSTRA_PROGS` slots of the XDP stages loaded after the gate and the
 /// datapath (slots 0, 1 and 6 are `velstra_forward`, `velstra_main` and
 /// `velstra_guest_delivery`).
-const XDP_TAIL_PROGRAMS: [(u32, &str); 5] = [
+const XDP_TAIL_PROGRAMS: [(u32, &str); 7] = [
     (2, "velstra_v6"),
     (3, "velstra_local"),
     (4, "velstra_v6_state"),
     (5, "velstra_icmp_nat"),
     (7, "velstra_related"),
+    (8, "velstra_guest_v6"),
+    (9, "velstra_guest_v6_state"),
 ];
 
 /// `V4_STATE_PROGS` slots: the IPv4 state-admission continuation and its
@@ -6601,7 +7797,9 @@ const EGRESS_TAIL_PROGRAMS: [(u32, &str); 9] = [
 ];
 
 /// The XDP entry points `verify-ebpf` verifies.
-const VERIFIED_XDP: [&str; 11] = [
+const VERIFIED_XDP: [&str; 15] = [
+    velstra_common::CLOSED_PROGRAM,
+    closed::RECOVERY_PROGRAM,
     "velstra",
     "velstra_main",
     "velstra_v4_state",
@@ -6613,10 +7811,14 @@ const VERIFIED_XDP: [&str; 11] = [
     "velstra_v6_state",
     "velstra_icmp_nat",
     "velstra_related",
+    "velstra_guest_v6",
+    "velstra_guest_v6_state",
 ];
 
 /// The TC entry points `verify-ebpf` verifies.
-const VERIFIED_TC: [&str; 19] = [
+const VERIFIED_TC: [&str; 21] = [
+    closed::TC_PROGRAM,
+    crate::hook_order::PROGRAM,
     "velstra_egress",
     "velstra_egress_v4",
     "velstra_egress_v6",
@@ -6651,6 +7853,44 @@ fn startup_programs(egress: bool) -> Vec<&'static str> {
         names.push("velstra_egress");
     }
     names
+}
+
+/// The configured interfaces that a previous agent left a hook on and whose maps
+/// are complete. One that has appeared since they were written has to wait.
+fn inherited_interfaces(
+    ebpf: &Ebpf,
+    cfg: &RuntimeConfig,
+    persist: &crate::persist::Persist,
+) -> Result<Vec<String>> {
+    let pinned: HashSet<String> = (persist.link_pins()?.into_iter())
+        .filter(|(role, ..)| matches!(role, crate::persist::LinkRole::Xdp(_)))
+        .map(|(_, iface, _)| iface)
+        .collect();
+    let policies: HashMap<_, u32, PolicyId> = HashMap::try_from(
+        ebpf.map("IFACE_POLICY")
+            .ok_or_else(|| anyhow!("IFACE_POLICY map missing"))?,
+    )?;
+    let complete = |name: &str, policy: PolicyId| {
+        if_nametoindex(name).is_ok_and(|index| policies.get(&index, 0).ok() == Some(policy))
+    };
+    Ok((cfg.interfaces.iter())
+        .filter(|i| pinned.contains(&i.name) && complete(&i.name, i.policy))
+        .map(|i| i.name.clone())
+        .collect())
+}
+
+/// Which policy each interface has. Connection state is only valid under it.
+fn interface_policies(cfg: &RuntimeConfig) -> Vec<(String, PolicyId)> {
+    (cfg.interfaces.iter())
+        .map(|i| (i.name.clone(), i.policy))
+        .collect()
+}
+
+/// Whether an interface with this policy is only filtered with the egress hook.
+fn policy_needs_egress(policy: &PolicyConfig) -> bool {
+    policy.global.has_flag(ConfigFlags::STATEFUL)
+        || policy.global.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+        || (policy.port_rules.iter()).any(|rule| rule.scope & PORT_RULE_OUT_ONLY != 0)
 }
 
 /// The interfaces start-up attaches the egress hook to: those
@@ -6724,14 +7964,9 @@ fn preload_programs(ebpf: &mut Ebpf, names: &[&'static str]) -> Result<()> {
     Ok(())
 }
 
-/// Load the `velstra_egress` TC classifier and attach it at **egress** on each
-/// interface. Requires a `clsact` qdisc, which we create first (ignoring the
-/// "already exists" case so a restart is idempotent).
-fn attach_egress(
-    ebpf: &mut Ebpf,
-    ifaces: &[String],
-    persist: Option<&crate::persist::Persist>,
-) -> Result<BTreeMap<String, InterfaceLink<SchedClassifierLink>>> {
+/// Load the TC egress classifier, and the programs it calls into their array.
+/// Without those it drops every packet, so that a loaded one is not enough.
+fn load_egress(ebpf: &mut Ebpf) -> Result<()> {
     for (slot, name) in EGRESS_TAIL_PROGRAMS {
         let fd = {
             let program: &mut SchedClassifier = ebpf
@@ -6758,70 +7993,121 @@ fn attach_egress(
         Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
         Err(e) => return Err(e).context("loading TC egress program into the kernel"),
     }
-    let mut links = BTreeMap::new();
-    for iface in ifaces {
-        let ifindex = if_nametoindex(iface)?;
-        // Idempotent: a pre-existing clsact qdisc is fine.
-        let _ = qdisc_add_clsact(iface);
-        let link = attach_egress_one(program, iface, ifindex, persist)?;
-        links.insert(iface.clone(), link);
-        log::info!("attached egress firewall to {iface}");
-    }
-    // On a partial failure, the links collected so far drop and detach too.
-    Ok(links)
+    Ok(())
 }
 
-/// One egress hook: adopt the previous agent's pinned one when persisting,
-/// else attach (and pin when persisting). A TCX interface takes several
-/// programs, so a pin that is not adopted must be removed before attaching —
-/// two egress firewalls in a row would enforce the old policy and the new one.
-fn attach_egress_one(
+/// Load the `velstra_egress` TC classifier and attach it at **egress** on each
+/// interface. Requires a `clsact` qdisc, which we create first (ignoring the
+/// "already exists" case so a restart is idempotent). Returns the interfaces
+/// that did not get one.
+fn attach_egress(
+    ebpf: &mut Ebpf,
+    ifaces: &[String],
+    persist: Option<&crate::persist::Persist>,
+    closed: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+    attached: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
+) -> Result<Vec<(String, anyhow::Error)>> {
+    load_egress(ebpf)?;
+    let program: &mut SchedClassifier = ebpf
+        .program_mut("velstra_egress")
+        .ok_or_else(|| anyhow!("eBPF object has no `velstra_egress` program"))?
+        .try_into()?;
+    let mut failed = Vec::new();
+    for iface in ifaces {
+        let role = crate::persist::LinkRole::Egress;
+        let held = closed.remove(iface);
+        let link = attach_tc(program, iface, role, persist, held, |program| {
+            let id = program
+                .attach(iface, TcAttachType::Egress)
+                .with_context(|| format!("attaching TC egress program to {iface}"))?;
+            program.take_link(id).context("owning TC egress attachment")
+        });
+        match link {
+            Ok(link) => {
+                attached.insert(iface.clone(), link);
+                log::info!("attached egress firewall to {iface}");
+            }
+            Err(error) => failed.push((iface.clone(), error)),
+        }
+    }
+    Ok(failed)
+}
+
+/// One TC hook: switch over the one `held`, adopt the previous agent's pinned
+/// one when persisting, else `attach` it (and pin it when persisting). A TCX
+/// interface takes several programs, so one that could not be switched over is
+/// removed, but only when the new one is in place.
+fn attach_tc(
     program: &mut SchedClassifier,
     iface: &str,
-    ifindex: u32,
+    role: crate::persist::LinkRole,
     persist: Option<&crate::persist::Persist>,
+    held: Option<InterfaceLink<SchedClassifierLink>>,
+    attach: impl Fn(&mut SchedClassifier) -> Result<SchedClassifierLink>,
 ) -> Result<InterfaceLink<SchedClassifierLink>> {
-    let attach = |program: &mut SchedClassifier| -> Result<SchedClassifierLink> {
-        let id = program
-            .attach(iface, TcAttachType::Egress)
-            .with_context(|| format!("attaching TC egress program to {iface}"))?;
-        program.take_link(id).context("owning TC egress attachment")
-    };
+    let ifindex = if_nametoindex(iface)?;
+    // Idempotent: a pre-existing clsact qdisc is fine.
+    let _ = qdisc_add_clsact(iface);
+    if let Some(held) = held.filter(|held| held.is_current(iface)) {
+        let (link, id, pin) = held.into_parts();
+        let switched = program
+            .attach_to_link(link)
+            .and_then(|id| program.take_link(id));
+        match switched {
+            Ok(link) => return InterfaceLink::new(iface, ifindex, link, id, pin),
+            Err(error) => warn!("{iface}: switching the {role:?} hook over failed: {error}"),
+        }
+    }
     let Some(persist) = persist else {
-        return InterfaceLink::new(iface, ifindex, attach(program)?);
+        let link = attach(program)?;
+        let id = tc_link_id(&link);
+        return InterfaceLink::new(iface, ifindex, link, id, None);
     };
-    let path = persist.link_path(crate::persist::LinkRole::Egress, iface);
+    let path = persist.link_path(role, iface);
     if path.exists() {
-        match swap_pinned::<SchedClassifierLink>(&path, |link| {
+        match swap_pinned::<SchedClassifierLink>(&path, ifindex, |link, _| {
             let id = program.attach_to_link(link)?;
             Ok(program.take_link(id)?)
         }) {
             Ok((link, link_id)) => {
-                log::info!("adopted the pinned egress firewall on {iface}");
-                let pin = LinkPin { path, link_id };
-                return InterfaceLink::with_pin(iface, ifindex, link, Some(pin));
+                log::info!("adopted the pinned {role:?} hook on {iface}");
+                let settled = persist.settled();
+                let pin = LinkPin {
+                    path,
+                    link_id,
+                    settled,
+                };
+                return InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin));
             }
             Err(error) => {
                 warn!(
                     "{iface}: not adopting {}: {error:#}; attaching afresh",
                     path.display()
                 );
-                crate::persist::remove_pin(&path)?;
+                persist.follow_devices()?;
             }
         }
     }
     let link = attach(program)?;
-    if <&aya::programs::links::FdLink>::try_from(&link).is_err() {
-        warn!("{iface}: the egress hook is a netlink tc filter (no TCX); it cannot be pinned");
-        return InterfaceLink::new(iface, ifindex, link);
+    if tc_link_id(&link).is_none() {
+        warn!("{iface}: the {role:?} hook is a netlink tc filter (no TCX); it cannot be pinned");
+        return InterfaceLink::new(iface, ifindex, link, None, None);
     }
-    match pin_link::<SchedClassifierLink>(link, &path) {
-        Ok((link, pin)) => InterfaceLink::with_pin(iface, ifindex, link, Some(pin)),
+    match pin_link::<SchedClassifierLink>(link, &path, persist) {
+        Ok((link, pin)) => InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin)),
         Err(error) => {
-            warn!("{iface}: {error:#}; this egress hook will not survive the agent");
-            InterfaceLink::new(iface, ifindex, attach(program)?)
+            warn!("{iface}: {error:#}; this {role:?} hook will not survive the agent");
+            let link = attach(program)?;
+            let id = tc_link_id(&link);
+            InterfaceLink::new(iface, ifindex, link, id, None)
         }
     }
+}
+
+/// The kernel ID of a TCX attachment; a netlink filter has none.
+fn tc_link_id(link: &SchedClassifierLink) -> Option<u32> {
+    let link = <&aya::programs::links::FdLink>::try_from(link).ok()?;
+    Some(link.info().ok()?.id())
 }
 
 /// Load the B2 `velstra_bum` TC classifier and attach it at **ingress** on each
@@ -6835,6 +8121,7 @@ fn attach_egress_one(
 fn attach_bum_ingress(
     ebpf: &mut Ebpf,
     ifaces: &[String],
+    persist: Option<&crate::persist::Persist>,
 ) -> Result<BTreeMap<String, InterfaceLink<SchedClassifierLink>>> {
     let program: &mut SchedClassifier = ebpf
         .program_mut("velstra_bum")
@@ -6856,60 +8143,122 @@ fn attach_bum_ingress(
     }
     let mut links = BTreeMap::new();
     for iface in ifaces {
-        let ifindex = if_nametoindex(iface)?;
-        // Idempotent: a pre-existing clsact qdisc is fine.
-        let _ = qdisc_add_clsact(iface);
-        let id = program
-            .attach(iface, TcAttachType::Ingress)
-            .with_context(|| format!("attaching TC BUM-replication program to {iface}"))?;
-        let link = program.take_link(id).context("owning TC BUM attachment")?;
-        links.insert(iface.clone(), InterfaceLink::new(iface, ifindex, link)?);
+        let role = crate::persist::LinkRole::Bum;
+        let link = attach_tc(program, iface, role, persist, None, |program| {
+            let id = program
+                .attach(iface, TcAttachType::Ingress)
+                .with_context(|| format!("attaching TC BUM-replication program to {iface}"))?;
+            program.take_link(id).context("owning TC BUM attachment")
+        })?;
+        links.insert(iface.clone(), link);
         log::info!("attached BUM head-end replication (ingress) to {iface}");
     }
     Ok(links)
 }
 
-/// Attach `program` to `iface`: adopt the previous agent's pinned attachment
-/// when persisting, else walk the candidate modes for `mode` until one
-/// succeeds (and pin the result when persisting).
-fn attach_with_fallback(
+/// Attach `program` to `iface`: switch over the attachment `held`, adopt the
+/// previous agent's pinned one when persisting, else walk `modes` until one
+/// succeeds (and pin the result when persisting). What is on `iface` in none of
+/// `modes` has to be off already, see [`crate::hook_order::has_other_mode`]. A
+/// program that opens the port comes with `numbers`: the port has its number
+/// before a packet can meet it. A closed port has none.
+pub(crate) fn attach_with_fallback(
     program: &mut Xdp,
     iface: &str,
-    mode: AttachMode,
+    modes: &[XdpMode],
     persist: Option<&crate::persist::Persist>,
+    held: Option<(XdpMode, InterfaceLink<XdpLink>)>,
+    mut numbers: Option<&mut KernelPortNumbers>,
 ) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
     let ifindex = if_nametoindex(iface)?;
+    if let Some((chosen, held)) = held.filter(|(_, held)| held.is_current(iface)) {
+        let (link, id, pin) = held.into_parts();
+        attaching(&mut numbers, ifindex, id);
+        let switched = program
+            .attach_to_link(link)
+            .and_then(|id| program.take_link(id));
+        match switched {
+            Ok(link) => {
+                attached(&mut numbers, ifindex, id);
+                return Ok((chosen, InterfaceLink::new(iface, ifindex, link, id, pin)?));
+            }
+            Err(error) => warn!("{iface}: switching the XDP attachment over failed: {error}"),
+        }
+    }
     let Some(persist) = persist else {
-        let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
-        return Ok((chosen, InterfaceLink::new(iface, ifindex, link)?));
+        attaching(&mut numbers, ifindex, None);
+        return attach_unpinned(program, iface, ifindex, modes);
     };
-    if let Some(adopted) = adopt_xdp(program, iface, ifindex, mode, persist)? {
+    if let Some(adopted) = adopt_xdp(
+        program,
+        iface,
+        ifindex,
+        modes,
+        persist,
+        numbers.as_deref_mut(),
+    )? {
         return Ok(adopted);
     }
-    let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
+    attaching(&mut numbers, ifindex, None);
+    let (chosen, link) = attach_xdp_fresh(program, iface, modes)?;
     let path = persist.link_path(crate::persist::LinkRole::Xdp(xdp_mode_name(chosen)), iface);
-    match pin_link::<XdpLink>(link, &path) {
-        Ok((link, pin)) => Ok((
-            chosen,
-            InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
-        )),
+    match pin_link::<XdpLink>(link, &path, persist) {
+        Ok((link, pin)) => {
+            attached(&mut numbers, ifindex, Some(pin.link_id));
+            Ok((
+                chosen,
+                InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin))?,
+            ))
+        }
         Err(error) => {
             // The failed pin released the attachment; take one that at least
             // lives as long as this agent.
             warn!("{iface}: {error:#}; this XDP attachment will not survive the agent");
-            let (chosen, link) = attach_xdp_fresh(program, iface, mode)?;
-            Ok((chosen, InterfaceLink::new(iface, ifindex, link)?))
+            attach_unpinned(program, iface, ifindex, modes)
         }
     }
+}
+
+/// See [`KernelPortNumbers::attaching`].
+fn attaching(numbers: &mut Option<&mut KernelPortNumbers>, ifindex: u32, link: Option<u32>) {
+    if let Some(numbers) = numbers {
+        numbers.attaching(ifindex, link);
+    }
+}
+
+/// See [`KernelPortNumbers::attached`].
+fn attached(numbers: &mut Option<&mut KernelPortNumbers>, ifindex: u32, link: Option<u32>) {
+    if let (Some(numbers), Some(link)) = (numbers, link) {
+        numbers.attached(ifindex, link);
+    }
+}
+
+fn attach_unpinned(
+    program: &mut Xdp,
+    iface: &str,
+    ifindex: u32,
+    modes: &[XdpMode],
+) -> Result<(XdpMode, InterfaceLink<XdpLink>)> {
+    let (chosen, link) = attach_xdp_fresh(program, iface, modes)?;
+    Ok((chosen, own_link(iface, ifindex, link)?))
+}
+
+/// One that ends with this process.
+fn own_link(iface: &str, ifindex: u32, link: XdpLink) -> Result<InterfaceLink<XdpLink>> {
+    use aya::programs::links::FdLink;
+    let link = FdLink::try_from(link).context("the XDP attachment is not a bpf_link")?;
+    let id = link.info().context("reading the new link")?.id();
+    let link = XdpLink::try_from(link).context("re-typing the new link")?;
+    InterfaceLink::new(iface, ifindex, link, Some(id), None)
 }
 
 fn attach_xdp_fresh(
     program: &mut Xdp,
     iface: &str,
-    mode: AttachMode,
+    modes: &[XdpMode],
 ) -> Result<(XdpMode, XdpLink)> {
     let mut last_err = None;
-    for candidate in mode.candidates() {
+    for candidate in modes {
         match program.attach(iface, *candidate) {
             Ok(id) => {
                 let link = program.take_link(id).context("owning XDP attachment")?;
@@ -6927,46 +8276,109 @@ fn attach_xdp_fresh(
     })
 }
 
+/// Attach `program` to the card `iface`, natively or not at all: take over the
+/// attachment of the previous agent if there is one.
+pub(crate) fn attach_to_card(
+    program: &mut Xdp,
+    iface: &str,
+    persist: Option<&crate::persist::Persist>,
+) -> Result<InterfaceLink<XdpLink>> {
+    let ifindex = if_nametoindex(iface)?;
+    let path = persist.map(|persist| {
+        let role = crate::persist::LinkRole::Card;
+        (persist, persist.link_path(role, iface))
+    });
+    if let Some((persist, path)) = &path
+        && path.exists()
+    {
+        match swap_pinned::<XdpLink>(path, ifindex, |link, _| {
+            let id = program.attach_to_link(link)?;
+            Ok(program.take_link(id)?)
+        }) {
+            Ok((link, link_id)) => {
+                let pin = LinkPin {
+                    path: path.clone(),
+                    link_id,
+                    settled: persist.settled(),
+                };
+                return InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin));
+            }
+            Err(error) => {
+                warn!("{iface}: not taking over {}: {error:#}", path.display());
+                crate::persist::detach_pinned(path, ifindex)?;
+            }
+        }
+    }
+    let mut attach = || -> Result<XdpLink> {
+        let id = program.attach(iface, XdpMode::Driver)?;
+        Ok(program.take_link(id)?)
+    };
+    if let Some((persist, path)) = &path {
+        match pin_link::<XdpLink>(attach()?, path, persist) {
+            Ok((link, pin)) => {
+                return InterfaceLink::new(iface, ifindex, link, Some(pin.link_id), Some(pin));
+            }
+            Err(error) => warn!("{iface}: {error:#}; its program will not survive the agent"),
+        }
+    }
+    own_link(iface, ifindex, attach()?)
+}
+
 /// Swap `program` into the previous agent's pinned XDP attachment on `iface`
-/// (one atomic `bpf_link_update`: the interface is never unfiltered). A pin
-/// that cannot be adopted — another mode, a link whose interface was
-/// recreated — is removed so the fresh attach is not refused.
+/// (one atomic `bpf_link_update`: the interface is never unfiltered). It keeps
+/// its mode, which is one of `modes`. A pin that cannot be adopted stays: the old
+/// policy is better than none.
 fn adopt_xdp(
     program: &mut Xdp,
     iface: &str,
     ifindex: u32,
-    mode: AttachMode,
+    modes: &[XdpMode],
     persist: &crate::persist::Persist,
+    mut numbers: Option<&mut KernelPortNumbers>,
 ) -> Result<Option<(XdpMode, InterfaceLink<XdpLink>)>> {
     for (name, path) in persist.xdp_pins(iface)? {
         let chosen = xdp_mode_of(name);
-        if mode.candidates().contains(&chosen) {
-            match swap_pinned::<XdpLink>(&path, |link| {
-                let id = program.attach_to_link(link)?;
-                Ok(program.take_link(id)?)
-            }) {
-                Ok((link, link_id)) => {
-                    log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
-                    let pin = LinkPin { path, link_id };
-                    return Ok(Some((
-                        chosen,
-                        InterfaceLink::with_pin(iface, ifindex, link, Some(pin))?,
-                    )));
-                }
-                Err(error) => warn!(
+        match swap_pinned::<XdpLink>(&path, ifindex, |link, link_id| {
+            anyhow::ensure!(modes.contains(&chosen), "no {chosen:?} mode here");
+            // This program runs on the interface from here on.
+            attaching(&mut numbers, ifindex, Some(link_id));
+            let id = program.attach_to_link(link)?;
+            Ok(program.take_link(id)?)
+        }) {
+            Ok((link, link_id)) => {
+                log::info!("adopted the pinned XDP attachment on {iface} ({chosen:?})");
+                attached(&mut numbers, ifindex, Some(link_id));
+                let settled = persist.settled();
+                let pin = LinkPin {
+                    path,
+                    link_id,
+                    settled,
+                };
+                return Ok(Some((
+                    chosen,
+                    InterfaceLink::new(iface, ifindex, link, Some(link_id), Some(pin))?,
+                )));
+            }
+            Err(error) => {
+                warn!(
                     "{iface}: not adopting {}: {error:#}; attaching afresh",
                     path.display()
-                ),
+                );
+                persist.follow_devices()?;
             }
         }
-        crate::persist::remove_pin(&path)?;
     }
     Ok(None)
 }
 
 /// Open the pinned link at `path` and hand it to `update`, which swaps the new
-/// program in. Returns the updated link and its kernel id.
-fn swap_pinned<L>(path: &std::path::Path, update: impl FnOnce(L) -> Result<L>) -> Result<(L, u32)>
+/// program in, and its kernel id. Returns the updated link and that id. A pin is
+/// named after an interface, but its link follows the device it was attached to.
+fn swap_pinned<L>(
+    path: &std::path::Path,
+    ifindex: u32,
+    update: impl FnOnce(L, u32) -> Result<L>,
+) -> Result<(L, u32)>
 where
     L: TryFrom<aya::programs::links::FdLink, Error = aya::programs::links::LinkError>,
 {
@@ -6974,13 +8386,22 @@ where
         aya::programs::links::PinnedLink::from_pin(path).context("opening the pin")?,
     );
     let link_id = link.info().context("reading the pinned link")?.id();
+    let device = crate::persist::link_facts(link_id)?.ifindex;
+    anyhow::ensure!(
+        device == ifindex,
+        "it is on interface {device}, not on {ifindex}"
+    );
     let typed = L::try_from(link).context("the pin is not this kind of attachment")?;
-    Ok((update(typed).context("bpf_link_update")?, link_id))
+    Ok((update(typed, link_id).context("bpf_link_update")?, link_id))
 }
 
 /// Pin a freshly attached `link` at `path`. Consumes it: on failure the
 /// attachment is gone and the caller must attach again.
-fn pin_link<L>(link: L, path: &std::path::Path) -> Result<(L, LinkPin)>
+fn pin_link<L>(
+    link: L,
+    path: &std::path::Path,
+    persist: &crate::persist::Persist,
+) -> Result<(L, LinkPin)>
 where
     L: TryFrom<aya::programs::links::FdLink, Error = aya::programs::links::LinkError>,
     aya::programs::links::FdLink: TryFrom<L, Error = aya::programs::links::LinkError>,
@@ -7000,6 +8421,7 @@ where
         LinkPin {
             path: path.to_path_buf(),
             link_id,
+            settled: persist.settled(),
         },
     ))
 }
@@ -7013,7 +8435,7 @@ fn xdp_mode_name(mode: XdpMode) -> crate::persist::XdpModeName {
     }
 }
 
-fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
+pub(crate) fn xdp_mode_of(name: crate::persist::XdpModeName) -> XdpMode {
     use crate::persist::XdpModeName;
     match name {
         XdpModeName::Driver => XdpMode::Driver,
@@ -7079,6 +8501,7 @@ fn is_drop_counter(counter: Counter) -> bool {
             | Counter::SynproxyRejected
             | Counter::ForwardTtlExceeded
             | Counter::EgressDropped
+            | Counter::OverlayDropChecksum
     )
 }
 
@@ -7087,11 +8510,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_block_in_force_is_found_by_its_entry_not_its_spelling() {
+        let blocks = ["192.0.2.1".to_string(), "2001:db8::/32".to_string()];
+        let found = |cidr| same_block_in_force(blocks.iter(), cidr);
+        assert!(found("192.0.2.1"));
+        assert!(found("192.0.2.1/32"));
+        assert!(found("2001:db8:0::/32"));
+        assert!(!found("192.0.2.0/24"));
+        assert!(!found("2001:db8::1"));
+        assert!(!found("not an address"));
+    }
+
+    #[test]
+    fn a_policy_entry_says_whether_it_or_a_run_time_block_can_refuse() {
+        let open = RuntimeConfig::passthrough().policies.remove(0);
+        let mut listing = open.clone();
+        listing.blocklist = vec![parse_cidr_v4("192.0.2.1/32").unwrap()];
+        for (policy, alone) in [(&open, false), (&listing, true)] {
+            let refuses =
+                |blocks| global_entry(policy, blocks).has_flag(ConfigFlags::REFUSES_LEAVING);
+            assert_eq!(refuses(false), alone);
+            assert!(refuses(true));
+            // The configuration itself, which peers compare, stays as it was.
+            assert!(!policy.global.has_flag(ConfigFlags::REFUSES_LEAVING));
+        }
+    }
+    #[test]
     fn startup_preloads_exactly_the_xdp_programs_start_up_loads() {
         let names = startup_programs(false);
         let mut expected = vec!["velstra_forward", "velstra_main", "velstra_guest_delivery"];
         expected.extend(["velstra_v6", "velstra_local", "velstra_v6_state"]);
         expected.extend(["velstra_icmp_nat", "velstra_related"]);
+        expected.extend(["velstra_guest_v6", "velstra_guest_v6_state"]);
         expected.extend(["velstra_v4_state", "velstra_v4_verdict", "velstra"]);
         assert_eq!(names, expected);
     }
@@ -7430,6 +8880,7 @@ mod tests {
         let previous = PreparedHostConfig {
             overlay: OverlayConfig::DISABLED,
             srv6: Srv6Config::DISABLED,
+            links: LinkNumbers::default(),
             route_ifindices: BTreeMap::from([("lan0".into(), 9)]),
             ipv4: BTreeMap::from([(
                 "lan0".into(),
@@ -7450,6 +8901,64 @@ mod tests {
             .prefixes
             .insert(([192, 0, 2, 100], [255, 255, 255, 0]));
         (previous, observed)
+    }
+
+    /// [`add_until_settled`] from one address to two, with what the host says after
+    /// each insertion. Returns the result and how many addresses were inserted.
+    fn add_while(answers: Vec<Result<PreparedHostConfig>>) -> (Result<PreparedHostConfig>, usize) {
+        let (previous, prepared) = address_addition_fixture();
+        let additions = local_address_additions(&previous, &prepared).unwrap();
+        let (mut inserted, mut answers) = (0, answers.into_iter());
+        let result = add_until_settled(
+            prepared,
+            additions,
+            |additions| {
+                inserted += additions.len();
+                Ok(())
+            },
+            || answers.next().expect("asked too often"),
+        );
+        (result, inserted)
+    }
+
+    fn with_another_address(host: &PreparedHostConfig, last: u8) -> PreparedHostConfig {
+        let mut host = host.clone();
+        (host.ipv4.values_mut().next().unwrap().prefixes)
+            .insert(([192, 0, 2, last], [255, 255, 255, 0]));
+        host
+    }
+
+    /// Addresses come in groups. The kernel then interrupts the listing of them,
+    /// which says nothing about those that were just added.
+    #[test]
+    fn an_interrupted_look_at_the_host_keeps_the_addresses_just_added() {
+        let torn = || crate::host_inventory::raced("interrupted netlink dump");
+        let (_, prepared) = address_addition_fixture();
+        let (result, inserted) = add_while(vec![Err(torn())]);
+        assert!(result.unwrap() == prepared);
+        assert_eq!(inserted, 1);
+
+        let more = with_another_address(&prepared, 101);
+        let (result, inserted) = add_while(vec![
+            Ok(more.clone()),
+            Err(torn().context("interface inventory still torn")),
+        ]);
+        assert!(result.unwrap() == more);
+        assert_eq!(inserted, 2);
+    }
+
+    #[test]
+    fn an_addition_fails_if_the_host_cannot_be_read_or_lost_an_address() {
+        let (previous, prepared) = address_addition_fixture();
+        assert!(
+            add_while(vec![Err(anyhow!("netlink request failed"))])
+                .0
+                .is_err()
+        );
+        // The address that was just added is gone again.
+        assert!(add_while(vec![Ok(previous)]).0.is_err());
+        let more = with_another_address(&prepared, 101);
+        assert!(add_while(vec![Ok(more), Ok(prepared)]).0.is_err());
     }
 
     #[test]
@@ -7521,15 +9030,15 @@ mod tests {
         let link = |v4: &[[u8; 4]]| crate::host_inventory::Interface {
             name: "lan0".into(),
             index: 9,
-            mac: None,
             addresses: v4.iter().map(|a| (*a, [255, 255, 255, 0])).collect(),
-            addresses6: Vec::new(),
+            ..Default::default()
         };
         let prepared = |cfg: &RuntimeConfig, v4: &[[u8; 4]]| {
-            let (ipv4, local) = host_view(cfg, vec![link(v4)]).unwrap();
+            let (ipv4, local, links) = host_view(cfg, vec![link(v4)]).unwrap();
             PreparedHostConfig {
                 overlay: OverlayConfig::DISABLED,
                 srv6: Srv6Config::DISABLED,
+                links,
                 route_ifindices: BTreeMap::new(),
                 ipv4,
                 local,
@@ -7874,12 +9383,31 @@ mod tests {
         }
     }
 
+    /// What both readers say about the interfaces `select` names. They read one
+    /// after the other, and other tests and programs add and remove links in
+    /// between, so a difference counts only if it stays.
+    fn agreed_inventory(select: impl Fn() -> Vec<ResolvedInterface>) -> Ipv4Inventory {
+        let mut last = String::new();
+        for _ in 0..40 {
+            let interfaces = select();
+            match (
+                read_ipv4_inventory(&interfaces),
+                read_ipv4_inventory_ip(&interfaces),
+            ) {
+                (Ok(native), Ok(ip)) if native == ip => return native,
+                (native, ip) => last = format!("native {native:?}\nip {ip:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the inventories differ: {last}");
+    }
+
     #[test]
     fn real_rtnetlink_inventory_distinguishes_loopback_from_an_absent_link() {
         let mut interfaces = ipv4_test_interfaces();
         interfaces[0].name = "lo".into();
         interfaces[1].name = "velstra-no-such".into();
-        let inventory = read_ipv4_inventory(&interfaces).unwrap();
+        let inventory = agreed_inventory(|| interfaces.clone());
         assert_eq!(inventory.len(), 1);
         let observed = inventory.get("lo").unwrap();
         assert_eq!(observed.ifindex, if_nametoindex("lo").unwrap());
@@ -7892,29 +9420,28 @@ mod tests {
             resolve_reply_policy([127, 0, 0, 2], &interfaces, &inventory),
             1
         );
-        assert_eq!(inventory, read_ipv4_inventory_ip(&interfaces).unwrap());
     }
 
     #[test]
     fn native_inventory_matches_ip_for_every_present_host_link() {
         let base = ipv4_test_interfaces().remove(0);
-        let interfaces: Vec<_> = crate::host_inventory::read()
-            .unwrap()
-            .into_iter()
-            .map(|link| {
-                let mut iface = base.clone();
-                iface.name = link.name;
-                iface.masquerade = true;
-                iface.snat_address = None;
-                iface.dhcp_client = link.mac.as_ref().is_some_and(|mac| mac.len() == 6);
-                iface
-            })
-            .collect();
-        assert!(!interfaces.is_empty());
-        assert_eq!(
-            read_ipv4_inventory(&interfaces).unwrap(),
-            read_ipv4_inventory_ip(&interfaces).unwrap()
-        );
+        let present = || -> Vec<_> {
+            // A read torn by a change of the links is repeated.
+            let links = (0..40).find_map(|_| crate::host_inventory::read().ok());
+            links
+                .expect("the links of this host can be read")
+                .into_iter()
+                .map(|link| {
+                    let mut iface = base.clone();
+                    iface.name = link.name;
+                    iface.masquerade = true;
+                    iface.snat_address = None;
+                    iface.dhcp_client = link.mac.as_ref().is_some_and(|mac| mac.len() == 6);
+                    iface
+                })
+                .collect()
+        };
+        assert!(!agreed_inventory(present).is_empty());
     }
 
     /// Run explicitly where user/network namespaces are available. All link
@@ -8190,6 +9717,8 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate,
         };
@@ -8241,6 +9770,8 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -8276,6 +9807,8 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: true,
         };
@@ -8369,6 +9902,12 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_link_that_is_gone_has_no_kind() {
+        assert_eq!(link_kind("lo").unwrap(), Some(772));
+        assert_eq!(link_kind("~~~~~~~~~~~~~~~").unwrap(), None);
+    }
+
     /// Every link kind the datapath attaches to, with the `ARPHRD_*` type the
     /// kernel gives it (`dev->type`, set in each driver's setup function), and
     /// whether frames on it start at the IP header. A kind added to the
@@ -8416,31 +9955,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn interface_lookup_reports_the_kernel_index() {
-        let expected: u32 = std::fs::read_to_string("/sys/class/net/lo/ifindex")
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(if_nametoindex("lo").unwrap(), expected);
-    }
-
-    #[test]
-    fn interface_lookup_preserves_a_missing_device_error() {
-        let error = if_nametoindex("vs-no-such-if").unwrap_err();
-        assert!(interface_missing(
-            error.downcast_ref::<std::io::Error>().unwrap()
-        ));
-    }
-
-    #[test]
-    fn interface_lookup_rejects_truncated_or_nul_names() {
-        for name in ["", "lo\0other", "0123456789abcdef"] {
-            assert!(if_nametoindex(name).is_err(), "accepted {name:?}");
-        }
-    }
-
     /// `LOCAL_VNIS` is a tenant-isolation boundary — a VNI left in it lets any
     /// trusted peer VTEP keep injecting frames into a segment this host no longer
     /// serves — so the reconcile has to name every VNI the old config could have
@@ -8458,6 +9972,8 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -8472,6 +9988,8 @@ mod tests {
             mss: 0,
             cgnat: CgnatLayout::default(),
             binding: None,
+            guest: 0,
+            strict_source: false,
             rate_limit_mbit: None,
             activate: false,
         });
@@ -8503,19 +10021,6 @@ mod tests {
     /// claimed otherwise, and nothing in the configuration hinted at why.
     #[test]
     fn a_stateful_deny_by_default_policy_brings_the_egress_hook() {
-        let iface = |name: &str, policy: PolicyId| ResolvedInterface {
-            name: name.into(),
-            policy,
-            dhcp_client: false,
-            vni: 0,
-            masquerade: false,
-            snat_address: None,
-            mss: 0,
-            cgnat: CgnatLayout::default(),
-            binding: None,
-            rate_limit_mbit: None,
-            activate: false,
-        };
         let policy = |id: PolicyId, action: Action, stateful: bool| PolicyConfig {
             mac_rules: Vec::new(),
             id,
@@ -8546,6 +10051,17 @@ mod tests {
         cfg.policies = vec![policy(1, Action::Drop, false)];
         assert!(egress_interfaces(&cfg, &[], false).is_empty());
 
+        // Except on a guest's port: what leaves it enters the guest, and the
+        // policy may refuse that by a rule or by its blocklist alone.
+        cfg.interfaces = vec![ResolvedInterface {
+            guest: PORT_GUEST | PORT_POLICED,
+            ..iface("tap0", 1)
+        }];
+        assert_eq!(egress_interfaces(&cfg, &[], false), ["tap0"]);
+        cfg.interfaces[0].guest = PORT_GUEST;
+        assert!(egress_interfaces(&cfg, &[], false).is_empty());
+        cfg.interfaces = vec![iface("eth0", 1)];
+
         // Even a default-pass policy must observe the SYN-ACK to advance its
         // TCP state before the client's ACK arrives at ingress.
         cfg.policies = vec![policy(1, Action::Pass, true)];
@@ -8565,6 +10081,99 @@ mod tests {
         assert_eq!(egress_interfaces(&cfg, &["eth0".into()], true), ["eth0"]);
     }
 
+    fn iface(name: &str, policy: PolicyId) -> ResolvedInterface {
+        ResolvedInterface {
+            name: name.into(),
+            policy,
+            dhcp_client: false,
+            vni: 0,
+            masquerade: false,
+            snat_address: None,
+            mss: 0,
+            cgnat: CgnatLayout::default(),
+            binding: None,
+            guest: 0,
+            strict_source: false,
+            rate_limit_mbit: None,
+            activate: false,
+        }
+    }
+
+    #[test]
+    fn a_port_has_a_binding_for_each_thing_the_data_plane_asks_there() {
+        let plain = iface("eth0", 0);
+        assert_eq!(port_binding(&plain), None);
+        let strict = ResolvedInterface {
+            strict_source: true,
+            ..plain.clone()
+        };
+        let entry = port_binding(&strict).unwrap();
+        assert_eq!((entry.mac, entry.flags), ([0; 6], 0));
+        assert_eq!(entry.checks, PORT_CHECK_STRICT_SOURCE);
+        let guest = ResolvedInterface {
+            guest: PORT_GUEST,
+            ..plain.clone()
+        };
+        let entry = port_binding(&guest).unwrap();
+        assert_eq!((entry.flags, entry.checks), (PORT_GUEST, 0));
+        let bound = ResolvedInterface {
+            binding: Some(PortIdentity {
+                mac: Some([2, 0, 0, 0, 0, 1]),
+                v4: Vec::new(),
+                v6: Vec::new(),
+            }),
+            ..guest
+        };
+        let entry = port_binding(&bound).unwrap();
+        let flags = PORT_GUEST | velstra_common::PORT_ENFORCE_MAC;
+        assert_eq!((entry.mac, entry.flags), ([2, 0, 0, 0, 0, 1], flags));
+    }
+
+    #[test]
+    fn a_session_that_is_not_connected_is_no_warning_but_a_missing_guest_is() {
+        let session = ResolvedInterface {
+            strict_source: true,
+            ..iface("ses1", 3)
+        };
+        assert_eq!(absent_port_level(&session), log::Level::Debug);
+        let guest = ResolvedInterface {
+            guest: PORT_GUEST,
+            ..session.clone()
+        };
+        assert_eq!(absent_port_level(&guest), log::Level::Warn);
+        let bound = ResolvedInterface {
+            binding: Some(PortIdentity {
+                mac: None,
+                v4: Vec::new(),
+                v6: Vec::new(),
+            }),
+            ..session
+        };
+        assert_eq!(absent_port_level(&bound), log::Level::Warn);
+    }
+
+    #[test]
+    fn a_port_with_a_segment_or_a_guest_is_no_mere_underlay() {
+        let mut cfg = RuntimeConfig::passthrough();
+        cfg.interfaces = vec![
+            iface("eth0", 0),
+            ResolvedInterface {
+                vni: 7,
+                ..iface("segment", 0)
+            },
+            ResolvedInterface {
+                guest: PORT_GUEST,
+                ..iface("guest", 0)
+            },
+            ResolvedInterface {
+                guest: PORT_POLICED,
+                ..iface("policed", 0)
+            },
+        ];
+        let names = ["guest", "segment"].map(str::to_owned);
+        assert_eq!(guest_interfaces(&cfg), BTreeSet::from(names));
+    }
+
     #[test]
     fn auto_mode_falls_back_driver_then_skb() {
         assert_eq!(
@@ -8572,6 +10181,12 @@ mod tests {
             &[XdpMode::Driver, XdpMode::Skb]
         );
         assert_eq!(AttachMode::Skb.candidates(), &[XdpMode::Skb]);
+        let unfit = || Some("a reason".to_owned());
+        assert_eq!(
+            AttachMode::Auto.without_native("eth0", unfit()).unwrap(),
+            &[XdpMode::Skb]
+        );
+        assert!(AttachMode::Driver.without_native("eth0", unfit()).is_err());
     }
 
     #[test]
@@ -8645,7 +10260,11 @@ mod tests {
 /// The bucket starts full, so a port is not throttled for the first instant
 /// after a config apply — a limiter that made the first frames wait would look
 /// exactly like packet loss whenever anything was committed.
-fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Result<()> {
+fn program_port_limits(
+    ebpf: &mut Ebpf,
+    interfaces: &[ResolvedInterface],
+    links: &LinkNumbers,
+) -> Result<()> {
     // The loop below clears the ceiling of an interface still in the
     // configuration whose limit was taken away. It cannot see an interface
     // deleted from the configuration outright, which kept its ceiling — hence
@@ -8653,7 +10272,7 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
     let keep: HashSet<u32> = interfaces
         .iter()
         .filter(|i| i.rate_limit_mbit.is_some())
-        .filter_map(|i| if_nametoindex(&i.name).ok())
+        .filter_map(|i| links.number(&i.name).ok())
         .collect();
     let mut limits: HashMap<_, u32, RateBucket> = HashMap::try_from(
         ebpf.map_mut("PORT_LIMITS")
@@ -8661,7 +10280,7 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
     )?;
     drop_unlisted(&mut limits, &keep)?;
     for iface in interfaces {
-        let Ok(ifindex) = if_nametoindex(&iface.name) else {
+        let Ok(ifindex) = links.number(&iface.name) else {
             // Not present yet — a tap that has not been created. The next apply
             // picks it up; programming a ceiling for an ifindex that does not
             // exist would be a ceiling on whatever gets that number next.
@@ -8689,10 +10308,14 @@ fn program_port_limits(ebpf: &mut Ebpf, interfaces: &[ResolvedInterface]) -> Res
 /// removed outright, or whose interface has gone, loses its entry, and the
 /// filter then passes everything on that ifindex. An attachment not present
 /// yet is skipped; the apply that follows its creation writes it.
-fn program_es_ports(ebpf: &mut Ebpf, es_ports: &[ResolvedEsPort]) -> Result<()> {
+fn program_es_ports(
+    ebpf: &mut Ebpf,
+    es_ports: &[ResolvedEsPort],
+    links: &LinkNumbers,
+) -> Result<()> {
     let present: Vec<(u32, &ResolvedEsPort)> = es_ports
         .iter()
-        .filter_map(|p| if_nametoindex(&p.iface).ok().map(|ifindex| (ifindex, p)))
+        .filter_map(|p| links.number(&p.iface).ok().map(|ifindex| (ifindex, p)))
         .collect();
     let keep: HashSet<u32> = present.iter().map(|(ifindex, _)| *ifindex).collect();
     let mut map: HashMap<_, u32, EsPort> = HashMap::try_from(
@@ -8770,22 +10393,26 @@ mod interface_scoping {
 
     use super::*;
 
+    fn links() -> LinkNumbers {
+        LinkNumbers::of(&[crate::host_inventory::Interface {
+            name: "lan0".into(),
+            index: 9,
+            ..Default::default()
+        }])
+    }
+
     /// The unscoped rule keeps its meaning: no name, index `0`, matches anywhere.
     #[test]
     fn an_unnamed_interface_is_the_unscoped_rule() {
-        assert_eq!(rule_ifindex("").expect("the empty name is not an error"), 0);
+        assert_eq!(
+            rule_ifindex("", &links()).expect("the empty name is not an error"),
+            0
+        );
     }
 
-    /// The loopback exists on every host this ever runs on, so it is the one
-    /// name a unit test may resolve for real — and it must not come back as the
-    /// unscoped sentinel.
     #[test]
     fn a_real_interface_resolves_to_its_own_index() {
-        let idx = rule_ifindex("lo").expect("lo does not resolve on this host");
-        assert_ne!(
-            idx, 0,
-            "a named interface resolved to the any-interface sentinel"
-        );
+        assert_eq!(rule_ifindex("lan0", &links()).unwrap(), 9);
     }
 
     /// The defect this module exists for. Before the fix this returned `0`, so a
@@ -8793,8 +10420,8 @@ mod interface_scoping {
     /// including the WAN — and the apply reported success.
     #[test]
     fn a_mistyped_interface_is_refused_rather_than_widened() {
-        let error =
-            rule_ifindex("nosuchif0").expect_err("an interface that does not exist was accepted");
+        let error = rule_ifindex("nosuchif0", &links())
+            .expect_err("an interface that does not exist was accepted");
         let text = error.to_string();
         assert!(
             text.contains("nosuchif0"),

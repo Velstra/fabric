@@ -25,8 +25,250 @@
   instructions are unchanged. See [Bridge with Shortest Path Bridging](docs/spb.md); the
   end-to-end check is `tests/e2e/spb.sh`.
 
+- **Filters stay in place while no agent runs, now with a controller too.** With
+  `--controller` the agent keeps its hooks and the connection state in the
+  kernel by default (`--persist false` switches it off; `velstra
+  release-datapath` removes them). Until now only a local `--config` could ask
+  for that. Broadcast replication and the EVPN multihoming hooks are kept as
+  well. Kubernetes: run `velstra release-datapath` on each node after removing
+  the agent.
+- **The agent says which frames its XDP hooks cannot deliver.** Native XDP cannot
+  send to a VLAN, a bridge or a macvlan, as a port of an overlay segment or below
+  a tunnel. Generic XDP on a VLAN, a bond or a bridge cannot send on TCP segments
+  that the kernel has merged on the device below.
+  Both are in the log and the systemd status, on the query socket as `undelivered`
+  and in `hooks`, and the new counter `redirect_too_big` has the frames that were
+  too long. See [XDP mode](docs/agent.md#xdp-mode).
+- **The agent reports its readiness to systemd** (`Type=notify`) once its hooks
+  are in place, so that guests can be started after it. See
+  [Start guests after the agent](docs/agent.md#start-guests-after-the-agent).
+
+- **Whoever starts guests can ask whether a port is filtered.** `port <name>` on
+  the agent's `--query-socket` says when the link of a new device may go up. See
+  [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
+- **The agent keeps its last configuration on disk** (`--state-dir`) and applies
+  it at its start, before a controller answers. `velstra forget-configuration`
+  removes it. If it cannot be saved, the older one is removed as well and the
+  status says so. A configuration with settings that this version does not know
+  is not used.
+- **`inbound_default` for security groups and networks**: `allow` or `drop` for
+  traffic into the guest that no rule matches, in the API, the topology file and
+  the `orch` command line. Without it, that direction follows `default_action`.
+- `orch create-port --group`, and `security_group` in `CreatePort` and
+  `POST /v1/ports`, create a port in its security group. `orch add-network`
+  takes `--default-action`.
+- **`strict_source` for an `[[interface]]`**: a packet passes only if the route back
+  to its source leaves by this very interface, whatever `source_validation` its policy
+  has. For the links of VPN and PPP sessions that share a policy with others. See
+  [Links of sessions that share a policy](docs/agent.md#links-of-sessions-that-share-a-policy).
+  Tunnel packets are not unwrapped on such an interface, and an underlay cannot have it.
+- **`underlay_ifaces` in the agent's configuration lists the interfaces on which
+  tunnel packets are unwrapped**, for a host with two uplinks. Without it these are
+  the interfaces that the tunnels leave by. A host whose second uplink has a policy
+  needs the list. The log names an interface on which packets of a peer are dropped.
+  See [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- `guest = true` on an agent's `[[interface]]`: a guest is behind it. The
+  controller sets it on every port.
+- `router` on a port lets its guest send router advertisements, redirects and
+  DHCP answers. `strict_link_local` on a network holds its guests to the IPv6
+  link-local address formed from their MAC. Both in the API, the topology file
+  and the `orch` command line.
+- `tests/e2e/port-policy.sh` checks a port's policy on the paths into it: from
+  the same host (redirected, bridged, routed, load-balanced) and from another
+  host over VXLAN and Geneve. It and `tests/e2e/srv6-controller.sh` now run in
+  CI on every pull request, and so does `tests/e2e/port-state.sh`, which checks
+  whose connection state counts at which port.
+
+### Changed
+
+- **The link of a VPN or PPP session comes and goes without a pause for the other
+  interfaces.** With a local configuration, a link that only an `[[interface]]`
+  names no longer closes the packet gate. It is closed itself until its rules are
+  in force. It still closes the gate if it brings an address that the host does not
+  have yet and a rule uses `dst-local`. See [Links that come and
+  go](docs/agent.md#links-that-come-and-go).
+- **With a controller, a guest's port without a policy is closed.** A port that a
+  configuration no longer names used to lose its filter. `--auto-attach` without
+  a valid `--auto-policy` closes ports the configuration does not name, and
+  `--guest-prefix` closes ports from the agent's start on. See [Ports without a
+  policy](docs/agent.md#ports-without-a-policy).
+- **The CNI plugin waits until the rules of a pod are in force**, not only for a
+  program on its interface, and sets that interface up only then. Update it
+  together with the agent.
+- **`admin set` and `admin delete` go to the leader of a cluster**, which keeps the
+  configuration on every member. It used to live in the memory of one
+  controller, and was gone when that one stopped. A controller without a cluster
+  keeps it in its new `--state-dir`, and refuses `admin set` if it cannot.
+- **A controller that leaves its cluster keeps what was set there with `admin
+  set`**, and does not start if it cannot read it. It used to go back to its own
+  file from before the cluster. Give controllers on the same machine a
+  `--state-dir` each.
+- **`admin set` warns about ports it cuts off.** It replaces all a node has, so a
+  file for one guest takes the network of the others. `admin list` shows it too.
+  In the API, `SetConfig` answers with a `SetConfigResponse`.
+- **Upgrade the controllers before the agents**, and read [Upgrade from
+  0.6](docs/agent.md#upgrade-from-06) first: guests on a node are not filtered
+  while its agent is replaced this time.
+
 ### Fixed
 
+- **Frames with a tag for VLAN 0 are judged like frames without a tag**, by the policy
+  of the interface they arrive on. Such a tag only carries a priority, which a frame
+  that is bridged or handed to a port now loses. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **The source of a packet is checked before its address is translated back**, also for
+  the later fragments of a datagram and for protocols without ports, such as GRE. This
+  applies where `source_validation` or `strict_source` is on.
+- **Answers to refused packets keep the size of the packet.** A `reject` rule used to
+  cut its TCP reset and its ICMPv6 message short. In generic XDP mode the checksum
+  of a packet can still be open, and a virtual network card then has to find its
+  place inside the frame. The ICMP message over IPv4 no longer gets longer than the
+  packet, so it fits the MTU as well. Frames that the kernel has merged and that are
+  larger than the MTU are refused without an answer and counted as
+  `reject_unanswered`. See
+  [Answers to refused packets](docs/agent.md#answers-to-refused-packets). The same
+  holds for the message that a packet is [too big for the
+  tunnel](docs/overlay.md#path-mtu).
+- **A host can have more than 64 ports on segments.** The table for the MSS limit that
+  each of them gets had no room for more: the agent refused the whole configuration
+  with `inserting mss clamp`, or did not start. This concerned hosts with an
+  `[overlay]` or `[srv6]` section and more than 64 interfaces that have a `vni`, or a
+  policy other than 0. The limit is 1024 now, as for all interfaces with a policy.
+- **A refused IPv6 packet counts once.** `rejected` went up by two for each one that
+  got an answer.
+- **Guests can run VXLAN or Geneve tunnels of their own** inside their segment, on
+  the UDP port that the host's tunnels use as well. The agent takes tunnel packets
+  from the underlay only. An interface with a `vni` or `guest = true` is none, see
+  [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- **An underlay with a policy is on no segment** unless the configuration gives it a
+  `vni`. It used to be on the one with the number of the policy.
+- **A port that only its name makes a guest's is no underlay.** Tunnel packets are not
+  unwrapped on what `--auto-attach` or `--guest-prefix` covers, such as the pods of the
+  CNI plugin without a controller.
+- **An SRv6 packet of a tenant for a SID is dropped** and counted as
+  `srv6_drop_untrusted`, on a host with an `[srv6]` section. It used to be judged by
+  the rules of the port. Between two ports of a segment on one host it still passes.
+  This holds behind extension headers too, and for every interface that counts as a
+  tenant's port. A router with an `[srv6]` section passes on the Ethernet in IPv6 of
+  others only if it arrives on an underlay. See
+  [Tunnels and the ports of tenants](docs/agent.md#tunnels-and-the-ports-of-tenants).
+- **SRv6 reaches the ports of this host without a bridge.** An unwrapped frame for
+  a port that the agent knows was counted as `malformed` instead of delivered.
+- **Tunnel packets are unwrapped only with a finished checksum**, or for a port
+  that is a veth. A virtual network card can leave the checksum open, and it
+  cannot be filled in once the outer headers are gone. For a tunnel over a bond
+  or a VLAN on a virtio card, the agent puts a small program on the card, which
+  makes its driver deliver finished ones. Where that is not possible, the packets
+  are dropped and counted as `overlay_drop_checksum`, and the log and the `hooks`
+  query say why. This concerns tunnels that arrive on a veth, a tap or a Xen or
+  vmxnet3 card, and virtio cards with the hook in generic mode: **multihoming and
+  ports of virtual machines, on a VLAN or behind a bridge get no tunnel traffic
+  there** until the operator states with the new option
+  `--underlay-checksums finished` that all senders finish their checksums. See
+  [Tunnels over virtual network
+  cards](docs/agent.md#tunnels-over-virtual-network-cards).
+- **The agent no longer ends at its start because the kernel lists the interfaces
+  late.** On a busy machine that can take longer than two seconds. The agent now
+  asks again for up to 30 seconds. The hooks of an agent before stay in force
+  meanwhile.
+
+- **Configured interfaces that do not exist no longer slow each update down.** The
+  kernel started `modprobe` whenever the agent asked for such a name, and the agent
+  waited for it while no packet passed. With a hundred names that took seconds.
+- **An interface that appears during an update no longer stops all traffic until
+  the next poll.** The update stays valid if everything it was made for is the
+  same, and the new interface gets its rules with the next one. After any other
+  change of the host, such as a guest that stops, the agent writes the rules again
+  at once, up to three times. The log says how long the packet gate was closed.
+- **Addresses that arrive one after the other no longer stop all traffic for up to
+  two seconds.** If another one came while the agent added the first, it closed
+  the packet gate until the next poll. That can happen when a member of a
+  high-availability pair takes over. The agent now adds the later ones as well,
+  and stays open if the kernel cannot finish the list because it still changes.
+- **A restarted controller waits for the routes from Wren** before it answers
+  agents, until BGP has converged. They used to lose the learned routes
+  meanwhile. If all sessions are up and there is no route, it waits 30 seconds,
+  because a route reflector may send them later. Running agents keep their
+  configuration in that time. See [When a controller does not
+  answer](docs/agent.md#when-a-controller-does-not-answer).
+- **Differences between controllers show up.** The leader warns if a node's file
+  is not the same on every member, and a controller warns if an agent asks for a
+  node that nothing names. `admin list` shows both, and the ID of the cluster.
+- **An agent killed during an update no longer locks the host out.** The next one
+  applies the configuration on disk. Without one the uplink lets in ssh, and
+  answers from the controllers and the name servers. A node that runs a
+  controller or needs a routing protocol to reach one names more in
+  `--recovery-allow`, see [An agent that was killed during an
+  update](docs/agent.md#an-agent-that-was-killed-during-an-update).
+- **The port of a new guest is closed until its rules are in force.** The agent
+  looked for new ports every 2 seconds, and put the hooks of the two directions
+  on at different times. Now it reacts when the device appears, and a port opens
+  with all its rules at once. A new port closes the packet gate once instead of
+  twice. See [The port of a new guest](docs/agent.md#the-port-of-a-new-guest).
+- **A guest's port that cannot be filtered or closed is taken down** until it
+  can be. One that could not be filtered stayed open, with an error in the log.
+  One that could not be closed, or lacked the hook for what others send to it,
+  kept the whole node from its new configuration, and every further try stopped
+  all its guests for seconds. The next agent brings such a port up again.
+- **A start that fails no longer leaves guests open.** Without persistence, they
+  stayed so until a controller answered.
+- **`--auto-policy` applies to a port again after a configuration stops naming
+  it.** The port was left with policy 0.
+- **Hooks follow their devices.** A port that was created again or renamed while
+  no agent ran could count as filtered without a filter.
+- **A restart no longer opens interfaces or ends connections.** An agent with
+  persistence that failed during its start detached the hooks it had already
+  taken over. One with `--auto-attach` detached those of all guests at every
+  start and attached them again within seconds. Connections ended at a restart
+  if interfaces had changed since the start before. Taking over a guest's hook
+  no longer closes the packet gate.
+- **An agent leaves a controller that goes silent.** A controller that lost its
+  power or its network resets no connection, and the agent only listens on its
+  config stream, so it stayed there for good. A guest created after the loss
+  had no network. The agent now probes the connection, gives it up after at
+  most 10 seconds without a sign of life, and asks the other controllers
+  before it asks that one again. Connection attempts and calls have deadlines,
+  and agents move at slightly different times. Statistics move to another
+  controller as well; before, they went only to the one that answered at start.
+- **A controller gives out only a configuration it knows to be current.** For a
+  node it does not know it returns an error instead of an empty configuration.
+  A cluster member answers agents only while the leader and a majority confirm
+  its state. Without `--raft-dir` the controller warns at its start.
+- **A node file with an error no longer changes its node.** The node keeps its
+  last valid configuration, also while `--config-dir` cannot be read. The
+  controller logs an error, and `admin list` and the new `GET /v1/nodes` show
+  which files are not in force. **A file that is empty or gone no longer removes
+  its node either**; write `removed = true` into it. A changed file is used once
+  it has been read twice alike.
+- **An agent never goes back to an older configuration.** Configurations from a
+  cluster carry its ID and their place in its history. After a cluster was
+  restored from a backup or built anew, `velstra-controller orch adopt-restored-state` makes
+  agents accept its state. `new-cluster-id` keeps agents from following a
+  restored cluster before that, and gives a cluster its ID if one of its
+  controllers is not coming back. See [the agent
+  guide](docs/agent.md#after-restoring-a-cluster).
+- **An agent waits at its start until a controller has a configuration for its
+  node** instead of exiting, and registers its host (`--orchestrator`) before
+  that.
+- **Agents spread over all controllers.** Each asks them in its own order;
+  before, all of them used the first one, and all moved to the same next one.
+- **A controller stops at once.** It used to wait 10 seconds for its agents, which
+  now move to another controller.
+- **A controller drops nodes that went silent**, and a config stream's task ends
+  with its connection instead of at the next change.
+- **A controller whose network comes back rejoins its cluster at once.** The
+  leader kept using the old connection to it, on which TCP retries ever more
+  rarely: after an outage of a minute it took up to 48 seconds, now under 3.
+- **`velstra-controller admin` and `orch` give up on a silent controller**
+  instead of waiting for ever.
+- **Source validation no longer slows down or stops TCP over IPv4 in generic XDP
+  mode.** The kernel hands a generic hook TCP segments it has merged. The route
+  lookup for the source was given their length and answered that they exceed the
+  MTU, and the agent dropped them as forged (`dropped_spoofed`).
+- **IPv6 Neighbor Discovery works with source validation.** Packets from a
+  global address to a multicast or link-local one were dropped as forged, so a
+  neighbour could not resolve the address of the box. Their source is now
+  checked like that of any other packet.
 - **TCP between Kubernetes pods.** Pods left the checksum of a packet to the
   network card, but on the way through the overlay nothing computes it, so
   transfers ran at a few Mbit/s. In controller mode `velstra-cni` now makes the
@@ -37,8 +279,133 @@
   has, and create existing pods again.
 - **Interfaces with an index of 256 or more work.** Redirect targets were kept
   in an array of 256 entries indexed by interface number. Interface numbers
-  only grow, so a host that had started enough guests could no longer apply
-  its configuration, and its agent could not start.
+  only grow, so on a host that had started enough guests the agent could no
+  longer apply its configuration. It blocked all traffic, and did not start
+  again after a restart.
+
+- **A bond gets members without native XDP support.** If the agent had hooked the
+  bond in native mode before its first member joined, the kernel refused a card
+  whose driver lacks native XDP, and `systemd-networkd` left it out for good. With
+  `--xdp-mode auto` a bond without a member now has generic mode.
+- **The policy of a bond holds in native XDP mode.** The kernel runs the program
+  on the members of a bond and names the member as the incoming interface. What
+  is configured for the bond (policy, source validation, address translation,
+  the fence of a high-availability standby) was looked up under the member and
+  not found, and the global policy applied. The agent now assigns the members to
+  their bond before it attaches and follows members that join and leave. A frame
+  from a device that is not assigned is dropped. The agent warns if a device
+  strips the VLAN tags its VLANs are told apart by. See
+  [Bonds and VLANs](docs/agent.md#bonds-and-vlans).
+- **Generic XDP mode on cards that do not run a native program for every frame.**
+  With `--xdp-mode auto` the agent uses it on virtio cards without mergeable
+  receive buffers, on `hv_netvsc` and `vmxnet3`, and on a bond with such a
+  member. With `--xdp-mode driver` it refuses these cards. Generic mode is
+  slower, and on a bond the program sees no VLAN tags in it. See
+  [Cards that get generic mode](docs/agent.md#cards-that-get-generic-mode).
+- **`--xdp-mode` also holds for hooks an earlier agent left.** They kept their
+  mode. A hook in a mode that is not to be used is now replaced, and what the
+  interface receives meanwhile is dropped.
+- **An interface below one with a policy can get its own.** The kernel refuses an
+  XDP program below another. A VLAN's parent that was configured after the VLAN
+  stayed without its ingress hook, also after later attempts. The agent now
+  attaches in the order of the interfaces and puts the programs above back
+  afterwards. Meanwhile these interfaces drop what they receive. See
+  [An interface that gets its policy later](docs/agent.md#an-interface-that-gets-its-policy-later).
+- **TCP over a VLAN works if the interface below has a policy as well.** What
+  leaves over a VLAN passes the egress hook of the VLAN and then that of the
+  interface below. The second one judged and tracked it once more, dropped
+  segments it knew no connection for, and masqueraded the packet if that was
+  configured for the interface. It now leaves alone what the hook of the VLAN
+  has judged. A VLAN without a policy of its own is judged below as before, and
+  so is every VLAN above an interface that does not see the VLAN tags. The agent
+  asks the driver whether it does, and learns it from the frames where the driver
+  cannot say it, as on a veth.
+- **Who opened a connection stays true when several CPUs handle it at once.** With
+  traffic in both directions the agent could confuse the end that opened a
+  connection with the one that answers. The same when the full table of
+  connections has dropped one of the two entries of a UDP connection.
+- **A reload that puts an address on a blocklist keeps the record of who opened
+  its connections.** Under `blocklist_ingress_only` a listed address may answer,
+  not go on with what it opened, also after the reload that lists it.
+- **The state that a port forward or service stores for the zone of its target
+  admits the answers only.** The rules of that zone decide about everything else.
+- **The hooks of a VLAN persist across an agent restart.** With
+  `[state] persist = true` the agent could not pin the hooks of an interface with
+  a dot in its name, such as `eth0.20`, and only logged a warning. Its policy did
+  not hold until the next agent had attached.
+
+- **A tenant port's policy covers traffic into the guest again.**
+  - A security group or network with `default_action = drop` refused only what
+    the guest sent. The default for what the guest receives was a separate
+    setting, `egress_default_drop`, which the command line could not set and
+    networks never set. It now follows `default_action` unless
+    `inbound_default` states it. `drop_icmp` covers both directions again.
+  - IPv6 frames arriving from another host over VXLAN or Geneve were delivered
+    without evaluating the port's IPv6 rules, blocklist or connection state. An
+    explicit deny rule had no effect, and an inbound default drop refused all
+    IPv6, including what a rule allowed.
+  - Ports of one host in the same stateful group with an inbound default drop
+    could reach each other on every port, because connection state is shared by
+    the ports of a policy. State now admits a packet only to a guest that has
+    sent on the connection.
+  - A rule without a direction and the blocklist had no effect on traffic into
+    the guest where nothing else attached the tap's egress hook.
+  - Frames the policy cannot judge (IP behind a VLAN tag, other non-IP
+    protocols, unresolvable IPv6 extension headers) are dropped on a port whose
+    policy can refuse something, except link control.
+  - A port is held to its IPv6 addresses like to its IPv4 address, and may not
+    claim others in ARP or neighbour discovery. Frames in which that cannot be
+    checked, such as ARP in VLAN 0, do not leave it. It may use any link-local
+    address that is not known to be somebody else's.
+  - Router advertisements, ICMP and ICMPv6 redirects and everything sent to the
+    port of a DHCP client no longer leave a guest, unless its port is marked
+    `router`.
+  - A port whose policy is not programmed receives nothing over the redirect
+    paths, instead of being treated as open.
+  - The blocklist is asked about the source inside a VXLAN, Geneve or SRv6
+    tunnel as well, when the data plane delivers the frame to a port itself.
+    Under `blocklist_ingress_only` a listed source may still answer.
+  - IP behind a VLAN tag that arrived in a tunnel is refused by every port whose
+    policy, blocklist or run-time blocks can refuse something, not only by
+    guests' ports, and counted as `egress_tagged_dropped`.
+  - Under `blocklist_ingress_only`, answers of a listed source that arrive in a
+    tunnel reach a guest over IPv6 as they do over IPv4.
+
+  Affected: 0.5.0 and 0.6.0. **Before upgrading, read
+  [the upgrade notes](docs/CONFIGURATION.md#before-upgrading-from-050-or-060)**:
+  groups and networks with `default_action = drop` close to unmatched inbound
+  traffic, those with `drop_icmp` to ICMP, members of such a group on one host
+  need a rule to reach each other, and a guest that is a router or DHCP server
+  has to be marked. A transfer on which a guest only receives while its agent is
+  replaced can stall. A VLAN trunk or QinQ carried over the overlay loses its IP
+  frames at a port that can refuse something. Controllers and agents both need
+  the upgrade.
+
+- ICMP errors about a guest's own packets, and answers to its DHCP requests,
+  pass an inbound default drop, so path MTU discovery and address renewal work
+  without a rule.
+
+- A block at run time that the blocklist table has no room for leaves nothing
+  behind. Policies written before the table was full kept the entry, and nothing
+  lifted it.
+
+- A stateful zone that tracks a connection because it left through one of the
+  zone's interfaces admits its answers only. Packets of the side that opened it
+  are judged by the rules when they come in through an interface of the zone.
+  **Before upgrading:** if a device behind one interface of a zone sends packets
+  of a connection back into the same zone, for example a proxy or an inspection
+  device, the side that opened the connection now needs a rule that admits it.
+- An interface that a configuration adds has its hooks when the configuration
+  comes into force, not only at the next look at the host's interfaces, up to
+  two seconds later.
+
+### Known limits
+
+- **`--xdp-mode auto` loses packets between containers.** On a veth it uses native
+  mode, in which resets, ARP answers and frames for another port of the segment do not
+  arrive, unless the container's end has GRO on and the kernel has a fix. Use
+  `--xdp-mode skb`, as the Kubernetes manifests do, and turn TSO off in containers that
+  the CNI plugin has not set up. See [XDP mode](docs/agent.md#xdp-mode).
 
 ## [0.6.0] — 2026-12-17
 

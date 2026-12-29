@@ -71,13 +71,16 @@ Changing `[state]` requires an agent restart (`reload` answers
 
 ## Persistence
 
-With `persist = true` the agent pins its XDP and TC egress attachments and the
-connection-state maps under `/sys/fs/bpf/velstra`. A crashed or stopped agent
+With `persist = true`, or with `--controller` unless `--persist false` is given,
+the agent pins its XDP and TC attachments and the connection-state maps under `/sys/fs/bpf/velstra`. A crashed or stopped agent
 leaves the last policy enforcing; the next agent swaps its programs into the
 pinned attachments atomically and adopts the established connections, if the
 state layout, the table sizes and the interface-to-policy assignment are
 unchanged. Otherwise it starts with empty tables and logs why.
 
 `velstra release-datapath` detaches everything a persisting agent left pinned.
-Run it only with the agent stopped. Starting an agent with `persist = false`
+It is refused while that agent runs. Starting an agent with `persist = false`
 does the same.
+
+Older agents do not know the pins of an interface with a dot in its name. Run
+`velstra release-datapath` before you go back to one of them.

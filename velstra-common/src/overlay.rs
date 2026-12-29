@@ -53,6 +53,27 @@ pub const OVERLAY_OUTER_LEN: usize = 14 + 20 + 8 + 8;
 /// Byte offset of the 8-byte VXLAN/Geneve shim within the outer header stack.
 const SHIM_OFFSET: usize = 14 + 20 + 8;
 
+/// What is known about the checksums of an interface, as bits. The agent writes
+/// them, see `velstra-app/src/xdp_devices.rs`. Nothing is known without an entry.
+pub mod checksums {
+    /// Every checksum in what the interface receives is filled in.
+    pub const COMPLETE: u32 = 1;
+    /// The interface sends a frame on whatever note about a checksum is with it.
+    pub const SENDS_ANY: u32 = 2;
+}
+
+/// Whether a tunnel packet may be unwrapped that arrived on an interface with the
+/// bits `arrived` and goes to a port with the bits `port`, or to the host with 0.
+///
+/// A virtual device can hand over a frame with a checksum still to be filled in,
+/// and a note of where it goes. In generic mode the note stays with the frame but
+/// does not follow when the outer headers go. It then points outside the frame,
+/// and there are cards that stop sending when they are given that.
+#[inline]
+pub const fn may_unwrap(arrived: u32, port: u32) -> bool {
+    arrived & checksums::COMPLETE != 0 || port & checksums::SENDS_ANY != 0
+}
+
 /// Which encapsulation a [`OverlayConfig`] uses. The wire formats differ only in
 /// the 8-byte shim; the outer Ethernet/IPv4/UDP stack is identical.
 pub mod encap_kind {
@@ -88,6 +109,16 @@ pub struct OverlayConfig {
     /// frames must carry their source VTEP to the Ethernet Segment filter.
     pub enabled: u8,
 }
+
+/// Value of the map `UNDERLAYS`, by interface index: tunnel packets that arrive
+/// there are unwrapped, whatever else is known about the interface.
+pub const UNDERLAY_LISTED: u8 = 1;
+/// They never are, though the interface has neither a segment nor
+/// [`crate::PORT_GUEST`]: a guest is behind it that only its name tells of.
+pub const UNDERLAY_NEVER: u8 = 2;
+/// The key, no interface has it, that is there if the configuration lists the
+/// underlays. Then nothing is unwrapped on an interface without an entry.
+pub const UNDERLAYS_ARE_LISTED: u32 = 0;
 
 impl OverlayConfig {
     /// A disabled config — no encap, no decap. The default when no `[overlay]`
@@ -821,6 +852,10 @@ pub const fn plan_arp_reply(
 
 /// ICMPv6 type for a Neighbor Solicitation (RFC 4861 §4.3).
 pub const ICMPV6_NEIGHBOR_SOLICIT: u8 = 135;
+/// ICMPv6 type of a Router Advertisement (RFC 4861 §4.2).
+pub const ICMPV6_ROUTER_ADVERT: u8 = 134;
+/// ICMPv6 type of a Redirect (RFC 4861 §4.5).
+pub const ICMPV6_REDIRECT: u8 = 137;
 /// ICMPv6 type for a Neighbor Advertisement (RFC 4861 §4.4).
 pub const ICMPV6_NEIGHBOR_ADVERT: u8 = 136;
 
@@ -979,6 +1014,24 @@ pub fn plan_na_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_arrives_with_an_open_checksum_is_unwrapped_only_for_a_port_that_sends_any() {
+        use checksums::{COMPLETE, SENDS_ANY};
+        for (arrived, port, expected) in [
+            (COMPLETE, 0, true),
+            (COMPLETE | SENDS_ANY, 0, true),
+            (0, SENDS_ANY, true),
+            (0, COMPLETE | SENDS_ANY, true),
+            (0, 0, false),
+            // That the port itself receives complete frames says nothing.
+            (0, COMPLETE, false),
+            (SENDS_ANY, 0, false),
+            (SENDS_ANY, COMPLETE, false),
+        ] {
+            assert_eq!(may_unwrap(arrived, port), expected, "{arrived} {port}");
+        }
+    }
 
     #[test]
     fn the_alias_bit_is_independent_of_the_others() {

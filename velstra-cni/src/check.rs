@@ -9,7 +9,10 @@ use std::net::Ipv4Addr;
 
 use anyhow::{Result, bail};
 
-use crate::net::{self, Observed};
+use crate::{
+    filter::Filter,
+    net::{self, Observed},
+};
 
 /// What a healthy attachment looks like.
 #[derive(Debug)]
@@ -40,12 +43,15 @@ pub fn problems(expected: &Expected, observed: &Observed) -> Vec<String> {
     let cidr = format!("{address}/{prefix}");
     let mut problems = Vec::new();
 
-    match observed.host_link.as_deref() {
-        None => problems.push(format!("host interface {host_veth} is missing")),
-        Some(link) if require_xdp && !net::shows_xdp(link) => problems.push(format!(
+    match (&observed.host_link, observed.filter) {
+        (None, _) => problems.push(format!("host interface {host_veth} is missing")),
+        (_, Filter::Missing) if require_xdp => problems.push(format!(
             "no XDP firewall is attached to host interface {host_veth}"
         )),
-        Some(_) => {}
+        (_, Filter::Closed) if require_xdp => problems.push(format!(
+            "host interface {host_veth} is closed: its rules are not in force"
+        )),
+        _ => {}
     }
     match observed.pod_addrs.as_deref() {
         None => problems.push(format!("container interface {ifname} is missing")),
@@ -102,10 +108,10 @@ mod tests {
         Observed {
             host_link: Some(
                 "7: vel1a2b3c4d@if6: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    \
-                 link/ether 3a:9c:11:22:33:44 brd ff:ff:ff:ff:ff:ff\n    \
-                 prog/xdp id 214 tag 8f9c0f2a1b3d4e5f jited"
+                 link/ether 3a:9c:11:22:33:44 brd ff:ff:ff:ff:ff:ff"
                     .into(),
             ),
+            filter: Filter::Rules,
             pod_addrs: Some("2: eth0    inet 10.244.0.5/16 scope global eth0".into()),
             pod_default_routes: Some("default via 10.244.0.1 dev eth0".into()),
             host_routes: Some("10.244.0.5 dev vel1a2b3c4d scope link".into()),
@@ -150,7 +156,11 @@ mod tests {
             ),
             (
                 "no XDP firewall is attached",
-                Box::new(|o| o.host_link = Some("7: vel1a2b3c4d@if6: <UP> mtu 1500".into())),
+                Box::new(|o| o.filter = Filter::Missing),
+            ),
+            (
+                "its rules are not in force",
+                Box::new(|o| o.filter = Filter::Closed),
             ),
         ];
         for (want, break_it) in cases {
@@ -166,7 +176,7 @@ mod tests {
     #[test]
     fn standalone_mode_does_not_require_xdp() {
         let mut observed = healthy();
-        observed.host_link = Some("7: vel1a2b3c4d@if6: <UP> mtu 1500".into());
+        observed.filter = Filter::Missing;
         verify(&expected(false), &observed).unwrap();
     }
 }

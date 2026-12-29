@@ -170,6 +170,9 @@ fn encap_from_proto(e: proto::Encap) -> EncapName {
 /// `version` (used by the controller to signal changes to watchers).
 pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig {
     proto::NodeConfig {
+        // The controller sets these when it serves the config.
+        mark: None,
+        intentionally_empty: false,
         version,
         default_action: action_to_proto(cfg.default_action) as i32,
         drop_icmp: cfg.drop_icmp,
@@ -196,6 +199,7 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 default_action: action_to_proto(p.default_action) as i32,
                 egress_default_drop: p.egress_default_drop,
                 drop_icmp: p.drop_icmp,
+                egress_drop_icmp: p.egress_drop_icmp,
                 log: p.log,
                 stateful: p.stateful,
                 source_validation: rpf_to_proto(p.source_validation) as i32,
@@ -220,6 +224,10 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 cgnat_base_port: u32::from(i.cgnat_base_port),
                 cgnat_block_size: u32::from(i.cgnat_block_size),
                 esi: i.esi.clone(),
+                guest: i.guest,
+                router: i.router,
+                strict_link_local: i.strict_link_local,
+                strict_source: i.strict_source,
             })
             .collect(),
         routes: cfg
@@ -256,6 +264,8 @@ pub fn file_config_to_proto(cfg: &FileConfig, version: u64) -> proto::NodeConfig
                 client_affinity: s.client_affinity,
             })
             .collect(),
+        underlay_ifaces: (cfg.underlay_ifaces.clone())
+            .map(|names| proto::UnderlayInterfaces { names }),
         overlay: cfg.overlay.as_ref().map(|o| proto::Overlay {
             local_vtep: o.local_vtep.clone(),
             underlay_iface: o.underlay_iface.clone(),
@@ -471,6 +481,7 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 default_action: action_from_proto(p.default_action()),
                 egress_default_drop: p.egress_default_drop,
                 drop_icmp: p.drop_icmp,
+                egress_drop_icmp: p.egress_drop_icmp,
                 log: p.log,
                 stateful: p.stateful,
                 source_validation: rpf_from_proto(p.source_validation()),
@@ -505,6 +516,10 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
                 // Not carried: nothing holds a controller's ports down.
                 activate: false,
                 esi: i.esi.clone(),
+                guest: i.guest,
+                router: i.router,
+                strict_link_local: i.strict_link_local,
+                strict_source: i.strict_source,
             })
             .collect(),
         routes: cfg
@@ -556,6 +571,8 @@ pub fn file_config_from_proto(cfg: &proto::NodeConfig) -> FileConfig {
         port_forwards: Vec::new(),
         synproxy: Vec::new(),
         flow_export: None,
+        // An empty list stays one, and is refused with the rest of the file.
+        underlay_ifaces: (cfg.underlay_ifaces.as_ref()).map(|list| list.names.clone()),
         overlay: cfg.overlay.as_ref().map(|o| OverlayCfg {
             local_vtep: o.local_vtep.clone(),
             underlay_iface: o.underlay_iface.clone(),
@@ -993,6 +1010,19 @@ mod tests {
     }
 
     #[test]
+    fn no_list_of_underlays_and_an_empty_one_differ_on_the_wire() {
+        for list in [None, Some(vec![]), Some(vec!["eth0".into(), "eth1".into()])] {
+            let file = FileConfig {
+                underlay_ifaces: list.clone(),
+                ..Default::default()
+            };
+            let back = file_config_from_proto(&file_config_to_proto(&file, 0));
+            assert_eq!(back.underlay_ifaces, list);
+            assert_eq!(back.resolve().is_err(), list == Some(vec![]));
+        }
+    }
+
+    #[test]
     fn backend_port_zero_means_keep() {
         let wire = proto::NodeConfig {
             services: vec![proto::Service {
@@ -1050,6 +1080,10 @@ mod every_field_survives {
             cgnat_block_size: 512,
             activate: false,
             esi: Some("03:02:00:5e:00:00:01:00:00:01".into()),
+            guest: true,
+            router: true,
+            strict_link_local: true,
+            strict_source: true,
         }
     }
 
@@ -1085,7 +1119,18 @@ mod every_field_survives {
             // ports are created by whoever plugs a guest in, nothing holds them.
             activate: _,
             esi,
+            guest,
+            router,
+            strict_link_local,
+            strict_source,
         } = after;
+        assert!(*router, "router — the guest's advertisements are dropped");
+        assert!(*strict_link_local, "strict_link_local");
+        assert!(
+            *strict_source,
+            "strict_source — a session may forge another's"
+        );
+        assert!(*guest, "guest — the port is treated as a router's");
         assert_eq!(
             *esi, before.esi,
             "esi — the port is single-homed, BUM loops"

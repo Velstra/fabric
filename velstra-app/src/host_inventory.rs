@@ -22,6 +22,8 @@ use anyhow::{Context, Result, ensure};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// After this time [`read_at_start`] does not ask again.
+const START_LIMIT: Duration = Duration::from_secs(30);
 const HEADER: usize = 16;
 const NEWLINK: u16 = 16;
 const GETLINK: u16 = 18;
@@ -33,6 +35,11 @@ const DONE: u16 = 3;
 const OVERRUN: u16 = 4;
 const MULTI: u16 = 2;
 const DUMP_INTR: u16 = 0x10;
+const LINK: u16 = 5;
+const MASTER: u16 = 10;
+const LINK_NETNSID: u16 = 37;
+const PROP_LIST: u16 = 52;
+const ALT_IFNAME: u16 = 53;
 
 /// Complete fresh observations attempted before a torn snapshot is reported.
 const RACE_ATTEMPTS: usize = 4;
@@ -58,21 +65,47 @@ pub(crate) fn is_raced(error: &anyhow::Error) -> bool {
     error.downcast_ref::<RacedObservation>().is_some()
 }
 
-fn raced(reason: &'static str) -> anyhow::Error {
+pub(crate) fn raced(reason: &'static str) -> anyhow::Error {
     anyhow::Error::new(RacedObservation(reason))
 }
+
+/// The kernel has not answered in time. What it would say is not wrong, only
+/// late: it waits for changes of interfaces that run, and for a busy machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "interface observer timed out after {} seconds",
+            TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for Late {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     name: String,
+    other_names: Vec<String>,
     mac: Option<Vec<u8>>,
+    /// The interface it is made on, of the same network namespace.
+    lower: Option<u32>,
+    /// The bridge, bond or VRF that it belongs to.
+    master: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Interface {
     pub(crate) name: String,
+    /// Its alternative names, which work wherever the kernel is asked for a name.
+    pub(crate) other_names: Vec<String>,
     pub(crate) index: u32,
     pub(crate) mac: Option<Vec<u8>>,
+    /// The interfaces directly below it: the one it is made on, and its members.
+    pub(crate) below: Vec<u32>,
     /// Preserve kernel order: the first address is implicit masquerade's source.
     pub(crate) addresses: Vec<Prefix>,
     /// The link's IPv6 addresses, in kernel order. Only "is this one of the
@@ -92,6 +125,26 @@ pub(crate) struct Addresses {
 /// syscalls and scheduling are still subject to the overall observer deadline.
 pub(crate) fn read() -> Result<Vec<Interface>> {
     retry_raced(RACE_ATTEMPTS, read_once)
+}
+
+/// [`read`] for the start of the agent, which ends if this fails. Nothing of this
+/// agent is attached yet, so nothing waits for the answer.
+pub(crate) fn read_at_start() -> Result<Vec<Interface>> {
+    retry_late(START_LIMIT, read)
+}
+
+/// Run `observe` until it returns anything other than a late answer. After `limit`
+/// no further try begins.
+fn retry_late<T>(limit: Duration, mut observe: impl FnMut() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    loop {
+        match observe() {
+            Err(error) if error.downcast_ref::<Late>().is_some() && started.elapsed() < limit => {
+                log::warn!("cannot list the interfaces yet, trying again: {error:#}");
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Run `observe` until it returns anything other than a torn snapshot, at most
@@ -139,14 +192,23 @@ fn finish(
     if first != second {
         return Err(raced("link identities changed during address observation"));
     }
+    let mut below: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (index, link) in &first {
+        below.entry(*index).or_default().extend(link.lower);
+        if let Some(master) = link.master {
+            below.entry(master).or_default().push(*index);
+        }
+    }
     Ok(first
         .into_iter()
         .map(|(index, link)| {
             let observed = addresses.remove(&index).unwrap_or_default();
             Interface {
                 name: link.name,
+                other_names: link.other_names,
                 index,
                 mac: link.mac,
+                below: below.remove(&index).unwrap_or_default(),
                 addresses: observed.v4,
                 addresses6: observed.v6,
             }
@@ -167,7 +229,10 @@ fn aligned(length: usize) -> Result<usize> {
 }
 
 /// Structural validation includes unknown attributes, which remain extensible.
-fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn attributes(
+    mut bytes: &[u8],
+    mut visit: impl FnMut(u16, &[u8]) -> Result<()>,
+) -> Result<()> {
     while !bytes.is_empty() {
         ensure!(bytes.len() >= 4, "truncated netlink attribute header");
         let length = usize::from(u16_at(bytes, 0));
@@ -193,6 +258,8 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
     ensure!(index > 0 && index <= i32::MAX as u32, "invalid link index");
     let mut name = None;
     let mut mac = None;
+    let mut other_names = Vec::new();
+    let (mut lower, mut master, mut is_elsewhere) = (None, None, false);
     attributes(&payload[16..], |kind, value| {
         match kind & 0x3fff {
             3 => {
@@ -210,6 +277,29 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
                 ensure!(kind == 1 && mac.is_none(), "ambiguous link MAC attribute");
                 mac = Some(value.to_vec());
             }
+            LINK | MASTER => {
+                ensure!(value.len() == 4, "invalid number of a related link");
+                let related = Some(u32_at(value, 0)).filter(|index| *index != 0);
+                if kind & 0x3fff == LINK {
+                    lower = related;
+                } else {
+                    master = related;
+                }
+            }
+            LINK_NETNSID => is_elsewhere = true,
+            PROP_LIST => attributes(value, |kind, value| {
+                if kind == ALT_IFNAME {
+                    let text = value
+                        .strip_suffix(&[0])
+                        .context("invalid alternative link name")?;
+                    other_names.push(
+                        std::str::from_utf8(text)
+                            .context("non-UTF8 link name")?
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            })?,
             _ => {}
         }
         Ok(())
@@ -219,7 +309,16 @@ fn add_link(links: &mut BTreeMap<u32, Link>, payload: &[u8]) -> Result<()> {
         !links.contains_key(&index) && !links.values().any(|link| link.name == name),
         "duplicate observed link identity"
     );
-    links.insert(index, Link { name, mac });
+    links.insert(
+        index,
+        Link {
+            name,
+            other_names,
+            mac,
+            lower: lower.filter(|_| !is_elsewhere),
+            master,
+        },
+    );
     Ok(())
 }
 
@@ -376,11 +475,11 @@ struct Budget {
 
 impl Budget {
     fn check(&self) -> Result<()> {
-        ensure!(
-            Instant::now() < self.deadline,
-            "interface observer timed out after 2 seconds"
-        );
-        Ok(())
+        if Instant::now() < self.deadline {
+            Ok(())
+        } else {
+            Err(Late.into())
+        }
     }
 
     fn charge(&mut self, length: usize) -> Result<()> {
@@ -719,6 +818,39 @@ mod tests {
     }
 
     #[test]
+    fn native_parser_keeps_what_a_link_belongs_to_and_its_other_names() {
+        let related = |index, name, attributes: &[(u16, u32)]| {
+            let mut bytes = link(index, name);
+            for (kind, value) in attributes {
+                bytes.extend(attr(*kind, &value.to_ne_bytes()));
+            }
+            bytes
+        };
+        let mut links = BTreeMap::new();
+        add_link(&mut links, &link(2, "bond0")).unwrap();
+        add_link(&mut links, &related(3, "port0", &[(10, 2)])).unwrap();
+        add_link(&mut links, &related(4, "vlan0", &[(5, 2)])).unwrap();
+        // Its other end is elsewhere, and so is the number.
+        add_link(&mut links, &related(5, "veth0", &[(5, 2), (37, 0)])).unwrap();
+        add_link(&mut links, &related(6, "gre0", &[(5, 0)])).unwrap();
+        let mut named = link(7, "enp1s0");
+        let names = [attr(53, b"wan0\0"), attr(53, b"a-name-with-20-bytes\0")].concat();
+        named.extend(attr(52 | 0x8000, &names));
+        add_link(&mut links, &named).unwrap();
+        let observed = finish(links.clone(), links, BTreeMap::new()).unwrap();
+        let below: Vec<&[u32]> = observed.iter().map(|link| &link.below[..]).collect();
+        assert_eq!(below, [&[3][..], &[], &[2], &[], &[], &[]]);
+        assert_eq!(observed[5].other_names, ["wan0", "a-name-with-20-bytes"]);
+        assert!(
+            add_link(
+                &mut BTreeMap::new(),
+                &[link(8, "x"), attr(10, &[1])].concat()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn native_parser_keeps_ipv6_only_link_and_local_fallback() {
         let mut links = BTreeMap::new();
         add_link(&mut links, &link(9, "v6only")).unwrap();
@@ -930,6 +1062,45 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert!(!is_raced(&error));
+    }
+
+    #[test]
+    fn a_late_answer_is_asked_for_again_until_the_limit() {
+        fn late<T>() -> Result<T> {
+            Err(anyhow::Error::new(Late).context("reading"))
+        }
+        let mut calls = 0;
+        let value = retry_late(Duration::from_secs(60), || {
+            calls += 1;
+            if calls < 3 { late() } else { Ok(calls) }
+        });
+        assert_eq!((value.unwrap(), calls), (3, 3));
+
+        let (mut calls, limit) = (0, Duration::from_millis(50));
+        let error = retry_late(limit, || -> Result<()> {
+            calls += 1;
+            std::thread::sleep(limit / 4);
+            late()
+        });
+        assert!((2..=5).contains(&calls), "{calls}");
+        assert!(format!("{:#}", error.unwrap_err()).contains("timed out"));
+
+        // What is wrong is not asked for again.
+        let mut calls = 0;
+        let error = retry_late(Duration::from_secs(60), || -> Result<()> {
+            calls += 1;
+            anyhow::bail!("netlink request failed")
+        });
+        assert!(error.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_socket_without_an_answer_is_late() {
+        let mut socket = Socket::open().unwrap();
+        socket.budget.deadline = Instant::now() + Duration::from_millis(20);
+        let error = socket.wait(libc::POLLIN).unwrap_err();
+        assert!(error.downcast_ref::<Late>().is_some(), "{error:#}");
     }
 
     #[test]

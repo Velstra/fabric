@@ -54,6 +54,7 @@ mod pmtu;
 mod policy;
 mod portal;
 mod ratelimit;
+mod recovery;
 mod reject;
 mod segment;
 pub mod spb;
@@ -76,7 +77,9 @@ pub use conntrack::{
     ConntrackTimeouts, FirewallKey, FirewallState, HALF_CLOSE_MIN_S, RESET_WINDOW_MAX, ResetCheck,
     nat_lifetime,
 };
-pub use dhcp::{DHCP_FIB_NOT_FORWARDED, dhcp_fib_is_local, dhcpv4_reply_matches};
+pub use dhcp::{
+    DHCP_FIB_NOT_FORWARDED, dhcp_fib_is_local, dhcpv4_reply_matches, steers_ipv4, steers_ipv6,
+};
 pub use firewall_session::{FirewallSession, FirewallSessionKey, SessionDirection, SessionError};
 pub use flow_admission::{
     Revalidation, RuleTables, opening_verdict_v4, revalidate, rule_winner_v4,
@@ -111,19 +114,22 @@ pub use mss::{ipv6_mss_ceiling, mss_clamp_csum_operands};
 pub use npt::{Npt66, npt66_rewrite, oc_add};
 pub use overlay::{
     ARP_REPLY, ARP_REQUEST, ArpEntry, ArpKey, ArpReply, ETHERTYPE_ARP, Encap, FloodSet,
-    GENEVE_PORT, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, IrbEndpoint, IrbRewrite,
-    LocalMac, LocalMacKey, MAX_FLOOD_VTEPS, MacFdbKey, ND_NA_MSG_LEN, NaReply, NdKey,
-    OVERLAY_OUTER_LEN, OverlayConfig, TunnelEndpoint, TunnelKey, VXLAN_PORT, build_encap,
-    decode_vni, encap_kind, icmpv6_checksum, is_overlay_dport, overlay_src_port, plan_arp_reply,
-    plan_irb, plan_na_reply, write_encap,
+    GENEVE_PORT, ICMPV6_NEIGHBOR_ADVERT, ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_REDIRECT,
+    ICMPV6_ROUTER_ADVERT, IrbEndpoint, IrbRewrite, LocalMac, LocalMacKey, MAX_FLOOD_VTEPS,
+    MacFdbKey, ND_NA_MSG_LEN, NaReply, NdKey, OVERLAY_OUTER_LEN, OverlayConfig, TunnelEndpoint,
+    TunnelKey, UNDERLAY_LISTED, UNDERLAY_NEVER, UNDERLAYS_ARE_LISTED, VXLAN_PORT, build_encap,
+    checksums, decode_vni, encap_kind, icmpv6_checksum, is_overlay_dport, may_unwrap,
+    overlay_src_port, plan_arp_reply, plan_irb, plan_na_reply, write_encap,
 };
 pub use packet::{
-    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, PORT_ENFORCE_MAC, PORT_ENFORCE_V4,
-    PORT_ENFORCE_V6, PacketMeta, PolicyId, PortAddr4, PortAddr6, PortBinding, PortKey, RawFraming,
-    ScopedAddr, ScopedAddr6, ScopedDstPortKey, ScopedDstPortKey6, ScopedMac, ScopedPortKey,
-    ScopedSrcPortKey, ScopedSrcPortKey6, ethertype_passes_unfiltered, icmp_reply_probe,
+    ETHERTYPE_IPV4, ETHERTYPE_IPV6, IEEE_8023_MAX_LENGTH, MAX_PRIORITY_TAGS, PORT_BLOCKLIST,
+    PORT_CHECK_STRICT_SOURCE, PORT_ENFORCE_MAC, PORT_ENFORCE_V4, PORT_ENFORCE_V6, PORT_GUEST,
+    PORT_POLICED, PORT_ROUTER, PORT_STRICT_LINK_LOCAL, PacketMeta, PolicyId, PortAddr4, PortAddr6,
+    PortBinding, PortKey, PortNumber, RawFraming, ScopedAddr, ScopedAddr6, ScopedDstPortKey,
+    ScopedDstPortKey6, ScopedMac, ScopedPortKey, ScopedSrcPortKey, ScopedSrcPortKey6, VLAN_TAG_LEN,
+    ethertype_is_link_control, ethertype_passes_unfiltered, hides_ip, icmp_reply_probe,
     icmp_type_key, icmp_type_probe, ip_proto, ipv4_options_refused, ipv6_ext_len, is_ipv6_ext,
-    llc_passes_unfiltered, lpm_key_addr, raw_ip_framing,
+    is_priority_tag, is_vlan_tag, llc_passes_unfiltered, lpm_key_addr, raw_ip_framing, vlan_tag,
 };
 pub use parse::{ParseResult, parse_frame};
 pub use pmtu::{
@@ -133,23 +139,27 @@ pub use pmtu::{
     icmp_frag_needed_message, icmp_is_error, plan_icmp_frag_needed,
 };
 pub use policy::{
-    Action, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, Counter, MAX_BLOCKLIST, MAX_RULE_LIMITS,
-    PORT_RULE_IN_ONLY, PORT_RULE_LOG, PORT_RULE_OUT_ONLY, PORT_RULE_PRESENT, PORT_RULE_V4_ONLY,
-    PORT_RULE_V6_ONLY, StateFacts, VERDICT_REASONS, Verdict, admit_established_egress_reply,
-    blocklist_refuses_egress, blocklist_refuses_ingress, decide, decide_egress, egress_posture,
-    port_rule_action, port_rule_bits, port_rule_denies, port_rule_excluded, port_rule_limit,
-    port_rule_logs, port_rule_present, port_rule_value, port_rule_winner, port_rule_with_limit,
-    stateful_verdict,
+    Action, CLOSED_PROGRAM, CONFIG_FAILED, CONFIG_READY, CONFIG_UPDATING, Counter, MAX_BLOCKLIST,
+    MAX_RULE_LIMITS, PORT_RULE_IN_ONLY, PORT_RULE_LOG, PORT_RULE_OUT_ONLY, PORT_RULE_PRESENT,
+    PORT_RULE_V4_ONLY, PORT_RULE_V6_ONLY, StateFacts, VERDICT_REASONS, Verdict,
+    admit_egress_icmp_error, admit_established_egress_reply, blocklist_refuses_egress,
+    blocklist_refuses_ingress, decide, decide_egress, egress_posture, port_rule_action,
+    port_rule_bits, port_rule_denies, port_rule_excluded, port_rule_limit, port_rule_logs,
+    port_rule_present, port_rule_value, port_rule_winner, port_rule_with_limit, stateful_verdict,
 };
 pub use portal::{
     PortalClientKey, PortalGate, PortalSeenKey, gate_admits_unauthenticated, v6_source_is_v4_mapped,
 };
 pub use ratelimit::RateBucket;
+pub use recovery::{
+    MAX_RECOVERY_ENTRIES, RECOVERY_KEY_BITS, Recovery, RecoverySource, RecoveryUse, Transport,
+    is_overlay, recovery_key, recovery_verdict,
+};
 pub use reject::{
-    ICMP_UNREACH_PREPEND, ICMP_UNREACH_TOTAL_LEN, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND,
-    ICMPV6_UNREACH_QUOTE, IcmpUnreach, Icmpv6Unreach, TcpRst, icmp, icmp_checksum,
-    icmpv6_error_allowed, icmpv6_port_unreachable_checksum, plan_icmp_unreachable,
-    plan_icmpv6_port_unreachable, plan_tcp_rst, plan_tcp_rst_v6, tcp_flags,
+    ICMP_UNREACH_FRAME, ICMP_UNREACH_PREPEND, ICMP_UNREACH_QUOTE, ICMP_UNREACH_TOTAL_LEN,
+    ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE, IcmpUnreach, Icmpv6Unreach,
+    TcpRst, icmp, icmp_checksum, icmpv6_error_allowed, icmpv6_port_unreachable_checksum,
+    plan_icmp_unreachable, plan_icmpv6_port_unreachable, plan_tcp_rst, plan_tcp_rst_v6, tcp_flags,
 };
 pub use segment::{EsMeta, EsPort, EsVerdict, MAX_ES_PEERS, es_verdict};
 pub use srv6::{

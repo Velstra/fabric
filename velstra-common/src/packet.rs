@@ -125,6 +125,55 @@ pub const fn ethertype_passes_unfiltered(ethertype: u16) -> bool {
     )
 }
 
+/// Whether a frame of this EtherType passes a guest port whose policy can
+/// refuse something ([`PORT_POLICED`]): link control that cannot carry IP.
+///
+/// Narrower than [`ethertype_passes_unfiltered`]. That one asks what a link
+/// needs, and admits encapsulations whose payload is judged on an interface of
+/// its own. Behind a guest port there is no such interface: the guest itself
+/// opens the VLAN tag or the PPPoE session, and finds the packet its policy
+/// refuses.
+#[inline(always)]
+pub const fn ethertype_is_link_control(ethertype: u16) -> bool {
+    matches!(ethertype, 0x0806 | 0x88cc | 0x888e | 0x8809)
+}
+
+/// Whether this (host-order) EtherType is a VLAN tag.
+#[inline(always)]
+pub const fn is_vlan_tag(ethertype: u16) -> bool {
+    matches!(ethertype, 0x8100 | 0x88a8 | 0x9100)
+}
+
+/// The length of a VLAN tag.
+pub const VLAN_TAG_LEN: usize = 4;
+
+/// So many tags with the id 0 are taken off a frame. One with more is dropped: no
+/// device has a reason to send it.
+pub const MAX_PRIORITY_TAGS: usize = 2;
+
+/// Whether the kernel takes this VLAN tag off by itself and gives what is behind it
+/// to the same interface. The id 0 says that a tag carries a priority only (IEEE
+/// 802.1Q, 9.6). The kernel does so for these two types and not for 0x9100.
+#[inline(always)]
+pub const fn is_priority_tag(ethertype: u16, control: u16) -> bool {
+    matches!(ethertype, 0x8100 | 0x88a8) && control & 0xfff == 0
+}
+
+/// A VLAN tag as one number: its EtherType and, without the priority bits, the
+/// VLAN that its control field names.
+#[inline(always)]
+pub const fn vlan_tag(ethertype: u16, control: u16) -> u32 {
+    (ethertype as u32) << 16 | (control & 0xfff) as u32
+}
+
+/// Whether a frame may carry IP where the classifier does not look for it:
+/// behind VLAN tags. `outer` is its EtherType, `inner` the one behind as many
+/// tags as the caller took off. A tag that is still there may hide anything.
+#[inline(always)]
+pub const fn hides_ip(outer: u16, inner: u16) -> bool {
+    is_vlan_tag(outer) && (is_vlan_tag(inner) || matches!(inner, ETHERTYPE_IPV4 | ETHERTYPE_IPV6))
+}
+
 /// The largest value of the Ethernet type/length field that is a **length**
 /// (IEEE 802.3 §3.2.6): a frame whose field is at most this carries an 802.2
 /// LLC header after it instead of an EtherType payload.
@@ -1015,8 +1064,36 @@ pub struct PortBinding {
     /// enforcing addresses that were never assigned would black-hole the guest
     /// rather than protect anybody from it.
     pub flags: u8,
-    /// Explicit padding, always zero: a hash map compares the whole value.
-    pub _pad: u8,
+    /// `PORT_CHECK_*`: what is asked of this port beyond its policy. Agents that
+    /// know of none wrote zero here.
+    pub checks: u8,
+}
+
+/// What the agent calls one port for as long as it exists: the value of
+/// `PORT_NUMBERS`, by interface index.
+///
+/// An interface index does not name a port in connection state. It can be used
+/// again once its interface is gone, and it can be larger than the bits
+/// [`crate::FirewallState::track`] has for it. A number is given out once and
+/// never again while state that names it can exist: every attachment to a new
+/// interface gets one, and so does a port that takes over another identity.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PortNumber {
+    /// Zero: the port has none, so no state names it.
+    pub number: u32,
+    /// The kernel's id of the pinned hook on the interface, or zero. It ends
+    /// with the interface, so it tells a later agent whether this is the same.
+    pub link: u32,
+    pub vni: u32,
+    pub mac: [u8; 6],
+    /// Explicit padding, always zero.
+    pub _pad: [u8; 2],
+}
+
+impl PortNumber {
+    /// The largest number connection state has room for.
+    pub const MAX: u32 = u32::MAX >> 6;
 }
 
 /// Enforce the source MAC on this port.
@@ -1025,6 +1102,24 @@ pub const PORT_ENFORCE_MAC: u8 = 1 << 0;
 pub const PORT_ENFORCE_V4: u8 = 1 << 1;
 /// Enforce the source IPv6 against [`PortAddr6`].
 pub const PORT_ENFORCE_V6: u8 = 1 << 2;
+/// A guest is behind this port: what leaves the interface enters the guest.
+pub const PORT_GUEST: u8 = 1 << 3;
+/// The port's policy can refuse something. What the data plane cannot judge
+/// then does not pass a [`PORT_GUEST`] port, see
+/// [`crate::ethertype_is_link_control`].
+pub const PORT_POLICED: u8 = 1 << 4;
+/// The port's policy has a blocklist, so what enters the guest is looked up in
+/// it by source as well.
+pub const PORT_BLOCKLIST: u8 = 1 << 5;
+/// The guest behind this port routes or hands out addresses for its network: it
+/// may send router advertisements, redirects and DHCP answers.
+pub const PORT_ROUTER: u8 = 1 << 6;
+/// The only link-local address of this port is the one its MAC gives.
+pub const PORT_STRICT_LINK_LOCAL: u8 = 1 << 7;
+
+/// In [`PortBinding::checks`]: the route back to a source has to leave by this very
+/// port, see [`crate::SourceValidation::on_port`].
+pub const PORT_CHECK_STRICT_SOURCE: u8 = 1 << 0;
 
 impl PortBinding {
     #[inline]
@@ -1032,8 +1127,13 @@ impl PortBinding {
         Self {
             mac,
             flags,
-            _pad: 0,
+            checks: 0,
         }
+    }
+
+    #[inline]
+    pub const fn with_checks(self, checks: u8) -> Self {
+        Self { checks, ..self }
     }
 
     #[inline]
@@ -1088,6 +1188,8 @@ impl PortAddr6 {
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PortBinding {}
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for PortNumber {}
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for PortAddr4 {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PortAddr6 {}
@@ -1120,6 +1222,52 @@ mod tests {
 
     /// The DP-36 case: a bare IPv4 packet from 8.0.64.0/12 whose destination's
     /// first two octets equal `len - 14` read as a framed one before.
+    #[test]
+    fn a_vlan_tag_does_not_depend_on_the_priority() {
+        assert_eq!(vlan_tag(0x8100, 20), 0x8100_0014);
+        assert_eq!(vlan_tag(0x8100, 0xf014), vlan_tag(0x8100, 20));
+        assert_ne!(vlan_tag(0x88a8, 20), vlan_tag(0x8100, 20));
+        assert_ne!(vlan_tag(0x8100, 0), 0);
+    }
+
+    #[test]
+    fn only_a_tag_without_a_vlan_is_a_priority_tag() {
+        for ethertype in [0x8100, 0x88a8] {
+            assert!(super::is_priority_tag(ethertype, 0));
+            assert!(
+                super::is_priority_tag(ethertype, 0xf000),
+                "priority 7 and DEI"
+            );
+            for id in [1, 100, 0xfff] {
+                assert!(!super::is_priority_tag(ethertype, id));
+                assert!(!super::is_priority_tag(ethertype, 0xe000 | id));
+            }
+        }
+        for ethertype in [0x9100, 0x0800, 0x86dd, 0x0806, 0] {
+            assert!(!super::is_priority_tag(ethertype, 0), "{ethertype:#06x}");
+        }
+    }
+
+    #[test]
+    fn ip_behind_vlan_tags_is_hidden_and_nothing_else_is() {
+        for tag in [0x8100, 0x88a8, 0x9100] {
+            assert!(super::hides_ip(tag, super::ETHERTYPE_IPV4));
+            assert!(super::hides_ip(tag, super::ETHERTYPE_IPV6));
+            assert!(
+                super::hides_ip(tag, 0x8100),
+                "more tags than were taken off"
+            );
+            assert!(!super::hides_ip(tag, 0x0806), "ARP");
+            assert!(!super::hides_ip(tag, 0x88cc), "LLDP");
+        }
+        // Without a tag the classifier sees the packet itself.
+        assert!(!super::hides_ip(
+            super::ETHERTYPE_IPV4,
+            super::ETHERTYPE_IPV4
+        ));
+        assert!(!super::hides_ip(0x0806, 0x0806));
+    }
+
     #[test]
     fn a_bare_packet_shaped_like_a_framed_one_is_still_bare() {
         let len = 1500usize;

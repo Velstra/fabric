@@ -63,14 +63,22 @@ _no_offload() {
   have ethtool && nse "$ns" ethtool -K "$dev" tx off rx off >/dev/null 2>&1 || true
 }
 
-# Create a veth pair with one end in each of two namespaces and assign IPv4s.
+# An IPv6 address without `nodad` cannot send for its first seconds.
+add_address() { # ns dev cidr
+  case "$3" in
+    *:*) add6 "$@" ;;
+    *) nse "$1" ip addr add "$3" dev "$2" ;;
+  esac
+}
+
+# Create a veth pair with one end in each of two namespaces and assign addresses.
 # Pass "-" as a cidr to leave that end address-less (e.g. a bridge-side tap).
 #   veth_pair ns1 dev1 cidr1  ns2 dev2 cidr2
 veth_pair() {
   local ns1=$1 dev1=$2 ip1=$3 ns2=$4 dev2=$5 ip2=$6
   ip link add "$dev1" netns "$ns1" type veth peer name "$dev2" netns "$ns2"
-  [ "$ip1" != "-" ] && nse "$ns1" ip addr add "$ip1" dev "$dev1"
-  [ "$ip2" != "-" ] && nse "$ns2" ip addr add "$ip2" dev "$dev2"
+  [ "$ip1" != "-" ] && add_address "$ns1" "$dev1" "$ip1"
+  [ "$ip2" != "-" ] && add_address "$ns2" "$dev2" "$ip2"
   nse "$ns1" ip link set "$dev1" up
   nse "$ns2" ip link set "$dev2" up
   _no_offload "$ns1" "$dev1"
@@ -80,6 +88,11 @@ veth_pair() {
 # Add an IPv6 address to a device in a namespace.
 add6() { nse "$1" ip -6 addr add "$3" dev "$2" nodad; }
 
+# Whether a TCP server listens there. Its start can take a while on a busy machine.
+listens() { # namespace port
+  [ -n "$(nse "$1" ss -Hltn "sport = :$2")" ]
+}
+
 # --- agent ------------------------------------------------------------------
 # Start the agent inside a namespace. Sets LAST_LOG / LAST_PID.
 #   agent_start <ns> -- <agent args...>
@@ -88,16 +101,21 @@ agent_start() {
   shift
   [ "$1" = "--" ] && shift
   local log="$WORKDIR/agent-${ns}-$RANDOM.log"
+  # What an agent keeps for its next start must not reach another test. With OLD set,
+  # it is the agent OLD_BIN, and Fabric 0.6 does not know the option.
+  local state=(--state-dir "$WORKDIR/state-$RANDOM$RANDOM")
+  if [ -n "${OLD:-}" ] && ! "$OLD_BIN" run --help 2>&1 | found -e --state-dir; then state=(); fi
   # Launch the executable directly: a background shell function leaves its
   # child alive when cleanup kills the function's subshell PID.
-  ip netns exec "$ns" "$BIN" run --xdp-mode "${VELSTRA_E2E_XDP_MODE:-skb}" --stats-interval 1 "$@" >"$log" 2>&1 &
+  ip netns exec "$ns" "$BIN" run --xdp-mode "${VELSTRA_E2E_XDP_MODE:-skb}" --stats-interval 1 "${state[@]}" "$@" >"$log" 2>&1 &
   local pid=$!
   _AGENTS+=("$pid")
   LAST_LOG="$log"
   LAST_PID="$pid"
-  # Wait until it reports live (or died).
+  # Wait until it reports live (or died). A loaded machine needs more than ten
+  # seconds for the verifier alone.
   local i
-  for i in $(seq 1 100); do
+  for i in $(seq 1 600); do
     if grep -q "Velstra is live" "$log" 2>/dev/null; then return 0; fi
     if ! kill -0 "$pid" 2>/dev/null; then
       echo "  agent died on startup; log:" >&2
@@ -135,12 +153,28 @@ agent_stop() {
 agent_map() { # name
   local id
   while read -r id; do
-    if bpftool -j map show id "$id" 2>/dev/null | grep -q "\"name\":\"$1\""; then
+    if bpftool -j map show id "$id" 2>/dev/null | found "\"name\":\"$1\""; then
       echo "$id"
       return 0
     fi
   done < <(sed -n 's/^map_id:[[:space:]]*//p' "/proc/$LAST_PID"/fdinfo/* 2>/dev/null | sort -un)
   return 1
+}
+
+# Whether what comes in has a match. `grep -q` stops at the first one, and with
+# pipefail the program that still writes then makes the whole line fail.
+found() { [ -n "$(grep "$@")" ]; }
+
+# The agent has to run with --query-socket "$WORKDIR/query.sock".
+query() { # words
+  python3 - "$WORKDIR/query.sock" "$*" <<-'EOF'
+	import socket, sys
+	s = socket.socket(socket.AF_UNIX)
+	s.connect(sys.argv[1])
+	s.sendall(sys.argv[2].encode() + b"\n")
+	s.shutdown(socket.SHUT_WR)
+	print(s.recv(65536).decode().strip())
+	EOF
 }
 
 # --- assertions -------------------------------------------------------------
@@ -154,9 +188,26 @@ counter() {
 # Give the periodic stats dump time to land in the log.
 settle() { sleep "${1:-2}"; }
 
+# The seconds are for a fast machine. A slow one gets three times as many: there
+# the verifier alone takes ten seconds to load the agent's programs.
+wait_for() { # seconds command...
+  local end=$((SECONDS + 3 * $1))
+  shift
+  while [ "$SECONDS" -lt "$end" ]; do
+    "$@" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# A counter that is still too low gets ten more seconds to reach the log.
 assert_ge() { # log name min msg
-  local v
-  v="$(counter "$1" "$2")"
+  local v i
+  for i in $(seq 1 20); do
+    v="$(counter "$1" "$2")"
+    [ "${v:-0}" -ge "$3" ] 2>/dev/null && break
+    sleep 0.5
+  done
   if [ "${v:-0}" -ge "$3" ] 2>/dev/null; then ok "$4 [$2=$v ≥ $3]"; else
     bad "$4 [$2=$v, expected ≥ $3]"
     _dump "$1"

@@ -9,23 +9,24 @@
 //! failed attach costs the filter — BUM duplicates on the segment — and never
 //! the firewall.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow};
 use aya::{
     Ebpf,
     programs::{
         LinkOrder, ProgramError,
-        tc::{
-            NlOptions, SchedClassifier, SchedClassifierLink, TcAttachOptions, TcAttachType,
-            qdisc_add_clsact,
-        },
+        tc::{NlOptions, SchedClassifier, SchedClassifierLink, TcAttachOptions, TcAttachType},
     },
 };
 use log::{info, warn};
 use velstra_config::RuntimeConfig;
 
-use super::{InterfaceLink, if_nametoindex};
+use super::{InterfaceLink, attach_tc};
+use crate::{
+    link_index::is_gone,
+    persist::{LinkRole, Persist},
+};
 
 /// Copies a decapsulated frame's source VTEP from XDP metadata to `skb->mark`.
 pub(super) const MARK_PROGRAM: &str = "velstra_es_mark";
@@ -47,30 +48,36 @@ impl EsHooks {
     /// Attach what `cfg` needs and detach what it no longer does. Called on
     /// every apply: a controller-driven agent's attachments appear after it
     /// starts, as its tenant taps do.
-    pub(super) fn sync(&mut self, ebpf: &mut Ebpf, cfg: &RuntimeConfig) {
-        let underlay = cfg
-            .overlay
-            .as_ref()
+    pub(super) fn sync(&mut self, ebpf: &mut Ebpf, cfg: &RuntimeConfig, persist: Option<&Persist>) {
+        let underlays = (cfg.overlay.as_ref())
             .filter(|_| !cfg.es_ports.is_empty())
-            .map(|o| o.underlay_iface.as_str());
+            .map(|overlay| {
+                let only = || BTreeSet::from([overlay.underlay_iface.clone()]);
+                cfg.underlay_ifaces.clone().unwrap_or_else(only)
+            })
+            .unwrap_or_default();
         self.mark
-            .retain(|name, link| Some(name.as_str()) == underlay && link.is_current(name));
+            .retain(|name, link| underlays.contains(name) && link.is_current(name));
         self.egress.retain(|name, link| {
             cfg.es_ports.iter().any(|p| &p.iface == name) && link.is_current(name)
         });
-        if let Some(underlay) = underlay
-            && !self.mark.contains_key(underlay)
-        {
+        for underlay in &underlays {
+            // Of the list, one may appear later. The apply that follows attaches it.
+            let is_later = cfg.underlay_ifaces.is_some() && is_gone(underlay);
+            if self.mark.contains_key(underlay) || is_later {
+                continue;
+            }
             attach_into(
                 &mut self.mark,
                 ebpf,
-                MARK_PROGRAM,
+                (MARK_PROGRAM, LinkRole::SegmentMark),
                 underlay,
                 TcAttachType::Ingress,
+                persist,
             );
         }
         for port in &cfg.es_ports {
-            if self.egress.contains_key(&port.iface) || if_nametoindex(&port.iface).is_err() {
+            if self.egress.contains_key(&port.iface) || is_gone(&port.iface) {
                 // Attached, or not there yet: the apply that follows its
                 // creation attaches it.
                 continue;
@@ -78,11 +85,22 @@ impl EsHooks {
             attach_into(
                 &mut self.egress,
                 ebpf,
-                EGRESS_PROGRAM,
+                (EGRESS_PROGRAM, LinkRole::SegmentEgress),
                 &port.iface,
                 TcAttachType::Egress,
+                persist,
             );
         }
+    }
+
+    pub(super) fn links(&self) -> impl Iterator<Item = &InterfaceLink<SchedClassifierLink>> {
+        self.mark.values().chain(self.egress.values())
+    }
+
+    pub(super) fn links_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut InterfaceLink<SchedClassifierLink>> {
+        self.mark.values_mut().chain(self.egress.values_mut())
     }
 
     /// Forget hooks whose interface has gone; they detached with it.
@@ -95,11 +113,12 @@ impl EsHooks {
 fn attach_into(
     links: &mut BTreeMap<String, InterfaceLink<SchedClassifierLink>>,
     ebpf: &mut Ebpf,
-    program: &str,
+    (program, role): (&str, LinkRole),
     iface: &str,
     attach_type: TcAttachType,
+    persist: Option<&Persist>,
 ) {
-    match attach_first(ebpf, program, iface, attach_type) {
+    match attach_first(ebpf, (program, role), iface, attach_type, persist) {
         Ok(link) => {
             info!("attached EVPN multihoming hook {program} to {iface}");
             links.insert(iface.to_string(), link);
@@ -116,9 +135,10 @@ fn attach_into(
 /// [`NETLINK_PRIORITY`].
 fn attach_first(
     ebpf: &mut Ebpf,
-    program: &str,
+    (program, role): (&str, LinkRole),
     iface: &str,
     attach_type: TcAttachType,
+    persist: Option<&Persist>,
 ) -> Result<InterfaceLink<SchedClassifierLink>> {
     let classifier: &mut SchedClassifier = ebpf
         .program_mut(program)
@@ -128,28 +148,26 @@ fn attach_first(
         Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
         Err(e) => return Err(e).with_context(|| format!("loading {program}")),
     }
-    let ifindex = if_nametoindex(iface)?;
-    // Idempotent: a pre-existing clsact qdisc is fine.
-    let _ = qdisc_add_clsact(iface);
-    let id = match classifier.attach_with_options(
-        iface,
-        attach_type,
-        TcAttachOptions::TcxOrder(LinkOrder::first()),
-    ) {
-        Ok(id) => id,
-        Err(_) => classifier
-            .attach_with_options(
-                iface,
-                attach_type,
-                TcAttachOptions::Netlink(NlOptions {
-                    priority: NETLINK_PRIORITY,
-                    ..Default::default()
-                }),
-            )
-            .with_context(|| format!("attaching {program} to {iface}"))?,
-    };
-    let link = classifier
-        .take_link(id)
-        .with_context(|| format!("owning the {program} attachment"))?;
-    InterfaceLink::new(iface, ifindex, link)
+    attach_tc(classifier, iface, role, persist, None, |classifier| {
+        let id = match classifier.attach_with_options(
+            iface,
+            attach_type,
+            TcAttachOptions::TcxOrder(LinkOrder::first()),
+        ) {
+            Ok(id) => id,
+            Err(_) => classifier
+                .attach_with_options(
+                    iface,
+                    attach_type,
+                    TcAttachOptions::Netlink(NlOptions {
+                        priority: NETLINK_PRIORITY,
+                        ..Default::default()
+                    }),
+                )
+                .with_context(|| format!("attaching {program} to {iface}"))?,
+        };
+        classifier
+            .take_link(id)
+            .with_context(|| format!("owning the {program} attachment"))
+    })
 }

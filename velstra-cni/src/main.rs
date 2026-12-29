@@ -15,6 +15,7 @@ mod attach;
 mod check;
 mod cni;
 mod controller;
+mod filter;
 mod ipam;
 mod key;
 mod net;

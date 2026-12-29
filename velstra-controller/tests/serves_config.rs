@@ -60,6 +60,8 @@ async fn controller_serves_and_updates_config() {
         Command::new(env!("CARGO_BIN_EXE_velstra-controller"))
             .args([
                 "serve",
+                "--state-dir",
+                dir.join("state").to_str().unwrap(),
                 "--listen",
                 &format!("127.0.0.1:{port}"),
                 "--admin-listen",
@@ -98,6 +100,7 @@ async fn controller_serves_and_updates_config() {
     let cfg = client
         .get_config(NodeRequest {
             node_id: "node-a".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
@@ -119,16 +122,15 @@ async fn controller_serves_and_updates_config() {
     assert_eq!(cfg.services[0].backends[0].ip, "10.0.1.2");
     let first_version = cfg.version;
 
-    // An unknown node gets the fail-open default (empty config).
-    let unknown = client
-        .get_config(NodeRequest {
-            node_id: "nope".into(),
-        })
-        .await
-        .expect("GetConfig")
-        .into_inner();
-    assert_eq!(unknown.default_action(), velstra_proto::Action::Pass);
-    assert!(unknown.services.is_empty());
+    // An unknown node gets no config, not an empty one.
+    let nope = NodeRequest {
+        node_id: "nope".into(),
+        ..Default::default()
+    };
+    let unknown = client.get_config(nope.clone()).await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
+    let unknown = client.watch_config(nope).await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::NotFound);
 
     // Change the file; WatchConfig must push a new version.
     std::fs::write(
@@ -143,6 +145,7 @@ async fn controller_serves_and_updates_config() {
     let mut stream = client
         .watch_config(NodeRequest {
             node_id: "node-a".into(),
+            ..Default::default()
         })
         .await
         .expect("WatchConfig")
@@ -200,6 +203,7 @@ async fn controller_serves_and_updates_config() {
     let served = client
         .get_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
@@ -217,22 +221,61 @@ async fn controller_serves_and_updates_config() {
     let summary = list.nodes.iter().find(|n| n.node_id == "node-b").unwrap();
     assert!(summary.from_admin);
 
-    // Deleting the override reverts node-b to the fail-open default.
+    // Deleting the override empties node-b, and the config says that is meant.
     admin
         .delete_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("DeleteConfig");
     let reverted = client
         .get_config(NodeRequest {
             node_id: "node-b".into(),
+            ..Default::default()
         })
         .await
         .expect("GetConfig")
         .into_inner();
-    assert_eq!(reverted.default_action(), velstra_proto::Action::Pass);
-    assert!(reverted.services.is_empty());
+    assert!(reverted.is_without_content());
+    assert!(reverted.intentionally_empty);
+
+    // A file with an error in it changes nothing for its node, and is shown.
+    let node = |id: &str| NodeRequest {
+        node_id: id.into(),
+        ..Default::default()
+    };
+    std::fs::write(dir.join("node-a.toml"), "default_action = oops").unwrap();
+    std::fs::write(dir.join("node-c.toml"), "default_action = oops").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let kept = client.get_config(node("node-a")).await.unwrap();
+    assert_eq!(kept.into_inner().blocklist, ["10.0.0.0/8"]);
+    let refused = client.get_config(node("node-c")).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    let nodes = admin.list_nodes(ListNodesRequest {}).await.unwrap();
+    let problems = nodes.into_inner().nodes;
+    let problems: Vec<_> = problems.iter().filter(|n| !n.problem.is_empty()).collect();
+    // An agent has asked for "nope", which nothing names.
+    let nodes: Vec<_> = problems.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(nodes, ["node-a", "node-c", "nope"], "{problems:?}");
+    let pushed = tokio::time::timeout(Duration::from_millis(200), stream.message()).await;
+    assert!(pushed.is_err(), "the agent was sent {pushed:?}");
+
+    // Neither does an empty file or none at all.
+    std::fs::write(dir.join("node-a.toml"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    std::fs::remove_file(dir.join("node-a.toml")).unwrap();
+    let pushed = tokio::time::timeout(Duration::from_secs(4), stream.message()).await;
+    assert!(pushed.is_err(), "the agent was sent {pushed:?}");
+
+    // Its removal has to be written down, and the agent is told that it is meant.
+    std::fs::write(dir.join("node-a.toml"), "removed = true").unwrap();
+    let removed = tokio::time::timeout(Duration::from_secs(6), stream.message())
+        .await
+        .expect("the agent was not told")
+        .unwrap()
+        .unwrap();
+    assert!(removed.is_without_content() && removed.intentionally_empty);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

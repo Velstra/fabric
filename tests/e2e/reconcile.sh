@@ -58,7 +58,7 @@ ctl_orch() { # ns args...
 
 controller_start() { # ns
   local ns=$1 log="$WORKDIR/controller.log" i
-  nse "$ns" "$CTL" serve --node-id 1 --bootstrap \
+  nse "$ns" "$CTL" serve --node-id 1 --bootstrap --state-dir "$WORKDIR/ctl-state" \
     --listen 127.0.0.1:50061 --admin-listen 127.0.0.1:50062 --raft-listen 127.0.0.1:50063 \
     >"$log" 2>&1 &
   _AGENTS+=("$!")
@@ -118,8 +118,10 @@ scenario_reconcile() {
 
   # The tenant NIC. A tap rather than a veth: it is what a VM gets, and the
   # agent attaches its firewall to whatever the config names.
-  nse host ip tuntap add dev "$TAP" mode tap
-  nse host ip link set "$TAP" up
+  if ! nse host ip tuntap add dev "$TAP" mode tap || ! nse host ip link set "$TAP" up; then
+    bad "cannot create a tap (is there a /dev/net/tun?)"
+    return
+  fi
 
   controller_start host || { bad "controller start"; return; }
   ok "controller up"

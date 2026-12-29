@@ -60,6 +60,7 @@ spec:
                 --admin-listen 0.0.0.0:50052 \
                 --raft-listen 0.0.0.0:50053 \
                 --raft-dir /var/lib/velstra \
+                --state-dir /var/lib/velstra/controller \
                 --peer "1=velstra-controller-0.${DOMAIN}:50053" \
                 --peer "2=velstra-controller-1.${DOMAIN}:50053" \
                 --peer "3=velstra-controller-2.${DOMAIN}:50053" \

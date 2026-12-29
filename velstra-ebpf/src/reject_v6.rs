@@ -1,17 +1,14 @@
 //! Plain IPv6 reject: a TCP RST, or an ICMPv6 port-unreachable for UDP.
 //! Extension-header/fragment rejects remain unsupported; never reinterpret
-//! their payload at fixed L4 offsets or answer them.
-use aya_ebpf::{
-    bindings::xdp_action,
-    helpers::{bpf_csum_diff, bpf_xdp_adjust_head, bpf_xdp_adjust_tail},
-    programs::XdpContext,
-};
+//! their payload at fixed L4 offsets or answer them. The caller has counted the
+//! packet as refused already.
+use aya_ebpf::{bindings::xdp_action, helpers::bpf_csum_diff, programs::XdpContext};
 use velstra_common::{
-    Counter, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE,
-    icmpv6_error_allowed, ip_proto, plan_tcp_rst_v6, tcp_flags,
+    ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND, ICMPV6_UNREACH_QUOTE, icmpv6_error_allowed,
+    ip_proto, plan_tcp_rst_v6, tcp_flags,
 };
 
-use super::{bump, ptr_at};
+use super::{answer, ptr_at};
 
 #[inline(never)]
 pub(super) fn tcp(ctx: &XdpContext, off: usize) -> u32 {
@@ -59,11 +56,10 @@ fn try_tcp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
             + (flags & tcp_flags::FIN != 0) as u32,
     );
     let eth = unsafe { *ptr_at::<[u8; 14]>(ctx, 0)? };
-    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, 74 - frame_len as i32) } != 0 {
-        return Err(());
+    if answer::is_refused_merged(ctx) {
+        return Ok(xdp_action::XDP_DROP);
     }
-    // Resizing invalidated packet pointers. Reacquire and prove the entire
-    // response before any write; no stale options, payload or pseudo-header.
+    // Prove the entire response before any write.
     let data = ctx.data();
     if data + 74 > ctx.data_end() {
         return Err(());
@@ -89,7 +85,6 @@ fn try_tcp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
         *((data + 14) as *mut [u8; 40]) = reply_ip;
         *((data + 54) as *mut [u8; 20]) = reply_tcp;
     }
-    bump(Counter::Rejected);
     Ok(xdp_action::XDP_TX)
 }
 
@@ -97,10 +92,10 @@ fn try_tcp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
 /// out the ingress interface (DP-35: it used to be dropped, so a rejected UDP
 /// port looked like a filtered one and the sender waited for its timeout).
 ///
-/// The frame grows by a fresh IPv6 + ICMPv6 header at the head, which leaves the
-/// datagram's own IPv6 and UDP headers exactly where the 48-byte quote belongs,
-/// and is trimmed behind the quote. Anything RFC 4443 says must not be answered
-/// is dropped instead (see `icmpv6_error_allowed`).
+/// The datagram's own IPv6 and UDP headers move back to where the 48-byte quote
+/// belongs, and a fresh IPv6 + ICMPv6 header takes their place. A frame shorter
+/// than the answer grows by these headers, see [`answer`]. Anything RFC 4443 says must
+/// not be answered is dropped instead (see `icmpv6_error_allowed`).
 #[inline(never)]
 pub(super) fn udp(ctx: &XdpContext, off: usize) -> u32 {
     try_udp(ctx, off).unwrap_or(xdp_action::XDP_DROP)
@@ -119,28 +114,31 @@ fn try_udp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
     if quote[6] != ip_proto::UDP || !icmpv6_error_allowed(quote, eth_dst0) || frame_len > 65535 {
         return Ok(xdp_action::XDP_DROP);
     }
-    if unsafe { bpf_xdp_adjust_head(ctx.ctx, -(ICMPV6_UNREACH_PREPEND as i32)) } != 0 {
-        return Err(());
+    if answer::is_refused_merged(ctx) {
+        return Ok(xdp_action::XDP_DROP);
     }
-    // `frame_len` is at least the 62 bytes the quote read proved, so the grown
-    // frame is never shorter than the error and this only ever trims.
-    let grown = frame_len + ICMPV6_UNREACH_PREPEND;
-    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, ICMPV6_UNREACH_FRAME as i32 - grown as i32) } != 0 {
-        return Err(());
-    }
-    // Both helpers invalidated packet pointers: prove the whole reply again
-    // before any access. The datagram's Ethernet header now sits at 48..62 and
-    // its IPv6 + UDP headers — the quote — at 62..110.
+    let fits = answer::fits(ctx, ICMPV6_UNREACH_FRAME, ICMPV6_UNREACH_PREPEND)?;
+    // The helper invalidated packet pointers: prove the whole reply again before
+    // any access. The quote moves from 14..62 to 62..110, or is there already.
     let data = ctx.data();
     if data + ICMPV6_UNREACH_FRAME > ctx.data_end() {
         return Err(());
     }
-    const OLD_ETH: usize = ICMPV6_UNREACH_PREPEND;
-    const QUOTE: usize = 14 + 40 + 8;
+    const QUOTE: usize = 14 + ICMPV6_UNREACH_PREPEND;
     unsafe {
-        // The MACs first: the new IPv6 header overwrites the old Ethernet one.
-        let old_dst = *((data + OLD_ETH) as *const [u8; 6]);
-        let old_src = *((data + OLD_ETH + 6) as *const [u8; 6]);
+        let (old_dst, old_src);
+        if fits {
+            let mut at = 0;
+            while at < ICMPV6_UNREACH_QUOTE {
+                *((data + QUOTE + at) as *mut u8) = *((data + 14 + at) as *const u8);
+                at += 1;
+            }
+            old_dst = *(data as *const [u8; 6]);
+            old_src = *((data + 6) as *const [u8; 6]);
+        } else {
+            old_dst = *((data + ICMPV6_UNREACH_PREPEND) as *const [u8; 6]);
+            old_src = *((data + ICMPV6_UNREACH_PREPEND + 6) as *const [u8; 6]);
+        }
         *(data as *mut [u8; 6]) = old_src;
         *((data + 6) as *mut [u8; 6]) = old_dst;
         *((data + 12) as *mut [u8; 2]) = [0x86, 0xdd];
@@ -191,6 +189,5 @@ fn try_udp(ctx: &XdpContext, off: usize) -> Result<u32, ()> {
     unsafe {
         *((data + 56) as *mut [u8; 2]) = checksum;
     }
-    bump(Counter::Rejected);
     Ok(xdp_action::XDP_TX)
 }

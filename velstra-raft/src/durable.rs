@@ -42,7 +42,10 @@ impl FileOps for Filesystem {
     }
 }
 
-pub(super) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replace the file at `path` so that a crash leaves the old or the new content,
+/// readable by its owner only. After an error the new content may be there, but
+/// it is not certain to last.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_with(&Filesystem, path, bytes)
 }
 
@@ -52,7 +55,7 @@ fn replace_with(ops: &impl FileOps, path: &Path, bytes: &[u8]) -> io::Result<()>
         .ok_or_else(|| io::Error::other("durable file has no parent"))?;
     let (temporary, mut file) = loop {
         let temporary = parent.join(format!(
-            ".raft-write-{}-{}",
+            ".velstra-write-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

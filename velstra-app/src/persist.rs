@@ -7,7 +7,7 @@
 //!
 //! With `[state] persist = true` the agent pins, under [`ROOT`] in bpffs:
 //!
-//! * every XDP link and TC egress link, so a dead agent leaves the last policy
+//! * every XDP and TC link, so a dead agent leaves the last policy
 //!   **enforcing**, and the next agent swaps its programs in with one atomic
 //!   `bpf_link_update` per link instead of detaching and re-attaching;
 //! * the connection-state maps (`CONNTRACK`, `FW_FLOWS`, `SYN_FLOWS` and the
@@ -18,10 +18,22 @@
 //! interface-to-policy assignment gives a different directory, the old one is
 //! removed, and the agent starts with empty tables and says so. A pinned map is
 //! also checked against the expected kernel definition before it is reused.
+//!
+//! One agent at a time owns the directory, by a lock that ends with its
+//! process. A start that fails detaches nothing: hooks are only taken away once
+//! the agent has all of its own in place (see [`Persist::settle`]). That holds as
+//! well for an agent that does not persist its own: it takes over what is pinned
+//! and removes the pins afterwards.
 
 use std::{
+    fs::File,
     io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, bail};
@@ -33,11 +45,17 @@ use log::{info, warn};
 
 use crate::state_tables::Sizing;
 
+mod hooks;
+pub use hooks::{PinnedHook, detach_pinned, interface_name, link_facts};
+
 /// Where everything is pinned. Must be on bpffs.
 pub const ROOT: &str = "/sys/fs/bpf/velstra";
 const LINKS: &str = "links";
 const STATE_PREFIX: &str = "state-";
 const PROGS_PREFIX: &str = "progs-";
+/// Holds a directory for each device that an agent took down (see
+/// [`Persist::remember_down`]). Like an ifindex, it does not outlive a boot.
+const DOWN: &str = "down";
 
 /// The tail-call program arrays. The kernel empties a program array once no
 /// user-space reference to it remains (to break reference cycles), so a dead
@@ -66,15 +84,20 @@ pub struct StateMap {
 /// The map types a state map may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapKind {
+    // In this order: the position is hashed into the name of the directory that
+    // released agents pinned their state under.
     LruHash,
     Array,
+    Hash,
 }
 
 impl MapKind {
     fn matches(self, kind: MapType) -> bool {
         matches!(
             (self, kind),
-            (MapKind::LruHash, MapType::LruHash) | (MapKind::Array, MapType::Array)
+            (MapKind::Hash, MapType::Hash)
+                | (MapKind::LruHash, MapType::LruHash)
+                | (MapKind::Array, MapType::Array)
         )
     }
 }
@@ -117,6 +140,20 @@ pub fn state_maps(sizing: &Sizing) -> [StateMap; 4] {
             max_entries: 2,
         },
     ]
+}
+
+/// The numbers `FW_FLOWS` calls guest ports by, pinned beside it.
+///
+/// Not one of [`state_maps`]: agents before it pinned state without numbers, and
+/// that state is still good. It names no port, so the numbers start afresh.
+pub fn port_numbers() -> StateMap {
+    StateMap {
+        name: crate::port_numbers::MAP,
+        kind: MapKind::Hash,
+        key_size: size::<u32>(),
+        value_size: size::<velstra_common::PortNumber>(),
+        max_entries: 8192,
+    }
 }
 
 /// The directory name state is pinned under: every property that decides
@@ -168,8 +205,24 @@ impl Fnv {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkRole {
     Xdp(XdpModeName),
+    /// The egress firewall.
     Egress,
+    /// Replication of broadcasts to the other nodes.
+    Bum,
+    /// The two EVPN multihoming hooks.
+    SegmentMark,
+    SegmentEgress,
+    /// The program on a card below an interface with a tunnel.
+    Card,
 }
+
+const PREFIXES: [(LinkRole, &str); 5] = [
+    (LinkRole::Egress, "egress-"),
+    (LinkRole::Bum, "bum-"),
+    (LinkRole::SegmentMark, "esmark-"),
+    (LinkRole::SegmentEgress, "esegress-"),
+    (LinkRole::Card, "card-"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpModeName {
@@ -197,23 +250,59 @@ impl XdpModeName {
     }
 }
 
-/// The pin file name of `role` on `iface`.
+/// The pin file name of `role` on `iface`. bpffs refuses a dot in a file name,
+/// and an interface name has no colon, so that one stands for the other.
 pub fn link_file(role: LinkRole, iface: &str) -> String {
+    let iface = iface.replace('.', ":");
     match role {
         LinkRole::Xdp(mode) => format!("xdp-{}-{iface}", mode.as_str()),
-        LinkRole::Egress => format!("egress-{iface}"),
+        role => {
+            let prefix = PREFIXES.iter().find(|(known, _)| *known == role);
+            format!(
+                "{}{iface}",
+                prefix.expect("every other role has a prefix").1
+            )
+        }
     }
 }
 
 /// The role and interface a pin file name stands for, if it is one of ours.
-pub fn parse_link_file(file: &str) -> Option<(LinkRole, &str)> {
-    if let Some(iface) = file.strip_prefix("egress-") {
-        return valid_iface(iface).then_some((LinkRole::Egress, iface));
+pub fn parse_link_file(file: &str) -> Option<(LinkRole, String)> {
+    let name = |iface: &str| valid_iface(iface).then(|| iface.replace(':', "."));
+    for (role, prefix) in PREFIXES {
+        if let Some(iface) = file.strip_prefix(prefix) {
+            return Some((role, name(iface)?));
+        }
     }
     let rest = file.strip_prefix("xdp-")?;
     let (mode, iface) = rest.split_once('-')?;
     let mode = XdpModeName::parse(mode)?;
-    valid_iface(iface).then_some((LinkRole::Xdp(mode), iface))
+    Some((LinkRole::Xdp(mode), name(iface)?))
+}
+
+/// Where the pin at `path` is once its interface is called `iface`.
+pub fn renamed_pin(path: &Path, iface: &str) -> PathBuf {
+    let file = path.file_name().and_then(|file| file.to_str());
+    match file.and_then(parse_link_file) {
+        Some((role, _)) => path.with_file_name(link_file(role, iface)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// The name of a device and its index as one file name. bpffs takes no dots.
+fn down_file(name: &str, ifindex: u32) -> String {
+    let name: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("{ifindex}-{name}")
+}
+
+fn parse_down_file(file: &str) -> Option<(String, u32)> {
+    let (ifindex, name) = file.split_once('-')?;
+    let bytes: Option<Vec<u8>> = (0..name.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(name.get(at..at + 2)?, 16).ok())
+        .collect();
+    let name = String::from_utf8(bytes?).ok()?;
+    valid_iface(&name).then_some((name, ifindex.parse().ok()?))
 }
 
 fn valid_iface(name: &str) -> bool {
@@ -224,6 +313,9 @@ fn valid_iface(name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Persist {
     root: PathBuf,
+    /// Whether dropping a hook detaches it.
+    settled: Arc<AtomicBool>,
+    _lock: Arc<File>,
 }
 
 /// The outcome of preparing the state directory.
@@ -233,6 +325,18 @@ pub struct StateDir {
     /// The previous agent's maps are reused; `false` means fresh tables.
     pub adopted: bool,
 }
+
+/// Another agent owns the pin directory.
+#[derive(Debug)]
+pub struct Busy(PathBuf);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another running agent uses {}", self.0.display())
+    }
+}
+
+impl std::error::Error for Busy {}
 
 impl Persist {
     /// Open (creating if needed) the pin directory under `root`, which must be
@@ -246,9 +350,44 @@ impl Persist {
         );
         std::fs::create_dir_all(root.join(LINKS))
             .with_context(|| format!("creating {}", root.display()))?;
+        let lock = lock(root)?;
         Ok(Self {
             root: root.to_path_buf(),
+            settled: Arc::default(),
+            _lock: Arc::new(lock),
         })
+    }
+
+    /// From now on a hook the agent drops is one it no longer wants. Before
+    /// this, and after [`Self::unsettle`], dropping one means that the agent
+    /// ends, and the hook stays.
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn unsettle(&self) {
+        self.settled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled.load(Ordering::SeqCst)
+    }
+
+    /// Shared with every hook, which asks it when dropped.
+    pub fn settled(&self) -> Arc<AtomicBool> {
+        self.settled.clone()
+    }
+
+    /// The configuration now assigns interfaces to policies as `tag` says, and
+    /// the state in `dir` was written under it. The next agent looks there.
+    pub fn retag_state(&self, dir: &mut PathBuf, tag: &str) -> Result<()> {
+        let wanted = self.root.join(tag);
+        if *dir != wanted {
+            std::fs::rename(&*dir, &wanted)
+                .with_context(|| format!("renaming {}", dir.display()))?;
+            *dir = wanted;
+        }
+        Ok(())
     }
 
     /// Pick the state directory for `maps` under `tag`, removing every other
@@ -285,6 +424,14 @@ impl Persist {
         if adopted {
             info!("adopting the connection state of the previous agent ({tag})");
         }
+        let numbers = port_numbers();
+        let pin = path.join(numbers.name);
+        if pin.exists()
+            && let Err(error) = check_pinned(&pin, &numbers)
+        {
+            warn!("not adopting pinned {}: {error:#}", numbers.name);
+            remove_pin(&pin)?;
+        }
         Ok(StateDir { path, adopted })
     }
 
@@ -320,15 +467,40 @@ impl Persist {
             let file = entry.file_name();
             let file = file.to_string_lossy();
             match parse_link_file(&file) {
-                Some((role, iface)) => pins.push((role, iface.to_string(), entry.path())),
+                Some((role, iface)) => pins.push((role, iface, entry.path())),
                 None => warn!("ignoring unexpected pin {}", entry.path().display()),
             }
         }
         Ok(pins)
     }
 
-    /// Pin this agent's tail-call program arrays (see [`PROGRAM_ARRAYS`]) in a
-    /// directory no other agent uses. Returns that directory.
+    /// This agent is about to take the device down. Whichever agent can filter it
+    /// again brings it up.
+    pub fn remember_down(&self, name: &str, ifindex: u32) -> Result<()> {
+        let path = self.root.join(DOWN).join(down_file(name, ifindex));
+        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))
+    }
+
+    pub fn forget_down(&self, name: &str, ifindex: u32) -> Result<()> {
+        let path = self.root.join(DOWN).join(down_file(name, ifindex));
+        match std::fs::remove_dir(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The devices that were taken down, by name and index.
+    pub fn taken_down(&self) -> Result<Vec<(String, u32)>> {
+        Ok(read_dir(&self.root.join(DOWN))?
+            .iter()
+            .filter_map(|entry| parse_down_file(&entry.file_name().to_string_lossy()))
+            .collect())
+    }
+
+    /// Pin this agent's tail-call program arrays (see [`PROGRAM_ARRAYS`]) and its
+    /// gate in a directory no other agent uses. Returns that directory.
     pub fn pin_program_arrays(&self, ebpf: &aya::Ebpf) -> Result<PathBuf> {
         let generation = format!(
             "{PROGS_PREFIX}{}-{}",
@@ -339,7 +511,7 @@ impl Persist {
         );
         let dir = self.root.join(generation);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        for name in PROGRAM_ARRAYS {
+        for name in PROGRAM_ARRAYS.into_iter().chain([hooks::GATE]) {
             ebpf.map(name)
                 .with_context(|| format!("{name} missing"))?
                 .pin(dir.join(name))
@@ -362,13 +534,35 @@ impl Persist {
         Ok(())
     }
 
-    /// Detach every pinned link and drop every pinned state map.
+    /// Remove every pin. What this process holds itself stays attached until it
+    /// ends.
+    pub fn discard(self) -> Result<()> {
+        remove_tree(&self.root)
+    }
+
+    /// Detach every pinned link and drop every pinned state map. Refused while
+    /// an agent uses them.
     pub fn release(root: &Path) -> Result<()> {
         if root.exists() {
+            let _lock = lock(root)?;
             remove_tree(root)?;
         }
         Ok(())
     }
+}
+
+/// Take `root` for this process. The kernel gives it back when the process ends.
+fn lock(root: &Path) -> Result<File> {
+    let dir = File::open(root).with_context(|| format!("opening {}", root.display()))?;
+    // SAFETY: a plain system call on a descriptor that is open.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(Busy(root.to_owned()).into());
+        }
+        return Err(error).with_context(|| format!("locking {}", root.display()));
+    }
+    Ok(dir)
 }
 
 fn read_dir(path: &Path) -> Result<Vec<std::fs::DirEntry>> {
@@ -392,6 +586,15 @@ fn remove_tree(path: &Path) -> Result<()> {
     } else {
         remove_pin(path)
     }
+}
+
+/// The device that the pinned link at `path` is attached to. A pin is named after an
+/// interface, but its link follows the device.
+pub fn pinned_device(path: &Path) -> Result<u32> {
+    let link = aya::programs::links::PinnedLink::from_pin(path).context("opening the pin")?;
+    let link = aya::programs::links::FdLink::from(link);
+    let id = link.info().context("reading the pinned link")?.id();
+    Ok(link_facts(id)?.ifindex)
 }
 
 /// Remove one pin; one that is already gone is not an error.
@@ -460,6 +663,19 @@ mod tests {
     }
 
     #[test]
+    fn the_state_of_release_0_6_0_is_still_found() {
+        // The directory an agent of that release made for these tables.
+        let mut maps = maps();
+        maps[0].max_entries = 98_304;
+        maps[1].max_entries = 32_768;
+        maps[2].max_entries = 32_768;
+        let identity: Vec<_> = ["tapa", "tapb", "tapc", "tapd"]
+            .map(|name| (name.to_string(), 2))
+            .into();
+        assert_eq!(layout_tag(&maps, &identity), "state-e85c12c1036169cb");
+    }
+
+    #[test]
     fn the_layout_tag_is_stable_and_names_every_property_that_matters() {
         let identity = vec![("lan0".to_string(), 1), ("wan0".to_string(), 2)];
         let tag = layout_tag(&maps(), &identity);
@@ -500,15 +716,34 @@ mod tests {
     }
 
     #[test]
+    fn only_one_process_owns_the_directory() {
+        let root = std::env::temp_dir().join(format!("velstra-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let held = lock(&root).unwrap();
+        let error = Persist::release(&root).unwrap_err();
+        assert!(error.to_string().contains("another running agent"));
+        drop(held);
+        Persist::release(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn link_pin_names_round_trip_and_reject_foreign_files() {
         for (role, iface) in [
             (LinkRole::Xdp(XdpModeName::Driver), "wan0"),
             (LinkRole::Xdp(XdpModeName::Skb), "lan0.10"),
             (LinkRole::Xdp(XdpModeName::Hardware), "eth-x"),
             (LinkRole::Egress, "ppp0"),
+            (LinkRole::Bum, "tap-egress-1"),
+            (LinkRole::SegmentMark, "eth0"),
+            (LinkRole::SegmentEgress, "eth0"),
+            (LinkRole::Card, "eth0.7"),
         ] {
             let file = link_file(role, iface);
-            assert_eq!(parse_link_file(&file), Some((role, iface)), "{file}");
+            assert!(!file.contains('.'), "bpffs refuses {file}");
+            assert_eq!(parse_link_file(&file), Some((role, iface.into())), "{file}");
+            let renamed = renamed_pin(Path::new("/pins/").join(&file).as_path(), "other");
+            assert_eq!(renamed, Path::new("/pins/").join(link_file(role, "other")));
         }
         for foreign in [
             "xdp-",
@@ -518,6 +753,18 @@ mod tests {
             "HA_OWNER",
         ] {
             assert_eq!(parse_link_file(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_was_taken_down_is_known_by_name_and_index() {
+        for (name, ifindex) in [("tap-a", 7), ("eth0.100", 4_000_000_000), ("ü-1", 1)] {
+            let file = down_file(name, ifindex);
+            assert!(!file.contains('.'), "bpffs refuses {file}");
+            assert_eq!(parse_down_file(&file), Some((name.into(), ifindex)));
+        }
+        for file in ["", "7", "7-", "7-7", "7-zz", "x-61", "7-612f62", "-61"] {
+            assert_eq!(parse_down_file(file), None, "{file}");
         }
     }
 

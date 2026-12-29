@@ -50,4 +50,14 @@ For a deployment outside the plaintext lab, supply client and server identities 
 
 The [lab PKI helper](https://github.com/Velstra/fabric/blob/main/deploy/k8s/tls/gen-pki.sh) generates example secrets; adapt its shared sample identities to your actual authorization model. Restrict listeners to known node/control networks, since host-networked agents can appear to originate at node addresses.
 
+## After a node failure
+
+A pod starts once the rules of its interface are in force. Until then the CNI plugin leaves the interface down. Update the CNI plugin together with the agent. An earlier plugin takes the closed interface for a filtered one, and the pod starts up to 2 seconds before its network works.
+
+If the agent is killed during an update and its state directory is lost as well, the node's uplink lets in only ssh and answers from the controllers until a configuration arrives. In Kubernetes those answers, and those of the cluster's DNS, come from pod addresses, and the kubelet needs the API server. Give the agent the networks of the pods and the nodes, for example `--recovery-allow tcp/22,answers@10.244.0.0/16,answers@10.0.0.0/24`. See [An agent that was killed during an update](agent.md#an-agent-that-was-killed-during-an-update).
+
+## Remove the agent
+
+The agent leaves its filters in the kernel when its pod ends, so that an update does not open the node. After deleting the DaemonSet, remove them on each node with `velstra release-datapath`, from a privileged container of the agent image that has the host's `/sys/fs/bpf` mounted.
+
 [Manifests](https://github.com/Velstra/fabric/tree/main/deploy/k8s) · [CNI integration test](TESTING.md)

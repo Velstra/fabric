@@ -20,6 +20,8 @@ default_action = "pass"
 # This host's tunnel endpoint (VTEP). `underlay_iface`'s MAC stamps the outer
 # source unless `local_mac` overrides it. `encap` is "vxlan" (default, UDP/4789)
 # or "geneve" (UDP/6081); `udp_port` overrides the standard port.
+# If tunnels can arrive on more than this interface, name all of them at the top
+# level of the file: underlay_ifaces = ["eth0", "eth1"].
 [overlay]
 local_vtep     = "10.10.0.1"
 underlay_iface = "eth0"

@@ -21,6 +21,7 @@ lab_dir=$(mktemp -d)
 cp examples/topology.toml "$lab_dir/topology.toml"
 ./target/debug/velstra-controller serve \
   --topology "$lab_dir/topology.toml" \
+  --state-dir "$lab_dir/controller" \
   --listen 127.0.0.1:50051 --admin-listen 127.0.0.1:50052
 ```
 

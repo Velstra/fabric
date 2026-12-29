@@ -11,6 +11,7 @@ object = { version = "0.41.1", default-features = false, features = ["read_core"
 serde.workspace = true
 serde_json.workspace = true
 ring = "0.17.14"
+prost = { workspace = true }
 velstra-common = { path = "../velstra-common", features = ["user"] }
 velstra-config = { path = "../velstra-config" }
 velstra-proto = { path = "../velstra-proto" }

@@ -3,9 +3,9 @@
 //! client side (openraft calls it to reach peers); [`RaftServer`] is the server
 //! side (it hands incoming RPCs to the local [`Raft`]).
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use openraft::{
     BasicNode, Raft,
     error::{InstallSnapshotError, RPCError, RaftError, Unreachable},
@@ -20,7 +20,12 @@ use tonic::{
     transport::{Channel, ClientTlsConfig},
 };
 
-use crate::store::{NodeId, TypeConfig};
+use crate::{
+    Member,
+    confirm::Confirmed,
+    settings::Report,
+    store::{NodeId, TypeConfig},
+};
 
 pub mod pb {
     #![allow(clippy::all)]
@@ -33,6 +38,7 @@ use pb::{RaftMsg, raft_service_client::RaftServiceClient, raft_service_server::R
 /// them to the local Raft instance.
 pub struct RaftServer {
     raft: Raft<TypeConfig>,
+    member: Arc<Member>,
     /// The Common Names permitted to drive this node's Raft state (the other
     /// controllers). `None` disables the check — any peer the transport TLS already
     /// authenticated is accepted, matching the plaintext / single-CA deployments.
@@ -43,8 +49,16 @@ pub struct RaftServer {
 }
 
 impl RaftServer {
-    pub fn new(raft: Raft<TypeConfig>, allowed_cns: Option<Arc<HashSet<String>>>) -> Self {
-        Self { raft, allowed_cns }
+    pub(crate) fn new(
+        raft: Raft<TypeConfig>,
+        member: Arc<Member>,
+        allowed_cns: Option<Arc<HashSet<String>>>,
+    ) -> Self {
+        Self {
+            raft,
+            member,
+            allowed_cns,
+        }
     }
 
     /// Reject an RPC whose client-certificate CN is not on the allowlist. A `None`
@@ -129,6 +143,15 @@ impl RaftService for RaftServer {
             .map_err(|e| Status::internal(e.to_string()))?;
         encode(&resp)
     }
+
+    async fn confirm(&self, req: Request<RaftMsg>) -> Result<Response<RaftMsg>, Status> {
+        self.authorize(&req)?;
+        let report: Report = decode(&req.into_inner())?;
+        let confirmed = (self.member.confirmed_now(&self.raft).await)
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        self.member.reports.add(report);
+        encode(&confirmed)
+    }
 }
 
 /// The gRPC server type the controller mounts on its raft port.
@@ -137,14 +160,23 @@ pub type RaftServiceServer = pb::raft_service_server::RaftServiceServer<RaftServ
 /// Build the tonic service for a Raft instance, restricting incoming RPCs to the
 /// controller CNs in `allowed_cns` (or accepting any TLS-authenticated peer when
 /// `None`).
-pub fn service(
+pub(crate) fn service(
     raft: Raft<TypeConfig>,
+    member: Arc<Member>,
     allowed_cns: Option<Arc<HashSet<String>>>,
 ) -> RaftServiceServer {
-    RaftServiceServer::new(RaftServer::new(raft, allowed_cns))
+    RaftServiceServer::new(RaftServer::new(raft, member, allowed_cns))
 }
 
 // --- Client side ------------------------------------------------------------
+
+/// Longest wait for a TCP connection to a peer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// openraft gives up on a call to a silent peer, but the cached connection
+/// stays, and TCP retries on it ever more rarely. The probe closes it, so a
+/// peer whose network comes back is reached over a new connection at once.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Creates a [`Network`] client per peer on demand. Carries the optional client
 /// TLS config so peer connections use the **same** TLS/mTLS as the agent/admin
@@ -167,12 +199,7 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     type Network = Network;
 
     async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
-        Network {
-            target,
-            addr: node.addr.clone(),
-            tls: self.tls.clone(),
-            channel: None,
-        }
+        Network::new(target, node, self.tls.clone())
     }
 }
 
@@ -196,7 +223,12 @@ impl Network {
             // AppendEntries/Vote/InstallSnapshot can't be injected in the clear.
             let scheme = if self.tls.is_some() { "https" } else { "http" };
             let endpoint = format!("{scheme}://{}", self.addr);
-            let mut ep = Channel::from_shared(endpoint).map_err(unreachable)?;
+            let mut ep = Channel::from_shared(endpoint)
+                .map_err(unreachable)?
+                .connect_timeout(CONNECT_TIMEOUT)
+                .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+                .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
+                .keep_alive_while_idle(true);
             if let Some(tls) = &self.tls {
                 ep = ep.tls_config(tls.clone()).map_err(unreachable)?;
             }
@@ -204,6 +236,36 @@ impl Network {
             self.channel = Some(channel);
         }
         Ok(RaftServiceClient::new(self.channel.clone().unwrap()))
+    }
+}
+
+impl Network {
+    pub(crate) fn new(target: NodeId, node: &BasicNode, tls: Option<ClientTlsConfig>) -> Self {
+        Self {
+            target,
+            addr: node.addr.clone(),
+            tls,
+            channel: None,
+        }
+    }
+
+    /// Whether this is a connection to `target` at the address in `node`.
+    pub(crate) fn leads_to(&self, target: NodeId, node: &BasicNode) -> bool {
+        self.target == target && self.addr == node.addr
+    }
+
+    /// Ask the peer, which must be the leader, for its confirmation.
+    pub(crate) async fn confirm(&mut self, report: &Report) -> Result<Confirmed> {
+        let data = serde_json::to_vec(report)?;
+        let mut client = self
+            .client::<RaftError<NodeId>>()
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let reply = client.confirm(RaftMsg { data }).await;
+        if reply.is_err() {
+            self.channel = None;
+        }
+        Ok(serde_json::from_slice(&reply?.into_inner().data)?)
     }
 }
 
@@ -272,14 +334,6 @@ impl RaftNetwork<TypeConfig> for Network {
             })?
             .into_inner();
         serde_json::from_slice(&reply.data).map_err(unreachable)
-    }
-}
-
-// Silence "field is never read" for `target` (kept for diagnostics/log context).
-impl Network {
-    #[allow(dead_code)]
-    fn target(&self) -> NodeId {
-        self.target
     }
 }
 

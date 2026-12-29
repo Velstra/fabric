@@ -92,8 +92,11 @@ Give tenant interfaces this MTU, or raise the underlay MTU. A frame that is stil
 
 The rules follow Linux's PMTU reply for a bridged tunnel. Two are additions: packets with IP options get no error because the error quotes a fixed 28 bytes, and frames sent to an Ethernet group address get no error. The guard reads `underlay_mtu` for every packet, so a lowered underlay MTU takes effect on the next oversized packet. A TCP sender lowers its segment size on the first error, including on an established connection. A UDP sender's kernel records the MTU for that destination. All PMTU errors on a host share one token bucket of 1000 messages per second with a burst of 50, the defaults of Linux's `icmp_msgs_per_sec` and `icmp_msgs_burst`. `overlay_too_big` minus `overlay_pmtu_icmp` is the number of refused frames that got no error.
 
-Two paths get no error:
+The error has the size of the packet that it answers. What follows the length in its IP header is padding.
 
+Three cases get no error:
+
+- **Merged segments.** In generic XDP mode the guard sees several TCP segments or UDP datagrams that the kernel, or a sender on the same host, has merged into one frame. If that is too big, it is dropped. TCP repeats the first segment alone, and that one gets the error.
 - **Inner IPv6.** XDP encapsulates only inner IPv4 frames. An inner IPv6 frame crosses the overlay only as a flooded frame, so no guard can send ICMPv6 Packet Too Big for it. Size the tenant MTU for IPv6 traffic.
 - **Flooded frames.** A broadcast, multicast or unknown-unicast frame is replicated at TC ingress. When it is too big for the underlay, it is not replicated and reaches only the local segment, with no counter and no error.
 
@@ -101,7 +104,7 @@ Two paths get no error:
 sudo ./tests/e2e/run.sh overlay_pmtu
 ```
 
-The scenario sends DF ICMP echo and DF UDP that are 18 bytes too big. It expects `overlay_pmtu_icmp` to rise and the tenant to have learned `mtu 1450` for each destination (`ip route get`). It then sends the same size without DF and expects `overlay_too_big` to rise and `overlay_pmtu_icmp` to stay unchanged.
+The scenario sends DF ICMP echo and DF UDP that are 18 bytes too big. It expects `overlay_pmtu_icmp` to rise and the tenant to have learned `mtu 1450` for each destination (`ip route get`). It then sends the same size without DF and expects `overlay_too_big` to rise and `overlay_pmtu_icmp` to stay unchanged. The scenario `answers` checks the error itself, and that merged segments get none.
 
 ## EVPN multihoming
 

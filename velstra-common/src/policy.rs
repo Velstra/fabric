@@ -17,6 +17,10 @@ pub const CONFIG_UPDATING: u32 = 1;
 /// Recovery failed; traffic stays blocked until reconciliation succeeds.
 pub const CONFIG_FAILED: u32 = 2;
 
+/// The XDP program on a port that is closed because its rules are not in force.
+/// Any other one means that they are.
+pub const CLOSED_PROGRAM: &str = "velstra_closed";
+
 /// The verdict applied to a packet.
 ///
 /// The numeric representation is part of the on-the-wire map ABI: it is what
@@ -285,7 +289,9 @@ pub enum Counter {
     /// Actively rejected — a TCP RST or ICMP unreachable was sent (Phase 3).
     Rejected = 24,
     /// A tunnel packet was dropped before decap because it was not addressed to
-    /// our VTEP or not sourced from a known peer VTEP (overlay decap auth, C2).
+    /// our VTEP, not sourced from a known peer VTEP (overlay decap auth, C2), or
+    /// sent by a tenant. Also a tenant's packet to the port of the tunnels that
+    /// is for nobody in its segment.
     OverlayDropUntrusted = 25,
     /// Answered locally from the ND table (overlay IPv6 Neighbor-Discovery
     /// suppression, B3 — the IPv6 mirror of [`Counter::ArpSuppressed`]).
@@ -319,7 +325,8 @@ pub enum Counter {
     /// decapsulated and its inner Ethernet frame bridged into a tenant — the SRv6
     /// analogue of `OverlayDropUntrusted`. A non-zero count is a forged/misrouted
     /// underlay packet aimed at one of our service SIDs, or a peer whose source is
-    /// missing from the trusted set.
+    /// missing from the trusted set. Also counts what a tenant sends to a SID, of this
+    /// host or of another node.
     Srv6DropUntrusted = 32,
     /// **Routed** onto the overlay by a B7 symmetric-IRB entry instead of bridged:
     /// the frame was addressed to the tenant's anycast gateway MAC, its inner
@@ -450,7 +457,8 @@ pub enum Counter {
     /// Fragmentation Needed carrying the tenant MTU. A subset of
     /// [`Counter::OverlayTooBig`], which still counts every refused frame; the
     /// difference is frames that were not answered (no DF, an ICMP error, a
-    /// group address, IP options, or over the answer rate limit).
+    /// group address, IP options, merged from several packets, or over the answer
+    /// rate limit).
     OverlayPmtuIcmp = 55,
     /// EVPN multihoming: overlay BUM traffic kept off an Ethernet Segment
     /// attachment because another PE is the designated forwarder for its VNI
@@ -467,11 +475,28 @@ pub enum Counter {
     /// toward the PE its flow hashed to in the MAC's alias set, rather than
     /// toward the advertising PE alone. A subset of [`Counter::OverlayEncap`].
     OverlayAliased = 59,
+    /// IP behind a VLAN tag that arrived in a tunnel was refused: the port it
+    /// was for has a policy that can refuse something, and the rules and the
+    /// blocklist cannot be asked about it. Reason subset of EgressDropped.
+    EgressTaggedDropped = 60,
+    /// The kernel refused to send a frame on to another interface, because it is
+    /// longer than the MTU there. Mostly TCP segments that the kernel had merged
+    /// before the program saw them in generic mode. Counted on top of the reason
+    /// the frame was sent on for, and only above 1280 bytes.
+    RedirectTooBig = 61,
+    /// A tunnel packet from a known peer was not unwrapped: it arrived where a
+    /// device may leave a checksum for others to fill in, see
+    /// [`crate::overlay::may_unwrap`].
+    OverlayDropChecksum = 62,
+    /// A reject rule matched a frame that the kernel, or a sender on this host, had
+    /// merged from several packets. It was refused without an answer. Subset of
+    /// [`Counter::Rejected`].
+    RejectUnanswered = 63,
 }
 
 impl Counter {
     /// Number of distinct counters — the `max_entries` of the `STATS` map.
-    pub const COUNT: u32 = 60;
+    pub const COUNT: u32 = 64;
 
     /// The array index of this counter.
     #[inline]
@@ -537,6 +562,10 @@ impl Counter {
             57 => Counter::EsSplitHorizon,
             58 => Counter::EsBumDelivered,
             59 => Counter::OverlayAliased,
+            60 => Counter::EgressTaggedDropped,
+            61 => Counter::RedirectTooBig,
+            62 => Counter::OverlayDropChecksum,
+            63 => Counter::RejectUnanswered,
             36 => Counter::SynproxyChallenged,
             37 => Counter::SynproxyAdmitted,
             38 => Counter::SynproxyRejected,
@@ -613,6 +642,10 @@ impl Counter {
             Counter::EsSplitHorizon => "es_split_horizon",
             Counter::EsBumDelivered => "es_bum_delivered",
             Counter::OverlayAliased => "overlay_aliased",
+            Counter::EgressTaggedDropped => "egress_tagged_dropped",
+            Counter::RedirectTooBig => "redirect_too_big",
+            Counter::OverlayDropChecksum => "overlay_drop_checksum",
+            Counter::RejectUnanswered => "reject_unanswered",
             Counter::SynproxyChallenged => "synproxy_challenged",
             Counter::SynproxyAdmitted => "synproxy_admitted",
             Counter::SynproxyRejected => "synproxy_rejected",
@@ -756,9 +789,10 @@ pub fn decide_egress(
 /// solicitations, so IPv6 on a dual-stack WAN died once the neighbour cache
 /// expired (audit DP-C07/DP-10).
 ///
-/// The one interface whose accepting face *is* the egress hook is a tenant tap
-/// ([`ConfigFlags::EGRESS_DEFAULT_DROP`]): what leaves the hook there enters the
-/// guest. That is the only place the flag keeps its egress meaning.
+/// The one interface whose accepting face *is* the egress hook is a tenant tap:
+/// what leaves the hook there enters the guest. A tap's policy says so with
+/// [`ConfigFlags::EGRESS_DEFAULT_DROP`] or [`ConfigFlags::EGRESS_DROP_ICMP`], and
+/// only there does the flag keep its egress meaning.
 ///
 /// Branch-free on purpose: the IPv4 egress program sits close to the
 /// verifier's one-million-instruction limit on 6.18, and an `if` here became a
@@ -766,8 +800,10 @@ pub fn decide_egress(
 /// `velstra_egress_v4` went from passing to `processed 1000001 insns`).
 #[inline(always)]
 pub const fn egress_posture(cfg: &GlobalConfig) -> GlobalConfig {
-    // DROP_ICMP survives only where EGRESS_DEFAULT_DROP is also set.
-    let tap = (cfg.flags / ConfigFlags::EGRESS_DEFAULT_DROP) & 1;
+    // DROP_ICMP survives only where one of the two tap flags is also set.
+    let tap = ((cfg.flags / ConfigFlags::EGRESS_DEFAULT_DROP)
+        | (cfg.flags / ConfigFlags::EGRESS_DROP_ICMP))
+        & 1;
     let keep = ConfigFlags::DROP_ICMP * tap;
     GlobalConfig {
         default_action: cfg.default_action,
@@ -891,9 +927,68 @@ pub fn admit_established_egress_reply(verdict: Verdict, established: bool) -> bo
     verdict.action == Action::Pass || (established && verdict.counter == Counter::DroppedDefault)
 }
 
+/// The same for an ICMP error (unreachable, packet too big, time exceeded).
+///
+/// Errors carry path-MTU discovery, so an error about a packet the guest has
+/// sent (`related`) enters it past the default drop and past the ICMP filter.
+/// A policy that keeps no connection state cannot tell whose packet it is; its
+/// ICMP filter then lets every error through, its default drop does not. An
+/// explicit rule and the blocklist stay final: `rule` is asked separately,
+/// because the filter comes before it and hides it in the verdict.
+#[inline(always)]
+pub fn admit_egress_icmp_error(
+    verdict: Verdict,
+    cfg: &GlobalConfig,
+    rule: Option<Action>,
+    related: impl FnOnce() -> bool,
+) -> bool {
+    match verdict.counter {
+        Counter::DroppedDefault => related(),
+        Counter::DroppedIcmp => {
+            if matches!(rule, Some(Action::Drop | Action::Reject)) {
+                false
+            } else if cfg.has_flag(ConfigFlags::STATEFUL) {
+                related()
+            } else {
+                !cfg.has_flag(ConfigFlags::EGRESS_DEFAULT_DROP)
+            }
+        }
+        _ => verdict.action == Action::Pass,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icmp_error_enters_a_guest_only_where_it_may_be_about_its_own_packet() {
+        let meta = PacketMeta::new([10, 0, 0, 1], [10, 0, 0, 2], ip_proto::ICMP, 0, 0, 60);
+        let icmp = ConfigFlags::DROP_ICMP | ConfigFlags::EGRESS_DROP_ICMP;
+        let admitted = |flags, rule, related| {
+            let cfg = GlobalConfig::new(Action::Pass, flags);
+            let verdict = decide_egress(&meta, &cfg, false, rule);
+            admit_egress_icmp_error(verdict, &cfg, rule, || related)
+        };
+        for flags in [ConfigFlags::EGRESS_DEFAULT_DROP, icmp] {
+            assert!(admitted(flags | ConfigFlags::STATEFUL, None, true));
+            assert!(!admitted(flags | ConfigFlags::STATEFUL, None, false));
+            assert!(!admitted(
+                flags | ConfigFlags::STATEFUL,
+                Some(Action::Drop),
+                true
+            ));
+        }
+        // Without state: past the filter, not past the default.
+        assert!(admitted(icmp, None, false));
+        assert!(!admitted(
+            icmp | ConfigFlags::EGRESS_DEFAULT_DROP,
+            None,
+            false
+        ));
+        assert!(admitted(0, None, false));
+        assert!(!admitted(icmp, Some(Action::Drop), false));
+    }
 
     /// The data plane logs a verdict's reason by decoding it against
     /// `VERDICT_REASONS`; a counter missing there would be logged as the
@@ -1068,6 +1163,21 @@ mod tests {
         assert_eq!(
             decide_egress(&ping, &tap_no_icmp, false, None).counter,
             Counter::DroppedIcmp
+        );
+        // A tap whose default is open can still refuse ICMP alone.
+        let tap_only_icmp = GlobalConfig::new(
+            Action::Pass,
+            ConfigFlags::EGRESS_DROP_ICMP | ConfigFlags::DROP_ICMP,
+        );
+        for refused in [&ping, &ping6] {
+            assert_eq!(
+                decide_egress(refused, &tap_only_icmp, false, None).counter,
+                Counter::DroppedIcmp
+            );
+        }
+        assert_eq!(
+            decide_egress(&meta, &tap_only_icmp, false, None).action,
+            Action::Pass
         );
         // Ingress is unchanged: block-icmp still refuses a new ping.
         assert_eq!(
@@ -1379,7 +1489,16 @@ mod tests {
         assert_eq!(Counter::EsBumDelivered.index(), 58);
         assert_eq!(Counter::OverlayAliased.index(), 59);
         assert_eq!(Counter::OverlayAliased.label(), "overlay_aliased");
-        assert_eq!(Counter::COUNT, 60);
+        assert_eq!(Counter::EgressTaggedDropped.index(), 60);
+        assert_eq!(Counter::RedirectTooBig.index(), 61);
+        assert_eq!(Counter::RedirectTooBig.label(), "redirect_too_big");
+        assert_eq!(Counter::OverlayDropChecksum.index(), 62);
+        assert_eq!(
+            Counter::OverlayDropChecksum.label(),
+            "overlay_drop_checksum"
+        );
+        assert_eq!(Counter::RejectUnanswered.index(), 63);
+        assert_eq!(Counter::COUNT, 64);
     }
 
     #[test]

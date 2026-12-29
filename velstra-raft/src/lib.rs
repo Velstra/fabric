@@ -14,27 +14,34 @@
 //! [`Topology`]: velstra_orchestrator::Topology
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::Duration,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use openraft::{BasicNode, Config, Raft, ServerState, SnapshotPolicy};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tonic::transport::ClientTlsConfig;
 use velstra_orchestrator::Topology;
 
+mod confirm;
 mod durable;
 pub mod network;
+mod settings;
 pub mod store;
 
-use network::NetworkFactory;
-pub use network::{RaftServiceServer, service};
+pub use confirm::Confirmed;
+pub use durable::replace as replace_file;
+pub use network::RaftServiceServer;
+use network::{Network, NetworkFactory};
+use settings::{Report, Reports, restatement};
 pub use store::{
-    FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec, NetworkSpec, NodeId,
-    PortRecord, SecurityGroupSpec, SubnetSpec, TopoRequest, TopoResponse, TypeConfig, apply,
+    Applied, ClusterRequest, FloatingIpRecord, HostSpec, IpVrfSpec, LbMemberSpec, LoadBalancerSpec,
+    Mark, NetworkSpec, NodeId, PortRecord, SecurityGroupSpec, Settings, SubnetSpec, TopoRequest,
+    TopoResponse, TypeConfig, apply, read_applied,
 };
 use store::{LogStore, StateMachineStore};
 
@@ -48,6 +55,43 @@ pub struct RaftNode {
     /// The controller CNs allowed to drive this node's Raft state, if the peer
     /// transport is CN-restricted (`None` accepts any TLS-authenticated peer).
     allowed_cns: Option<Arc<HashSet<String>>>,
+    client_tls: Option<ClientTlsConfig>,
+    leader: Mutex<Leader>,
+    member: Arc<Member>,
+    /// Held while this node, as the leader, changes the settings.
+    settling: Mutex<()>,
+}
+
+/// How [`RaftNode::confirm`] asks the leader, and what it said last.
+#[derive(Default)]
+struct Leader {
+    connection: Option<Network>,
+    answer: Confirmed,
+}
+
+/// What the peer service needs to know beside the log.
+pub(crate) struct Member {
+    sm: StateMachineStore,
+    reports: Reports,
+    /// See [`RaftNode::confirm`].
+    files: std::sync::Mutex<BTreeMap<String, u64>>,
+}
+
+impl Member {
+    fn files(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn confirmed_now(&self, raft: &Raft<TypeConfig>) -> Result<Confirmed> {
+        let confirmed = confirm::confirmed_now(raft).await?;
+        let (settings, _) = self.sm.settings().await;
+        Ok(Confirmed {
+            cluster: settings.cluster,
+            changed: settings.changed,
+            files: confirm::hash_of(&self.files()),
+            ..confirmed
+        })
+    }
 }
 
 fn raft_config() -> Result<Arc<Config>> {
@@ -115,23 +159,36 @@ impl RaftNode {
         let raft = Raft::new(
             id,
             raft_config()?,
-            NetworkFactory::new(client_tls),
+            NetworkFactory::new(client_tls.clone()),
             log,
             sm.clone(),
         )
         .await?;
+        let member = Arc::new(Member {
+            sm: sm.clone(),
+            reports: Reports::default(),
+            files: std::sync::Mutex::default(),
+        });
         Ok(Self {
             raft,
             sm,
             id,
             allowed_cns,
+            client_tls,
+            leader: Mutex::default(),
+            member,
+            settling: Mutex::default(),
         })
     }
 
     /// The gRPC service to mount on this node's raft listen address so peers can
     /// reach it. It enforces this node's CN allowlist (if any) on every RPC.
     pub fn service(&self) -> RaftServiceServer {
-        service(self.raft.clone(), self.allowed_cns.clone())
+        network::service(
+            self.raft.clone(),
+            self.member.clone(),
+            self.allowed_cns.clone(),
+        )
     }
 
     /// Initialise the cluster with `members` (`id -> raft address`). Run this on
@@ -184,6 +241,172 @@ impl RaftNode {
     /// A clone of the current applied topology (for deriving per-host configs).
     pub async fn topology(&self) -> Topology {
         self.sm.topology().await
+    }
+
+    /// Everything that was applied, taken at one moment.
+    pub async fn applied(&self) -> Applied {
+        self.sm.applied().await
+    }
+
+    /// What was committed in the cluster, and how long ago a majority confirmed
+    /// it. Fails without a leader. May wait as long as the network lets it.
+    /// `files` has a hash of each node file in force here; the leader compares
+    /// them, see [`RaftNode::differing_files`].
+    pub async fn confirm(&self, files: BTreeMap<String, u64>) -> Result<Confirmed> {
+        let metrics = self.raft.metrics().borrow().clone();
+        let Some(leader) = metrics.current_leader else {
+            bail!("no leader");
+        };
+        let (settings, applied) = self.sm.settings().await;
+        let mut known = self.leader.lock().await;
+        let mut report = Report {
+            member: self.id,
+            applied,
+            cluster: settings.cluster,
+            changed: settings.changed,
+            settings: None,
+            files: None,
+        };
+        // The rest is sent only if the last answer gives a reason.
+        if known.answer.files != confirm::hash_of(&files) {
+            report.files = Some(files.clone());
+        }
+        *self.member.files() = files;
+        if leader == self.id {
+            return self.member.confirmed_now(&self.raft).await;
+        }
+        let answer = known.answer;
+        if (answer.changed, answer.cluster != 0) < (settings.changed, settings.cluster != 0) {
+            report.settings = Some(settings);
+        }
+        let node = metrics
+            .membership_config
+            .membership()
+            .get_node(&leader)
+            .ok_or_else(|| anyhow!("the leader is not a member"))?;
+        let connection = match known.connection.take() {
+            Some(connection) if connection.leads_to(leader, node) => connection,
+            _ => Network::new(leader, node, self.client_tls.clone()),
+        };
+        known.answer = (known.connection.insert(connection))
+            .confirm(&report)
+            .await?;
+        Ok(known.answer)
+    }
+
+    /// Whether this member, or as the leader itself, lacks settings that others
+    /// have, and would give agents a config without them. The next reports bring
+    /// them.
+    pub async fn lacks_settings(&self, confirmed: &Confirmed) -> bool {
+        let (settings, applied) = self.sm.settings().await;
+        settings::missed_a_change(&settings, applied, confirmed)
+            || (self.is_leader() && settings::lacks_some(&settings, &self.member.reports.recent()))
+    }
+
+    /// As the leader, give every member the newest settings, and the cluster its
+    /// random ID once all members can take it. Returns the members it waits for
+    /// before it can give the ID.
+    pub async fn settle(&self) -> Result<Vec<NodeId>> {
+        if !self.is_leader() {
+            return Ok(Vec::new());
+        }
+        let _turn = self.settling.lock().await;
+        let (settings, applied) = self.sm.settings().await;
+        let reports = self.member.reports.recent();
+        let missing = self.members_without_report(&reports);
+        let id = self.random_id();
+        let complete = missing.is_empty();
+        if let Some(best) = restatement(&settings, applied, &reports, complete, id) {
+            self.propose(ClusterRequest::Restate(best).into()).await?;
+        }
+        Ok(if settings.cluster == 0 {
+            missing
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn random_id(&self) -> u64 {
+        // The keys of a `RandomState` come from the operating system.
+        RandomState::new().hash_one(self.id).max(1)
+    }
+
+    /// As the leader, give the cluster a new random ID, so that agents of the
+    /// cluster it was copied from do not take it for that one. If it has none
+    /// yet, `without` names the members that are not coming back, or that will
+    /// get the ID once they run this version.
+    pub async fn set_new_id(&self, without: &[NodeId]) -> Result<TopoResponse> {
+        let (settings, _) = self.sm.settings().await;
+        let missing = self.members_without_report(&self.member.reports.recent());
+        match settings.cluster {
+            0 if missing != without => bail!(
+                "the cluster has no ID yet, and gets one by itself once every controller has \
+                 reported. Controller {missing:?} has not; to go on without, name exactly these"
+            ),
+            0 => {}
+            _ if !without.is_empty() => bail!("the cluster has an ID already"),
+            _ => {}
+        }
+        let id = self.random_id();
+        self.change_settings(|after| ClusterRequest::SetId { id, after })
+            .await
+    }
+
+    fn members_without_report(&self, reports: &[Report]) -> Vec<NodeId> {
+        let metrics = self.raft.metrics().borrow().clone();
+        (metrics.membership_config.membership().voter_ids())
+            .filter(|id| *id != self.id && reports.iter().all(|report| report.member != *id))
+            .collect()
+    }
+
+    /// As the leader, set the config of `node` on every member, or let go of it
+    /// with `None`. The encoding of `config` is the caller's.
+    pub async fn set_override(&self, node: String, config: Option<String>) -> Result<TopoResponse> {
+        self.change_settings(|after| ClusterRequest::SetOverride {
+            node,
+            config,
+            after,
+        })
+        .await
+    }
+
+    /// As the leader, declare this cluster's state valid although agents have
+    /// applied a newer one. `epoch` is the wall clock in seconds.
+    pub async fn adopt_restored_state(&self, epoch: u64) -> Result<TopoResponse> {
+        self.change_settings(|after| ClusterRequest::AdoptRestoredState { epoch, after })
+            .await
+    }
+
+    async fn change_settings(
+        &self,
+        request: impl FnOnce(u64) -> ClusterRequest,
+    ) -> Result<TopoResponse> {
+        let _turn = self.settling.lock().await;
+        let (settings, _) = self.sm.settings().await;
+        if settings::lacks_some(&settings, &self.member.reports.recent()) {
+            bail!("this controller is still collecting the cluster's settings; try again");
+        }
+        self.propose(request(settings.changed).into()).await
+    }
+
+    /// As the leader, the nodes whose file is not the same on every controller
+    /// that has reported, and the controllers that differ from this one.
+    pub fn differing_files(&self) -> BTreeMap<String, Vec<NodeId>> {
+        let own = self.member.files().clone();
+        let mut differing = BTreeMap::<_, Vec<_>>::new();
+        for report in self.member.reports.recent() {
+            let Some(files) = &report.files else {
+                continue;
+            };
+            let nodes: BTreeSet<_> = own.keys().chain(files.keys()).collect();
+            for node in nodes {
+                if own.get(node) != files.get(node) {
+                    let members = differing.entry(node.clone()).or_default();
+                    members.push(report.member);
+                }
+            }
+        }
+        differing
     }
 
     /// Subscribe to "the applied topology changed" notifications.
@@ -240,6 +463,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_that_missed_a_change_lacks_settings() {
+        let node = RaftNode::start(1).await.unwrap();
+        assert!(!node.lacks_settings(&Confirmed::default()).await);
+        let changed = Confirmed {
+            changed: 5,
+            ..Confirmed::default()
+        };
+        assert!(node.lacks_settings(&changed).await);
+    }
+
+    #[tokio::test]
     async fn three_node_cluster_replicates_a_port_to_all_members() {
         // Three nodes, each with a raft gRPC server on a localhost port.
         let addrs = ["127.0.0.1:24021", "127.0.0.1:24022", "127.0.0.1:24023"];
@@ -287,10 +521,12 @@ mod tests {
         assert!(
             leader
                 .propose(TopoRequest::AddNetwork(NetworkSpec {
+                    strict_link_local: false,
                     vni: 5000,
                     name: "blue".into(),
                     subnet: "192.168.100.0/24".into(),
                     default_action: ActionName::Pass,
+                    inbound_default: None,
                     drop_icmp: false,
                 }))
                 .await
@@ -299,6 +535,7 @@ mod tests {
         );
         let port = leader
             .propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),
@@ -331,6 +568,7 @@ mod tests {
                 .propose(TopoRequest::AddSecurityGroup(SecurityGroupSpec {
                     name: "web".into(),
                     default_action: ActionName::Drop,
+                    inbound_default: None,
                     egress_default_drop: false,
                     drop_icmp: false,
                     stateful: true,
@@ -399,15 +637,18 @@ mod tests {
             .await
             .unwrap();
             node.propose(TopoRequest::AddNetwork(NetworkSpec {
+                strict_link_local: false,
                 vni: 5000,
                 name: "blue".into(),
                 subnet: "192.168.100.0/24".into(),
                 default_action: ActionName::Pass,
+                inbound_default: None,
                 drop_icmp: false,
             }))
             .await
             .unwrap();
             node.propose(TopoRequest::CreatePort {
+                router: false,
                 vni: 5000,
                 host: "h1".into(),
                 tap: "tapA".into(),

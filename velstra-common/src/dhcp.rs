@@ -2,6 +2,15 @@
 //! This is not DHCP authentication: the local client still verifies transactions,
 //! options and checksums. It must never open arbitrary traffic on UDP port 68.
 
+use crate::ip_proto;
+
+/// Where a DHCP client listens.
+const DHCP_CLIENT_PORT: u16 = 68;
+/// Where a DHCPv6 client listens.
+const DHCPV6_CLIENT_PORT: u16 = 546;
+/// ICMP type "redirect".
+const ICMP_REDIRECT: u8 = 5;
+
 /// Kernel uapi `BPF_FIB_LKUP_RET_NOT_FWDED`. A unicast destination with a
 /// non-unicast route type (local, broadcast, anycast) produces this code, and
 /// only after `bpf_ipv4_fib_lookup` has passed the ingress forwarding check.
@@ -61,6 +70,23 @@ pub fn dhcpv4_reply_matches(
         && bootp[237] == 130
         && bootp[238] == 83
         && bootp[239] == 99
+}
+
+/// Whether an IPv4 packet tells its receiver where to send from now on: what
+/// reaches a DHCP client, which looks at the port it comes to and not at the one
+/// it comes from, and an ICMP redirect. `icmp_type` is biased by one, zero for
+/// none, as [`crate::icmp_type_probe`] gives it.
+#[inline(always)]
+pub const fn steers_ipv4(proto: u8, dst_port: u16, icmp_type: u8) -> bool {
+    (proto == ip_proto::UDP && dst_port == DHCP_CLIENT_PORT)
+        || (proto == ip_proto::ICMP && icmp_type == crate::icmp_type_probe(ICMP_REDIRECT))
+}
+
+/// The DHCPv6 half of [`steers_ipv4`]. Router advertisements and redirects are
+/// judged with the rest of neighbour discovery.
+#[inline(always)]
+pub const fn steers_ipv6(proto: u8, dst_port: u16) -> bool {
+    proto == ip_proto::UDP && dst_port == DHCPV6_CLIENT_PORT
 }
 
 #[cfg(test)]
@@ -156,5 +182,25 @@ mod tests {
                 "rc {rc} must not prove a local destination"
             );
         }
+    }
+
+    #[test]
+    fn whatever_reaches_a_dhcp_client_steers_it_from_any_port() {
+        assert!(steers_ipv4(ip_proto::UDP, 68, 0));
+        assert!(steers_ipv6(ip_proto::UDP, 546));
+        // What a client asks, and the same numbers in another protocol.
+        assert!(!steers_ipv4(ip_proto::UDP, 67, 0));
+        assert!(!steers_ipv6(ip_proto::UDP, 547));
+        assert!(!steers_ipv4(ip_proto::TCP, 68, 0));
+        assert!(!steers_ipv6(ip_proto::TCP, 546));
+    }
+
+    #[test]
+    fn an_ipv4_redirect_steers_and_no_other_icmp_does() {
+        for kind in 0..=255u8 {
+            let probe = crate::icmp_type_probe(kind);
+            assert_eq!(steers_ipv4(ip_proto::ICMP, 0, probe), kind == 5, "{kind}");
+        }
+        assert!(!steers_ipv4(ip_proto::ICMP, 0, 0), "a later fragment");
     }
 }

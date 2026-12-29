@@ -8,6 +8,9 @@ service RaftService {
   rpc Append(RaftMsg) returns (RaftMsg);
   rpc Vote(RaftMsg) returns (RaftMsg);
   rpc Snapshot(RaftMsg) returns (RaftMsg);
+  // Asks the leader what it has applied and when a majority last confirmed it.
+  // Fails on every other node.
+  rpc Confirm(RaftMsg) returns (RaftMsg);
 }
 
 message RaftMsg {
