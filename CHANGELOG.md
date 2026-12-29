@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-29
+
 ### Added
 
 - **Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and SPBV.** An
