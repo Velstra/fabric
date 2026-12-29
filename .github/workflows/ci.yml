@@ -28,6 +28,9 @@ env:
   # is built against. Dated, so a rustc or LLVM change reaches the data plane
   # only as a reviewed change to this line.
   #
+  # The host crates are checked with the same one: with the latest nightly, a
+  # compiler change stops every pull request at some dependency.
+  #
   # LLVM 23's BPF backend passes the sixth and later arguments of a BPF-to-BPF
   # call on the stack through `r11`, a register the instruction set does not
   # have, and the kernel refuses the load with "R11 is invalid"
@@ -55,8 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc
@@ -123,8 +127,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           # `rust-src` is required to cross-compile std for the BPF target;
           # clippy lints the host control-plane crate.
           components: rust-src, clippy
@@ -198,8 +203,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           # `rust-src` cross-compiles std for the BPF target (via the app's
           # build.rs); no clippy needed here, the host lanes cover that.
           components: rust-src
@@ -343,8 +349,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.VELSTRA_EBPF_TOOLCHAIN }}
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Install protoc and iproute2
