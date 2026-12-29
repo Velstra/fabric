@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-29
+
+### Security
+
+### Fixed
+
+### Changed
+
 ## [0.7.0] — 2026-12-29
 
 **0.7.0 closes ways past the policy of a port, some of which every earlier version has.
