@@ -4,6 +4,10 @@
 
 ## [0.7.0] — 2026-12-29
 
+**0.7.0 closes ways past the policy of a port, some of which every earlier version has.
+Upgrade soon**, the controllers before the agents, and read [Upgrade from
+0.6](docs/agent.md#upgrade-from-06) first.
+
 ### Added
 
 - **Shortest Path Bridging (IEEE 802.1aq, RFC 6329), SPBM and SPBV.** An
