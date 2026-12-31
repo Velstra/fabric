@@ -1285,17 +1285,6 @@ async fn watch_updates(
     }
 }
 
-/// List current network interface names from `/sys/class/net`.
-fn list_interfaces() -> Vec<String> {
-    std::fs::read_dir("/sys/class/net")
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// The interface name prefix an `--auto-attach` pattern stands for.
 fn attach_prefix(pattern: &str) -> &str {
     pattern.trim_end_matches('*')
@@ -1330,7 +1319,7 @@ async fn auto_attach_loop(firewall: Arc<Mutex<Firewall>>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     loop {
         ticker.tick().await;
-        let present = list_interfaces();
+        let present = hook_order::interfaces().unwrap_or_default();
         firewall.lock().await.reconcile_auto_attach(&present);
     }
 }

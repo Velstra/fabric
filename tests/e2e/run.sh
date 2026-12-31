@@ -3374,7 +3374,7 @@ ALL=(
   egress_blocklist routing routing_egress lb overlay_arp overlay_nd overlay_encap overlay_pmtu
   overlay_mac_fdb overlay_checksums overlay_port_rules large_index overlay_tenant_ingress overlay_underlays overlay_vlan_port overlay_vlan_bond block_without_room
   late_ingress running_connections srv6_encap srv6_roundtrip srv6_flood srv6_irb local_mac_learn
-  evpn_multihoming evpn_aliasing bond hook_order vlan_egress listed_peer answers answers_on_veth many_ports both_ways source_validation
+  evpn_multihoming evpn_aliasing bond ha_bond hook_order vlan_egress listed_peer answers answers_on_veth many_ports both_ways source_validation
   strict_source priority_tags
 )
 

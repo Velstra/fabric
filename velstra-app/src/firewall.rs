@@ -51,6 +51,7 @@ use velstra_config::{
 };
 
 use crate::{
+    hook_order::interfaces as kernel_interfaces,
     link_index::{LinkNumbers, if_nametoindex, interface_missing, is_gone},
     native_xdp::is_empty_bond,
     port_numbers::{Identity, KernelPortNumbers},
@@ -4863,14 +4864,6 @@ impl AppliedIntent {
     fn allows_address_refresh(&self, state: Option<u32>, hooks_unchanged: bool) -> bool {
         self.current && state == Some(CONFIG_READY) && hooks_unchanged
     }
-}
-
-/// The interface names the kernel has now.
-fn kernel_interfaces() -> Result<Vec<String>> {
-    std::fs::read_dir("/sys/class/net")?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<Vec<String>>>()
-        .context("listing host interfaces")
 }
 
 /// Insert `additions`, look at the host again, and go on with what came meanwhile.
