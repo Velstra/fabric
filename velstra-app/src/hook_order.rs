@@ -493,13 +493,21 @@ fn exists(iface: &str) -> bool {
     Path::new("/sys/class/net").join(iface).exists()
 }
 
-fn interfaces() -> Result<Vec<String>> {
-    let entries = std::fs::read_dir("/sys/class/net").context("listing the interfaces")?;
-    Ok(entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect())
+/// The interfaces the kernel has now.
+pub fn interfaces() -> Result<Vec<String>> {
+    interfaces_in(Path::new("/sys/class/net")).context("listing the interfaces")
+}
+
+/// The bonding driver has a file among them, `bonding_masters`.
+fn interfaces_in(path: &Path) -> std::io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            found.extend(entry.file_name().into_string());
+        }
+    }
+    Ok(found)
 }
 
 /// Lower interfaces first, so that none has to be attached below another.
@@ -583,6 +591,21 @@ fn above(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_among_the_interfaces_is_none() {
+        let root = std::env::temp_dir().join(format!("velstra-links-{}", std::process::id()));
+        let devices = root.join("devices");
+        let class = root.join("class");
+        std::fs::create_dir_all(devices.join("bond0")).unwrap();
+        std::fs::create_dir_all(&class).unwrap();
+        // The kernel shows an interface as a link to its directory.
+        std::os::unix::fs::symlink(devices.join("bond0"), class.join("bond0")).unwrap();
+        std::fs::write(class.join("bonding_masters"), "bond0\n").unwrap();
+        let found = interfaces_in(&class);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found.unwrap(), ["bond0"]);
+    }
 
     #[test]
     fn a_program_in_a_mode_not_to_be_used_comes_off() {

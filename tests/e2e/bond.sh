@@ -419,3 +419,98 @@ bond_binary() { # the agent to start from now on, with pins of its own
 	T
   chmod +x "$WORKDIR/bond-agent"
 }
+
+# A member of a high-availability pair that has a bond, which nothing in its
+# configuration names. With the bonding driver a file stands among the interfaces in
+# /sys/class/net.
+scenario_ha_bond() {
+  local agent=$BIN side
+  section "A bond on a member of a high-availability pair"
+  ns_add hfw
+  nse hfw ip link add habond0 type bond 2>/dev/null || {
+    skip "no bonding driver; skipping"
+    ip netns del hfw
+    return
+  }
+  nse hfw ip link add ha0 type veth peer name ha1
+  for side in ha0 ha1 habond0; do nse hfw ip link set "$side" up; done
+  # What the agent pins and what it tells the coordinator stay in this test.
+  mkdir -p "$WORKDIR/ha-bpf"
+  mount -t bpf bpf "$WORKDIR/ha-bpf" || { bad "a bpffs for the guards"; ip netns del hfw; return; }
+  cat >"$WORKDIR/ha-agent" <<-T
+	#!/bin/sh
+	mkdir -p /run/velstra && mount -t tmpfs run /run/velstra &&
+	  mount --bind "$WORKDIR/ha-bpf" /sys/fs/bpf && exec "$agent" "\$@"
+	T
+  # Here the bond is the one link whose filters cannot be read.
+  cat >"$WORKDIR/ha-tc" <<-'T'
+	#!/bin/sh
+	case "$*" in *"show dev habond0"*) echo "no answer" >&2; exit 1 ;; esac
+	exec tc "$@"
+	T
+  chmod +x "$WORKDIR/ha-agent" "$WORKDIR/ha-tc"
+  BIN="$WORKDIR/ha-agent"
+
+  ha_bond_config '"ha0", "ha1"'
+  if agent_start hfw -- --iface ha0 --config "$WORKDIR/ha.toml" 2>"$WORKDIR/ha-start"; then
+    ok "the agent starts"
+    agent_stop
+    for side in ingress egress; do
+      assert_cmd "a link of the pair has its guard ($side)" -- ha_bond_guard ha1 "$side"
+    done
+  else
+    bad "the agent starts [$(grep -m1 Error "$WORKDIR/ha-start")]"
+  fi
+
+  ha_bond_config '"ha0"'
+  if VELSTRA_TC_BIN="$WORKDIR/ha-tc" agent_start hfw -- --iface ha0 --auto-attach habond \
+    --config "$WORKDIR/ha.toml" 2>"$WORKDIR/ha-start"; then
+    ok "the agent starts if the filters of a link cannot be read"
+    assert_cmd "and says which link that is" -- grep -q "habond0: could not make sure" "$LAST_LOG"
+    for side in ingress egress; do
+      assert_fail "a link that left the pair has no guard any more ($side)" -- \
+        ha_bond_guard ha1 "$side"
+      assert_cmd "one that is still in it keeps its own ($side)" -- ha_bond_guard ha0 "$side"
+    done
+    agent_stop
+  else
+    bad "the agent starts if the filters of a link cannot be read [$(grep -m1 Error "$WORKDIR/ha-start")]"
+  fi
+
+  ha_bond_auto
+  BIN=$agent
+  umount "$WORKDIR/ha-bpf"
+  ip netns del hfw
+}
+
+# The file of the bonding driver has the prefix as well.
+ha_bond_auto() {
+  printf 'default_action = "pass"\n' >"$WORKDIR/ha-auto.toml"
+  if agent_start hfw -- --iface ha0 --auto-attach bond --config "$WORKDIR/ha-auto.toml"; then
+    settle 5
+    assert_fail "the agent takes no file for an interface" -- grep bonding_masters "$LAST_LOG"
+    agent_stop
+  else
+    bad "the agent starts with a prefix"
+  fi
+}
+
+ha_bond_config() { # the links of the pair
+  cat >"$WORKDIR/ha.toml" <<-EOF
+	default_action = "drop"
+	stateful = true
+	[ha]
+	enabled = true
+	cluster = "e2e-cluster-0123456789"
+	node = 1
+	interfaces = [$1]
+	[conntrack_sync]
+	listen = "127.0.0.1:5429"
+	peer = ["127.0.0.2:5429"]
+	secret = "0123456789abcdef0123456789abcdef"
+	EOF
+}
+
+ha_bond_guard() { # link, ingress or egress: whether the guard is there
+  nse hfw tc filter show dev "$1" "$2" | found "pref 1 bpf.*velstra_ha_guar"
+}

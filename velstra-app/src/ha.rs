@@ -495,42 +495,61 @@ fn remove_obsolete_guards(desired: &[String]) -> Result<()> {
     let tc = std::env::var("VELSTRA_TC_BIN")
         .or_else(|_| std::env::var("SENTINEL_TC_BIN"))
         .unwrap_or_else(|_| "tc".into());
-    for entry in std::fs::read_dir("/sys/class/net")? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if desired.iter().any(|wanted| wanted == name) {
-            continue;
-        }
+    let present = crate::hook_order::interfaces()?;
+    clear_links(&present, desired, |name, direction| {
+        remove_obsolete_guard(&tc, name, direction, &owned)
+    });
+    Ok(())
+}
+/// Call `clear` for both directions of every link in `present` that is not
+/// `desired`. One that fails does not keep the firewall from starting: a guard
+/// that is left there only ever blocks that link.
+fn clear_links(
+    present: &[String],
+    desired: &[String],
+    mut clear: impl FnMut(&str, &str) -> Result<()>,
+) {
+    for name in present.iter().filter(|name| !desired.contains(name)) {
         for direction in ["ingress", "egress"] {
-            let output = Command::new(&tc)
-                .args(guard_inventory_args(name, direction))
-                .output()?;
-            if !output.status.success() && !entry.path().exists() {
-                break;
-            }
-            ensure!(
-                output.status.success(),
-                "reading HA filters on {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            ensure!(
-                output.stdout.len() <= 1_048_576,
-                "oversized HA filter inventory"
-            );
-            let filters: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
-            if obsolete_guard_ids(&filters, &owned) {
-                tool(
-                    "tc",
-                    &[
-                        "filter", "del", "dev", name, direction, "chain", "0", "protocol", "all",
-                        "pref", "1", "handle", "1", "bpf",
-                    ],
-                )?;
+            match clear(name, direction) {
+                Ok(()) => {}
+                Err(_) if !Path::new("/sys/class/net").join(name).exists() => break,
+                Err(error) => log::warn!(
+                    "{name}: could not make sure that no old HA guard is left ({direction}). \
+                     One that is left blocks this link while the node holds no lease: {error:#}"
+                ),
             }
         }
+    }
+}
+fn remove_obsolete_guard(
+    tc: &str,
+    name: &str,
+    direction: &str,
+    owned: &BTreeSet<u32>,
+) -> Result<()> {
+    let output = Command::new(tc)
+        .args(guard_inventory_args(name, direction))
+        .output()
+        .with_context(|| format!("running {tc}"))?;
+    ensure!(
+        output.status.success(),
+        "reading its filters: {}",
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    ensure!(
+        output.stdout.len() <= 1_048_576,
+        "oversized HA filter inventory"
+    );
+    let filters: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+    if obsolete_guard_ids(&filters, owned) {
+        tool(
+            "tc",
+            &[
+                "filter", "del", "dev", name, direction, "chain", "0", "protocol", "all", "pref",
+                "1", "handle", "1", "bpf",
+            ],
+        )?;
     }
     Ok(())
 }
@@ -1253,6 +1272,27 @@ mod tests {
         let (add, remove) = wireguard_port_changes(&present, &[]);
         assert!(add.is_empty());
         assert_eq!(remove, vec![51820, 51821]);
+    }
+    #[test]
+    fn a_link_that_cannot_be_read_does_not_keep_the_guards_on_the_others() {
+        let mut cleared = Vec::new();
+        // `lo` is there, so its error is not that of a link that went away.
+        let present = ["lo", "gone-meanwhile", "wan0", "old0"].map(String::from);
+        clear_links(&present, &["wan0".into()], |name, direction| {
+            cleared.push(format!("{name} {direction}"));
+            ensure!(name == "old0", "no such device");
+            Ok(())
+        });
+        assert_eq!(
+            cleared,
+            [
+                "lo ingress",
+                "lo egress",
+                "gone-meanwhile ingress",
+                "old0 ingress",
+                "old0 egress"
+            ]
+        );
     }
     #[test]
     fn guard_inventory_does_not_hide_coordinates_with_tc_show_selectors() {

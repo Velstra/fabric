@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent starts on a member of a high-availability pair that has a bond. Before, it
+  ended at every start there, also if nothing in the configuration named the bond. And
+  if the filters of one link cannot be read at the start, the agent now warns about that
+  link and goes on.
+
 ## [0.7.1] — 2026-12-29
 
 **This is the first published release of 0.7. It closes ways past the policy of a port,
